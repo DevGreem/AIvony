@@ -1,0 +1,74 @@
+# Local agent scratch space
+.ai/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Node / JS tooling
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+.next/
+.nuxt/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data and model artifacts (large / not for redistribution)
+data/raw/
+data/processed/
+*.zip
+*.tar.gz
+*.parquet
+models/
+checkpoints/
+runs/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Logs and local outputs
+*.log
+logs/
+outputs/
+tmp/
+.cache/
