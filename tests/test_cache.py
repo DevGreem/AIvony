@@ -119,6 +119,39 @@ def test_cache_miss_then_hit_makes_one_provider_request(
     assert '"messages"' not in raw
 
 
+def test_cache_write_failure_does_not_fail_the_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    cache = ResponseCache(tmp_path / "cache")
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion())
+
+    def fail_put(key: str, entry: CacheEntry) -> Path:
+        # An unencodable string (for example a lone surrogate) raises a
+        # ValueError from ``json.dump``; the completion must survive it.
+        raise ValueError(f"cannot encode cache entry {key!r}")
+
+    monkeypatch.setattr(cache, "put", fail_put)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            http_client=http_client,
+            cache=cache,
+        )
+        response = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 1
+    assert response.text == '{"summary": "cached"}'
+    assert response.call.cache_hit is False
+    assert list(cache.root.glob("*.json")) == []
+
+
 def test_reasoning_round_trips_through_the_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

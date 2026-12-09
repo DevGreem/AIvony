@@ -503,9 +503,11 @@ class OpenAICompatibleClient:
                         reasoning=reasoning,
                     ),
                 )
-            except OSError:
-                # The cache is an optimization; a broken cache directory must
-                # never turn a successful provider response into a failure.
+            except (OSError, ValueError):
+                # The cache is an optimization; a broken cache directory or an
+                # entry that cannot be encoded (for example an unencodable
+                # surrogate) must never turn a successful provider response
+                # into a failure.
                 pass
 
         return LLMResponse(
