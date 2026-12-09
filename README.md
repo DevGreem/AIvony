@@ -237,7 +237,8 @@ card with its name, accessions, table names, column headers, sample sizes,
 license, access status, content hash, and a short description; unknown fields
 are marked unknown. The reviewer sees the catalog inside the paper-data fence,
 never the raw body. A bounded catalog slice is available through the
-`fetch_resource` inspector tool only while `--resolve` is on.
+`fetch_resource` inspector tool only while `--resolve` is on; it returns the
+catalog line plus at most five preview lines and never the whole resource.
 
 `independent_data` requires a resource that is public, accessible, in scope,
 genuinely independent of the paper's authors, and cited with a resolvable

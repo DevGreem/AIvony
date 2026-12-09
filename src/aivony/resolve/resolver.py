@@ -92,6 +92,8 @@ _AFFILIATION_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _MAX_PAPER_AUTHOR_LINES: Final[int] = 40
+_MAX_PREVIEW_CHARS: Final[int] = 800
+_MAX_PREVIEW_LINES: Final[int] = 5
 _CACHE_INDEX: Final[str] = "index.json"
 
 
@@ -598,7 +600,12 @@ class Resolver:
             sha256=sha,
             failure_class=failure_class,
         )
-        return self._outcome(identifier, fetch, card)
+        return self._outcome(
+            identifier,
+            fetch,
+            card,
+            preview=_bounded_preview(body, content_type),
+        )
 
     def _crossref_metadata(self, doi: str) -> _JsonFetch:
         """Read Crossref work metadata for a DOI."""
@@ -735,7 +742,12 @@ class Resolver:
             sha256=fetched.sha256,
             failure_class=None,
         )
-        return self._outcome(identifier, fetch, card)
+        return self._outcome(
+            identifier,
+            fetch,
+            card,
+            preview=_bounded_preview(fetched.body, fetched.content_type),
+        )
 
     def _resolve_github(
         self,
@@ -1195,6 +1207,7 @@ class Resolver:
         identifier: ResourceIdentifier,
         fetch: FetchRecord,
         card: ResourceCard | None,
+        preview: str = "",
     ) -> ResolutionOutcome:
         """Attach the synthetic evidence span and tool slice to an eligible card."""
         span: Span | None = None
@@ -1202,9 +1215,10 @@ class Resolver:
         slice_value: ResourceSlice | None = None
         if card is not None:
             line = render_card_line(card)
+            content = line if not preview else f"{line}\n{preview}"
             slice_value = ResourceSlice(
                 resource_id=card.evidence_id,
-                content=line,
+                content=content,
                 status="ok" if card.evidence_available else (card.failure_class or "unavailable"),
                 in_scope=card.in_scope,
             )
@@ -1544,6 +1558,24 @@ def _trim_url(value: str) -> str:
 
 def _trim_doi(value: str) -> str:
     return value.rstrip(".,;:)]}\u2019'\"")
+
+
+def _bounded_preview(body: bytes | None, content_type: str) -> str:
+    """Return a small text/CSV preview for the inspector tool, never HTML."""
+    if body is None:
+        return ""
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type in {"text/html", "application/xhtml+xml", "application/xml", "text/xml"}:
+        return ""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    preview = "\n".join(lines[:_MAX_PREVIEW_LINES])
+    if len(preview) > _MAX_PREVIEW_CHARS:
+        preview = preview[: _MAX_PREVIEW_CHARS - 1] + "…"
+    return preview
 
 
 def _doi_from_url(url: str) -> str | None:

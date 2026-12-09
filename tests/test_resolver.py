@@ -447,6 +447,8 @@ def test_doi_dataset_is_fetched_and_cached(tmp_path: Path) -> None:
     assert card.sha256 == _hash(_CSV.decode())
     assert first.spans and first.spans[0].span_id == "R1"
     assert first.files and first.files[0].tier is EvidenceTier.INDEPENDENT_DATA
+    assert first.slices["R1"].in_scope is True
+    assert "sample_id" in first.slices["R1"].content
     assert second.fetches[0].sha256 == first.fetches[0].sha256
     # Second run reuses the cache: the metadata and content endpoints are not hit again.
     assert len(requests) == 2
