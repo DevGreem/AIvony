@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from aivony.service import DoctorReport, PreflightError, doctor, plan
+from aivony.service.preflight import inspector_available
 from aivony.types import AppConfig, ProviderConfig, Role, RoleConfig
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -221,3 +222,55 @@ def test_plan_rejects_a_folder_without_papers(tmp_path: Path) -> None:
 
     assert raised.value.exit_code == 2
     assert "paper.pdf" in raised.value.fix
+
+
+def test_inspector_requires_consent_and_tool_support(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config = config.model_copy(
+        update={
+            "roles": {
+                **config.roles,
+                Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model"),
+            }
+        }
+    )
+
+    assert inspector_available(config, allow_exec=False) == (False, "execution_disabled")
+    assert inspector_available(config, allow_exec=True) == (
+        False,
+        "provider_lacks_supports_tools",
+    )
+    assert inspector_available(config, allow_exec=True, mock=True) == (
+        False,
+        "mock_mode_has_no_tool_calling",
+    )
+
+    tooled = config.model_copy(
+        update={
+            "providers": [
+                provider.model_copy(update={"supports_tools": True})
+                for provider in config.providers
+            ]
+        }
+    )
+    assert inspector_available(tooled, allow_exec=True) == (True, "ready")
+
+
+def test_inspector_missing_role_falls_back(tmp_path: Path) -> None:
+    assert inspector_available(_config(tmp_path), allow_exec=True) == (
+        False,
+        "no_inspector_role",
+    )
+
+
+def test_doctor_reports_the_execution_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_KEY_VAR, "test-value")
+
+    report = doctor(_config(tmp_path), tmp_path / "out", no_probe=True)
+
+    execution = next(check for check in report.checks if check.name == "execution")
+    assert execution.ok is True
+    assert "deterministic fallback" in execution.detail

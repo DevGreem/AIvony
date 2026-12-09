@@ -81,6 +81,54 @@ the run-level
 responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
 can point `--mock` at another recording.
 
+## Code execution (opt-in)
+
+The pipeline never runs a paper's code by default. Two flags make the choice
+explicit and it is recorded in the run manifest, the dossier, and the CLI
+`--json` output:
+
+```bash
+# default and explicit refusal: no subprocess runs
+uv run aivony review examples/mini_paper --mock --no-exec
+
+# explicit consent: the optional inspector may run visible code files
+uv run aivony review examples/mini_paper --allow-exec
+```
+
+`--allow-exec` and `--no-exec` are mutually exclusive. The effective value is
+`allowed`, `refused`, or `disabled` (neither flag). Execution also needs an
+`inspector` role whose provider declares `supports_tools = true`; the example
+configuration shows a commented role. Without that role, without tool support,
+or under `--mock`, the run falls back to the deterministic checks and the
+dossier records the fallback reason instead of starting a half-working loop.
+
+The sandbox is bounded:
+
+- one fresh temporary directory per execution, holding only the visible code
+  file that was requested;
+- a timeout (30 s per execution; the whole inspector loop is capped at 120 s);
+- a 100 MB cap on artifacts plus captured output, and a bounded redacted output
+  summary with SHA-256 hashes; full stdout/stderr is never stored;
+- an environment allowlist of `PATH`, `LANG`, and the sandbox `TMPDIR`. `HOME`
+  and every `AIVONY_*` key are absent, and key-like strings in output are
+  redacted;
+- network off. Docker is preferred when the binary is present: the container
+  runs with `--network=none`, `--cpus=1`, `--memory=512m`, `--pids-limit=128`,
+  and a time limit. Without Docker the process tier runs and the dossier states
+  that **process isolation is not a security boundary**.
+
+The inspector exposes a closed tool set: `read_data_slice` over visible,
+bounded previews; `fetch_resource` only when a resolver is enabled (this build
+reports `unsupported` and makes no network call); and `run_code` only with
+consent. Each paper is capped at 12 tool calls, 120 seconds, 100 MB, and two
+checks. A successful execution becomes a normal `CheckResult` with a
+`file_line` locator, `author_data` tier, and `internal_consistency` basis, so it
+passes through the same `apply_checks`, linter, and dossier rules as a data
+check. A failed execution is recorded with one stable class (`timeout`,
+`exit_nonzero`, `size_cap`, `network_denied`, `missing_input`, `unsupported`,
+`sandbox_error`); a claim that depends on it becomes `Cannot be assessed` and
+is never `Contradicted` because the script failed.
+
 ## Measured run (pre-change)
 
 One real paper-01 run was measured with the `opencode` provider before the

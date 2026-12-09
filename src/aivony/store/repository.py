@@ -29,7 +29,9 @@ from aivony.types import (
     EvidenceCandidate,
     EvidenceRef,
     EvidenceTier,
+    ExecutionRecord,
     FileRecord,
+    IsolationTier,
     LLMCall,
     LocatorKind,
     PageQuality,
@@ -229,6 +231,14 @@ class Repository:
             _ = conn.execute(
                 "UPDATE runs SET too_long_policy = ? WHERE run_id = ?",
                 (policy, run_id),
+            )
+
+    def set_execution_consent(self, run_id: str, consent: str) -> None:
+        """Record the effective execution consent of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET execution_consent = ? WHERE run_id = ?",
+                (consent, run_id),
             )
 
     # Papers ---------------------------------------------------------------
@@ -756,6 +766,63 @@ class Repository:
             )
         return results
 
+    # Executions -----------------------------------------------------------
+
+    def insert_execution(self, record: ExecutionRecord) -> None:
+        """Insert or replace one bounded execution record.
+
+        The execution ID is deterministic, so replaying the same execution
+        rewrites one row instead of duplicating it.
+        """
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO executions (
+                    execution_id, run_id, paper_id, command, isolation_tier,
+                    exit_code, duration_ms, input_hash, output_hash,
+                    failure_class, output_summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.execution_id,
+                    record.run_id,
+                    record.paper_id,
+                    record.command,
+                    record.isolation_tier.value,
+                    record.exit_code,
+                    record.duration_ms,
+                    record.input_hash,
+                    record.output_hash,
+                    record.failure_class,
+                    record.output_summary,
+                ),
+            )
+
+    def get_execution(self, execution_id: str) -> ExecutionRecord | None:
+        """Return one stored execution by its deterministic ID."""
+        row = (
+            self.db.connect()
+            .execute("SELECT * FROM executions WHERE execution_id = ?", (execution_id,))
+            .fetchone()
+        )
+        return None if row is None else _execution_from_row(row)
+
+    def get_executions(self, run_id: str, paper_id: str) -> list[ExecutionRecord]:
+        """Read a paper's executions in deterministic ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM executions
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY execution_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [_execution_from_row(row) for row in rows]
+
     def insert_model_call(self, call: LLMCall) -> None:
         """Insert or replace one normalized provider attempt."""
         with self.db.transaction() as conn:
@@ -1149,4 +1216,21 @@ def _verdict_from_row(row: sqlite3.Row) -> VerdictRecord:
             EvidenceRef.model_validate(payload)
             for payload in _loads_list(str(row["evidence_refs_json"]))
         ],
+    )
+
+
+def _execution_from_row(row: sqlite3.Row) -> ExecutionRecord:
+    """Rebuild an execution record from its row."""
+    return ExecutionRecord(
+        execution_id=str(row["execution_id"]),
+        run_id=str(row["run_id"]),
+        paper_id=str(row["paper_id"]),
+        command=str(row["command"]),
+        isolation_tier=IsolationTier(str(row["isolation_tier"])),
+        exit_code=_optional_int(row["exit_code"]),
+        duration_ms=int(row["duration_ms"]),
+        input_hash=str(row["input_hash"]),
+        output_hash=_optional_str(row["output_hash"]),
+        failure_class=_optional_str(row["failure_class"]),
+        output_summary=str(row["output_summary"]),
     )

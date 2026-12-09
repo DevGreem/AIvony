@@ -276,6 +276,129 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
         db.close()
 
 
+def test_service_records_disabled_execution_consent(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(_config(tmp_path), out=out, llm=fixture_llm).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "disabled"
+    assert result.isolation_tier.value == "none"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        manifest = Repository(db).get_run("run")
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "disabled"
+
+
+def test_service_allow_exec_without_inspector_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "allowed"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        repository = Repository(db)
+        manifest = repository.get_run("run")
+        executions = repository.get_executions("run", "mini_paper")
+        rows = (
+            db.connect()
+            .execute(
+                "SELECT record_json FROM events WHERE run_id = ? AND kind = ?",
+                ("run", "execution_fallback"),
+            )
+            .fetchall()
+        )
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "allowed"
+    assert executions == []
+    assert len(rows) == 1
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "allowed"
+    assert dossier["data_code_check"]["execution_status"] == "not_run"
+    assert any("no_inspector_role" in outcome for outcome in dossier["data_code_check"]["outcomes"])
+
+
+def test_service_no_exec_records_refusal(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    result = ReviewService(
+        _config(tmp_path),
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="refused",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "refused"
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "refused"
+    assert dossier["data_code_check"]["execution_status"] == "execution_disabled"
+    assert any(
+        "Execution consent: refused." in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
+def test_service_inspector_without_tools_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    config = AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=False,
+            )
+        ],
+        roles={
+            Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model"),
+        },
+    )
+
+    result = ReviewService(
+        config,
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["inspection"]["reason"] == "provider_lacks_supports_tools"
+    assert any(
+        "provider_lacks_supports_tools" in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
 def test_service_isolates_a_failed_paper(tmp_path: Path, fixture_llm: LLMClient) -> None:
     collection = _collection(tmp_path, "good", "bad")
     service = ReviewService(

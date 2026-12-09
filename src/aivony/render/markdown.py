@@ -9,7 +9,14 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from aivony.types import CheckStatus, Claim, DossierRecord, EvidenceRef, locator_human
+from aivony.types import (
+    CheckStatus,
+    Claim,
+    DossierRecord,
+    EvidenceRef,
+    IsolationTier,
+    locator_human,
+)
 
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
@@ -147,6 +154,11 @@ def _data_code_section(record: DossierRecord) -> list[str]:
         f"- **Execution status:** {section.execution_status.value}",
         f"- **Isolation tier:** {section.isolation_tier.value}",
     ]
+    if section.isolation_tier is IsolationTier.PROCESS:
+        lines.append(
+            "- **Isolation disclosure:** the process tier is not a security boundary; "
+            "network access is best-effort off."
+        )
     files = ", ".join(_literal(file) for file in section.files) if section.files else "-"
     tiers = ", ".join(tier.value for tier in section.tiers) if section.tiers else "-"
     lines.extend([f"- **Files:** {files}", f"- **Evidence tiers:** {tiers}"])
@@ -154,11 +166,16 @@ def _data_code_section(record: DossierRecord) -> list[str]:
         lines.append("- **Outcomes:**")
         lines.extend(f"  - {_literal(outcome)}" for outcome in section.outcomes)
     if section.checks:
+        with_command = any(isinstance(check.inputs.get("command"), str) for check in section.checks)
+        headers = ["ID", "Claim", "Template", "Status", "Reported", "Output", "Reason"]
+        if with_command:
+            headers.append("Command")
+        headers.append("Locator")
         lines.extend(
             [
                 "",
-                "| ID | Claim | Template | Status | Reported | Output | Reason | Locator |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join("---" for _ in headers) + " |",
             ]
         )
         for check in section.checks:
@@ -176,8 +193,11 @@ def _data_code_section(record: DossierRecord) -> list[str]:
                 check.reported_value or "-",
                 check.output or "-",
                 reason,
-                locator,
             ]
+            if with_command:
+                command = check.inputs.get("command")
+                cells.append(command if isinstance(command, str) and command else "-")
+            cells.append(locator)
             lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
     lines.append("")
     return lines

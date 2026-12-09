@@ -22,8 +22,11 @@ from openai import OpenAI
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
+    ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
     ChatCompletionSystemMessageParam,
+    ChatCompletionToolMessageParam,
+    ChatCompletionToolParam,
     ChatCompletionUserMessageParam,
 )
 from openai.types.completion_usage import CompletionUsage
@@ -37,6 +40,8 @@ from ..types import (
     LLMMessage,
     LLMRequest,
     LLMResponse,
+    LLMToolCall,
+    LLMToolSpec,
     ProviderConfig,
     Role,
 )
@@ -129,16 +134,24 @@ def prompt_hash(request: LLMRequest, model: str, *, strict_schema: bool = False)
 
     The effective response mode is included only for a strict ``json_schema``
     request. Default ``json_object`` hashes therefore stay identical to the
-    recorded mock responses.
+    recorded mock responses. Tool fields are hashed only when the request
+    actually uses them: ``model_dump(exclude_defaults=True)`` drops the empty
+    ``tool_calls``/``tool_call_id``, and ``tools`` is omitted while unset, so a
+    tool-free prompt keeps its historical hash.
     """
 
     payload: dict[str, object] = {
-        "messages": [message.model_dump(mode="json") for message in request.messages],
+        "messages": [
+            message.model_dump(mode="json", exclude_defaults=True) for message in request.messages
+        ],
         "response_schema": request.response_schema,
         "temperature": request.temperature,
         "max_output_tokens": request.max_output_tokens,
         "model": model,
     }
+    if request.tools is not None:
+        payload["tools"] = [tool.model_dump(mode="json") for tool in request.tools]
+        payload["tool_choice"] = request.tool_choice
     if strict_schema:
         payload["response_mode"] = "json_schema"
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -209,7 +222,10 @@ class OpenAICompatibleClient:
             )
 
         cache_key = _cache_key(provider.id, model, hash_value, request.temperature)
-        entry = None if self._cache is None else self._cache.get(cache_key)
+        # The response cache stores text and JSON only; it cannot replay the
+        # assistant ``tool_calls`` a tool loop needs, so tool requests bypass it.
+        cache = None if request.tools is not None else self._cache
+        entry = None if cache is None else cache.get(cache_key)
         if entry is not None:
             call = self._build_call(
                 role=role,
@@ -357,6 +373,7 @@ class OpenAICompatibleClient:
         choice = completion.choices[0]
         content = choice.message.content
         text = content if isinstance(content, str) else ""
+        tool_calls = _tool_calls_from_message(choice.message)
         usage = _usage_from_completion(completion.usage)
         finish_reason = choice.finish_reason or "unknown"
 
@@ -423,9 +440,9 @@ class OpenAICompatibleClient:
                 model,
                 usage.prompt_tokens + usage.output_tokens,
             )
-        if self._cache is not None:
+        if cache is not None:
             try:
-                _ = self._cache.put(
+                _ = cache.put(
                     cache_key,
                     CacheEntry(
                         text=text,
@@ -446,6 +463,7 @@ class OpenAICompatibleClient:
         return LLMResponse(
             text=text,
             data=data,
+            tool_calls=tool_calls,
             prompt_tokens=usage.prompt_tokens,
             cached_tokens=usage.cached_tokens,
             output_tokens=usage.output_tokens,
@@ -557,8 +575,20 @@ class OpenAICompatibleClient:
         messages: list[ChatCompletionMessageParam] = [
             _message_param(message) for message in request.messages
         ]
+        tools: list[ChatCompletionToolParam] | None = (
+            None if request.tools is None else [_tool_param(tool) for tool in request.tools]
+        )
 
         try:
+            if tools is not None:
+                return client.chat.completions.create(
+                    model=resolved.model,
+                    messages=messages,
+                    temperature=request.temperature,
+                    max_tokens=request.max_output_tokens,
+                    tools=tools,
+                    tool_choice=request.tool_choice or "auto",  # pyright: ignore[reportArgumentType]
+                )
             if response_format is not None:
                 return client.chat.completions.create(
                     model=resolved.model,
@@ -679,8 +709,64 @@ def _message_param(message: LLMMessage) -> ChatCompletionMessageParam:
     if message.role == "system":
         return ChatCompletionSystemMessageParam(role="system", content=message.content)
     if message.role == "assistant":
+        if message.tool_calls:
+            calls: list[ChatCompletionMessageFunctionToolCallParam] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
+                for call in message.tool_calls
+            ]
+            return ChatCompletionAssistantMessageParam(
+                role="assistant",
+                content=message.content or None,
+                tool_calls=calls,
+            )
         return ChatCompletionAssistantMessageParam(role="assistant", content=message.content)
+    if message.role == "tool":
+        return ChatCompletionToolMessageParam(
+            role="tool",
+            tool_call_id=message.tool_call_id or "",
+            content=message.content,
+        )
     return ChatCompletionUserMessageParam(role="user", content=message.content)
+
+
+def _tool_param(tool: LLMToolSpec) -> ChatCompletionToolParam:
+    """Build one OpenAI function-tool declaration from the closed spec."""
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        },
+    }
+
+
+def _tool_calls_from_message(message: object) -> list[LLMToolCall]:
+    """Normalize the provider's tool calls without trusting their arguments."""
+    raw = getattr(message, "tool_calls", None)
+    if not raw:
+        return []
+    calls: list[LLMToolCall] = []
+    for item in raw:
+        if getattr(item, "type", None) != "function":
+            continue
+        function = getattr(item, "function", None)
+        name = getattr(function, "name", None)
+        if not isinstance(name, str) or not name:
+            continue
+        arguments = getattr(function, "arguments", "")
+        calls.append(
+            LLMToolCall(
+                id=str(getattr(item, "id", "") or f"call_{len(calls) + 1}"),
+                name=name,
+                arguments=arguments if isinstance(arguments, str) else "{}",
+            )
+        )
+    return calls
 
 
 def _uses_strict_schema(provider: ProviderConfig, request: LLMRequest) -> bool:
@@ -769,6 +855,18 @@ def _cache_key(
 def _estimate_request_tokens(request: LLMRequest) -> int:
     """Estimate prompt plus reserved output tokens for the TPM bucket."""
     characters = sum(len(message.content) for message in request.messages)
+    for message in request.messages:
+        for call in message.tool_calls:
+            characters += len(call.name) + len(call.arguments)
+    if request.tools is not None:
+        characters += len(
+            json.dumps(
+                [tool.model_dump(mode="json") for tool in request.tools],
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
     if request.response_schema is not None:
         characters += len(
             json.dumps(

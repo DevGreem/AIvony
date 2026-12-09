@@ -1,10 +1,9 @@
 """Schema migrations for the per-run SQLite store.
 
-The slice creates the review-pipeline tables from the design contract and omits
-``executions``, ``fetches``, and ``resources`` because the inspector, resolver,
-and sandbox are out of scope. ``check_results`` is present from version 3 for the
-deterministic data checks; the table is additive and keyed by
-``(run_id, paper_id, check_id)``. Columns beyond the design DDL are additive
+The slice creates the review-pipeline tables from the design contract. Version 5
+adds the ``executions`` table used by the opt-in sandbox; the table is additive
+and keyed by ``execution_id``. ``check_results`` is present from version 3 for
+the deterministic data checks. Columns beyond the design DDL are additive
 fields the frozen domain models already carry (``files.name``/``reason``,
 ``spans.instruction_like``/``image_hash``/``model_version``, ``claims.span_id``,
 and the run provenance JSON blobs needed to rebuild ``RunManifest``); the design
@@ -16,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 4
+SCHEMA_VERSION: Final[int] = 5
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -29,6 +28,7 @@ TABLES: Final[tuple[str, ...]] = (
     "verdicts",
     "derived_values",
     "check_results",
+    "executions",
     "model_calls",
     "quarantine",
     "manifest_versions",
@@ -201,6 +201,20 @@ CREATE TABLE IF NOT EXISTS check_results (
   PRIMARY KEY (run_id, paper_id, check_id)
 );
 
+CREATE TABLE IF NOT EXISTS executions (
+  execution_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  command TEXT NOT NULL,
+  isolation_tier TEXT NOT NULL,
+  exit_code INTEGER,
+  duration_ms INTEGER NOT NULL,
+  input_hash TEXT NOT NULL,
+  output_hash TEXT,
+  failure_class TEXT,
+  output_summary TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS model_calls (
   call_id TEXT PRIMARY KEY,
   run_id TEXT,
@@ -261,6 +275,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_spans_run_paper ON spans (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_claims_run_paper ON claims (run_id, paper_id);
+CREATE INDEX IF NOT EXISTS idx_executions_run_paper ON executions (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file ON quarantine (file);
 CREATE INDEX IF NOT EXISTS idx_quarantine_page ON quarantine (page);
 CREATE INDEX IF NOT EXISTS idx_quarantine_span ON quarantine (span_id);
