@@ -17,7 +17,9 @@ out_root = "~/.aivony/out"
 # not grant consent by itself.
 execution_policy = "disabled"
 
-# Vision is out of scope for this slice.
+# Vision is off by default. `aivony review` always records its effective flag
+# (`--vision` or the default `--no-vision`); this stored value is the fallback
+# for a programmatic ReviewService or the UI, which do not pass a CLI flag.
 vision_enabled = false
 
 # A paper whose assembled review request exceeds this fraction of the reviewer
@@ -87,6 +89,18 @@ model = "openrouter/auto"
 [roles.reviewer]
 provider_id = "openrouter"
 model = "openrouter/auto"
+
+# Optional demand-driven vision role. `aivony review --vision` renders only the
+# figure regions named by the reviewer's vision needs, capped at three calls per
+# paper, and stores each transcription as corroborating evidence. The provider
+# MUST declare `supports_vision = true`, `supports_json = true`, and a context
+# large enough for a figure image (at least 4096); otherwise preflight stops
+# before any image is sent. Without this role, `--vision` falls back honestly to
+# `vision_disabled` / `not_run`, and a `--mock` run with no recorded vision
+# response never invents a transcription.
+# [roles.vision]
+# provider_id = "openai"
+# model = "gpt-4o-mini"
 
 # Optional agentic inspector. It is only used with `aivony review --allow-exec`,
 # and only when its provider declares `supports_tools = true`. Without this role,

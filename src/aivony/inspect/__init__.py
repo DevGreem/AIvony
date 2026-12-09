@@ -22,6 +22,15 @@ from .tools import (
     closed_tool_specs,
     execute_tool,
 )
+from .vision import (
+    VISION_CALL_CAP,
+    VisionAttempt,
+    VisionOutcome,
+    VisionResult,
+    VisionTranscription,
+    VisionTranscriptionPayload,
+    transcribe_vision_needs,
+)
 
 __all__ = [
     "EXECUTION_TEMPLATE_ID",
@@ -31,11 +40,17 @@ __all__ = [
     "TOOL_FETCH_RESOURCE",
     "TOOL_READ_DATA_SLICE",
     "TOOL_RUN_CODE",
+    "VISION_CALL_CAP",
     "InspectorOutcome",
     "Sandbox",
     "SandboxResult",
     "ToolContext",
     "ToolOutcome",
+    "VisionAttempt",
+    "VisionOutcome",
+    "VisionResult",
+    "VisionTranscription",
+    "VisionTranscriptionPayload",
     "apply_checks",
     "closed_tool_specs",
     "detect_isolation_tier",
@@ -45,4 +60,5 @@ __all__ = [
     "redact_secrets",
     "run_checks",
     "run_inspector",
+    "transcribe_vision_needs",
 ]

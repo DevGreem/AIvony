@@ -8,19 +8,23 @@ resolving span IDs against that same visible set.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any, Final, Protocol
 
 from pydantic import ValidationError
 
+from aivony.inspect.vision import VisionTranscription
 from aivony.llm import LLMClient, LLMError, LLMResponse
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
 from aivony.types import (
     SCHEMA_VERSION,
+    BasisCode,
     CheckResult,
     CheckStatus,
     Claim,
     ClaimStatus,
+    ClaimType,
     ClaimVerdict,
     Confidence,
     DataCodeCheck,
@@ -77,6 +81,18 @@ _WEAK_TIERS: Final[frozenset[EvidenceTier]] = frozenset(
     {EvidenceTier.PAPER_TABLE, EvidenceTier.TRANSCRIPTION}
 )
 
+_MAX_TRANSCRIPTION_QUOTE_WORDS: Final[int] = 40
+_MAX_TRANSCRIPTION_QUOTE_CHARS: Final[int] = 400
+_NUMBER_RE: Final[re.Pattern[str]] = re.compile(r"\d+(?:[.,]\d+)*")
+_VISION_CONFLICT_GAP: Final[str] = (
+    "The figure transcription does not repeat the values in the claim; the stronger "
+    "evidence governs and the disagreement is recorded."
+)
+_VISION_CONTRADICTION_GAP: Final[str] = (
+    "A figure transcription was recorded but the stronger conflicting evidence governs "
+    "this claim; the transcription cannot override it."
+)
+
 _FALLBACK_TIER_BY_KIND: dict[LocatorKind, EvidenceTier] = {
     LocatorKind.PAGE_SPAN: EvidenceTier.PAPER_TABLE,
     LocatorKind.SECTION_SPAN: EvidenceTier.PAPER_TABLE,
@@ -120,6 +136,19 @@ class ReviewPolicy(PolicyModule, Protocol):
         """Return the recommendation confidence for the record."""
         ...
 
+    def verified_allowed(
+        self,
+        claim_type: ClaimType,
+        tier: EvidenceTier,
+        basis: BasisCode,
+    ) -> bool:
+        """Whether the matrix allows ``Verified`` for this combination."""
+        ...
+
+    def evidence_confidence(self, tier: EvidenceTier) -> Confidence:
+        """Map an evidence tier to its per-claim confidence level."""
+        ...
+
 
 class ReviewError(Exception):
     """A review failure with a stable class used by the service layer."""
@@ -144,6 +173,7 @@ def review_paper(
     derived_sink: Callable[[DerivedValue], None] | None = None,
     candidate_sink: Callable[[str, EvidenceCandidate], None] | None = None,
     debug_sink: Callable[[str, dict[str, Any]], None] | None = None,
+    vision_sink: Callable[[list[VisionNeed]], None] | None = None,
 ) -> DossierRecord:
     """Run the reviewer call and build a dossier record for one paper.
 
@@ -173,6 +203,7 @@ def review_paper(
         claims=claims,
         policy=policy,
         output_schema=review_response_schema(),
+        vision_enabled=manifest.vision_enabled,
     )
     try:
         response = llm.complete(Role.REVIEWER, request)
@@ -181,6 +212,8 @@ def review_paper(
     review = _decode(response)
     if debug_sink is not None:
         debug_sink("review_response", review.model_dump(mode="json"))
+    if vision_sink is not None:
+        vision_sink(list(review.vision_needs))
 
     typed_claims = _apply_claim_types(claims, review.claim_types)
     all_claim_ids = {claim.id for claim in typed_claims}
@@ -492,10 +525,19 @@ def _apply_vision(
     claims: list[Claim],
     vision_enabled: bool,
 ) -> list[ClaimVerdict]:
-    """Downgrade figure-body claims when vision is disabled."""
+    """Downgrade figure-body claims when vision is disabled.
+
+    With vision enabled the needs are still validated here; the service applies
+    successful transcriptions after the review call.
+    """
+    needed = _vision_claim_ids(vision_needs, claims)
     if vision_enabled:
         return verdicts
+    return _downgrade_claims(verdicts, needed)
 
+
+def _vision_claim_ids(vision_needs: list[VisionNeed], claims: list[Claim]) -> set[str]:
+    """Validate that every vision need names an extracted claim."""
     known = {claim.id for claim in claims}
     needed: set[str] = set()
     for need in vision_needs:
@@ -505,7 +547,14 @@ def _apply_vision(
                 f"vision need references unknown claim '{need.claim_id}'",
             )
         needed.add(need.claim_id)
+    return needed
 
+
+def _downgrade_claims(
+    verdicts: list[ClaimVerdict],
+    needed: set[str],
+) -> list[ClaimVerdict]:
+    """Downgrade every non-contradicted verdict for a claim that needs vision."""
     result: list[ClaimVerdict] = []
     for entry in verdicts:
         if entry.claim_id not in needed or entry.verdict.value is VerdictValue.CONTRADICTED:
@@ -523,6 +572,229 @@ def _apply_vision(
             )
         )
     return result
+
+
+def downgrade_vision_claims(
+    dossier: DossierRecord,
+    claim_ids: set[str] | frozenset[str],
+) -> DossierRecord:
+    """Apply the vision-disabled downgrade to the claims with no transcription."""
+    if not claim_ids or dossier.status is not PaperStatus.OK:
+        return dossier
+    return dossier.model_copy(
+        update={"evidence_check": _downgrade_claims(dossier.evidence_check, set(claim_ids))}
+    )
+
+
+def apply_vision_transcriptions(
+    dossier: DossierRecord,
+    transcriptions: list[VisionTranscription],
+    policy: ReviewPolicy,
+) -> DossierRecord:
+    """Attach successful figure transcriptions as corroborating evidence.
+
+    A transcription is tier ``transcription`` with
+    ``source_kind=vision_transcription``. It may upgrade a ``vision_disabled``
+    claim only when a non-vision reference already satisfies the policy matrix;
+    vision-only support stays ``Cannot be assessed`` with
+    ``vision_transcription_only``. A numeric disagreement with stronger evidence
+    keeps the stronger verdict and records a documented-problem gap.
+    """
+    if not transcriptions or dossier.status is not PaperStatus.OK:
+        return dossier
+    claims = {claim.id: claim for claim in dossier.main_claims}
+    by_claim: dict[str, list[Span]] = {}
+    for transcription in transcriptions:
+        for claim_id in transcription.claim_ids:
+            by_claim.setdefault(claim_id, []).append(transcription.span)
+
+    gaps = list(dossier.reporting_gaps)
+    entries: list[ClaimVerdict] = []
+    changed = False
+    gaps_changed = False
+    changed_claims: list[str] = []
+    for entry in dossier.evidence_check:
+        claim = claims.get(entry.claim_id)
+        spans = by_claim.get(entry.claim_id, [])
+        if claim is None or not spans:
+            entries.append(entry)
+            continue
+        verdict = entry.verdict
+        non_vision = [
+            reference
+            for reference in verdict.evidence_refs
+            if reference.source_kind is not SourceKind.VISION_TRANSCRIPTION
+        ]
+        strong_conflicts = [
+            reference for reference in non_vision if reference.matches_claim is False
+        ]
+        if verdict.value is VerdictValue.CONTRADICTED and strong_conflicts:
+            # A contradiction backed by stronger evidence is never softened or
+            # overturned by the figure transcription; record the tension.
+            gaps.append(
+                ReportingGap(
+                    id=_next_gap_id(gaps),
+                    gap_type=GapType.DOCUMENTED_PROBLEM,
+                    text=_VISION_CONTRADICTION_GAP,
+                    basis_refs=list(
+                        dict.fromkeys(
+                            [
+                                claim.id,
+                                *(span.span_id for span in spans),
+                                *(reference.span_id for reference in strong_conflicts),
+                            ]
+                        )
+                    ),
+                    inference=False,
+                )
+            )
+            gaps_changed = True
+            entries.append(entry)
+            continue
+        conflicts = [span for span in spans if _numbers_disagree(claim.text, span.text)]
+        if (
+            conflicts
+            and non_vision
+            and verdict.value
+            in {
+                VerdictValue.VERIFIED,
+                VerdictValue.CONTRADICTED,
+            }
+        ):
+            # The stronger evidence wins; the disagreement is auditable.
+            gaps.append(
+                ReportingGap(
+                    id=_next_gap_id(gaps),
+                    gap_type=GapType.DOCUMENTED_PROBLEM,
+                    text=_VISION_CONFLICT_GAP,
+                    basis_refs=list(
+                        dict.fromkeys(
+                            [
+                                claim.id,
+                                *(span.span_id for span in conflicts),
+                                *(reference.span_id for reference in non_vision),
+                            ]
+                        )
+                    ),
+                    inference=False,
+                )
+            )
+            gaps_changed = True
+            entries.append(entry)
+            continue
+
+        evidence = list(verdict.evidence_refs)
+        for span in spans:
+            evidence.append(_transcription_evidence(span, verdict.value))
+        updated = verdict.model_copy(update={"evidence_refs": evidence})
+
+        if verdict.value is VerdictValue.CANNOT_ASSESS and (
+            verdict.reason_code is VerdictReason.VISION_DISABLED
+        ):
+            strong_tier = _strongest_ref_tier(non_vision)
+            if (
+                strong_tier is not None
+                and claim.claim_type is not None
+                and policy.verified_allowed(claim.claim_type, strong_tier, verdict.basis_code)
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "value": VerdictValue.VERIFIED,
+                        "reason_code": VerdictReason.EVIDENCE_SUPPORTS,
+                        "evidence_confidence_rationale": (
+                            "The figure transcription corroborates the non-vision evidence "
+                            "already cited for this claim."
+                        ),
+                    }
+                )
+                changed = True
+                changed_claims.append(claim.id)
+            elif non_vision:
+                updated = updated.model_copy(
+                    update={"reason_code": VerdictReason.INFERENCE_STANDARD_NOT_MET}
+                )
+            else:
+                updated = updated.model_copy(
+                    update={"reason_code": VerdictReason.VISION_TRANSCRIPTION_ONLY}
+                )
+
+        entries.append(ClaimVerdict(claim_id=entry.claim_id, verdict=updated))
+
+    recommendation = dossier.recommendation
+    if recommendation is not None and (changed or gaps_changed):
+        verdict_map = {entry.claim_id: entry.verdict for entry in entries}
+        decision = policy.recommendation_for(dossier.main_claims, verdict_map, [], gaps)
+        if decision is not None:
+            basis_refs = list(dict.fromkeys([*changed_claims, *recommendation.basis_refs]))
+            if not basis_refs:
+                basis_refs = [gap.id for gap in gaps]
+            if not basis_refs:
+                basis_refs = [claim.id for claim in dossier.main_claims]
+            recommendation = recommendation.model_copy(
+                update={
+                    "decision": decision,
+                    "confidence": policy.recommendation_confidence(
+                        dossier.main_claims,
+                        verdict_map,
+                        dossier.parse_quality,
+                    ),
+                    "rationale": (
+                        "The figure transcription changed the evidence record; the "
+                        "recommendation follows the policy."
+                    ),
+                    "basis_refs": basis_refs,
+                }
+            )
+
+    return dossier.model_copy(
+        update={
+            "evidence_check": entries,
+            "reporting_gaps": gaps,
+            "recommendation": recommendation,
+        }
+    )
+
+
+def _transcription_evidence(span: Span, verdict: VerdictValue) -> EvidenceRef:
+    """Build a bounded evidence ref for one stored transcription span."""
+    return EvidenceRef(
+        span_id=span.span_id,
+        locator=span.to_locator(),
+        text=_bounded_quote(span.text),
+        tier=EvidenceTier.TRANSCRIPTION,
+        source_kind=SourceKind.VISION_TRANSCRIPTION,
+        matches_claim=None if verdict is VerdictValue.CONTRADICTED else True,
+    )
+
+
+def _bounded_quote(text: str) -> str:
+    """Return a short prefix of the transcription for the published dossier."""
+    words = text.split()
+    quote = " ".join(words[:_MAX_TRANSCRIPTION_QUOTE_WORDS])
+    if len(words) > _MAX_TRANSCRIPTION_QUOTE_WORDS:
+        quote += " …"
+    if len(quote) > _MAX_TRANSCRIPTION_QUOTE_CHARS:
+        quote = quote[: _MAX_TRANSCRIPTION_QUOTE_CHARS - 1].rstrip() + "…"
+    return quote
+
+
+def _numbers_disagree(claim_text: str, transcription_text: str) -> bool:
+    """Whether both texts carry numbers and none of the claim numbers appear."""
+    claim_numbers = set(_NUMBER_RE.findall(claim_text))
+    transcription_numbers = set(_NUMBER_RE.findall(transcription_text))
+    if not claim_numbers or not transcription_numbers:
+        return False
+    return claim_numbers.isdisjoint(transcription_numbers)
+
+
+def _strongest_ref_tier(references: list[EvidenceRef]) -> EvidenceTier | None:
+    """Return the strongest non-vision evidence tier among the references."""
+    for tier in EvidenceTier:
+        if tier is EvidenceTier.NONE:
+            continue
+        if any(reference.tier is tier for reference in references):
+            return tier
+    return None
 
 
 def _downgrade_weak_contradictions(

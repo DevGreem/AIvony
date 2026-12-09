@@ -129,6 +129,58 @@ check. A failed execution is recorded with one stable class (`timeout`,
 `sandbox_error`); a claim that depends on it becomes `Cannot be assessed` and
 is never `Contradicted` because the script failed.
 
+## Vision (opt-in)
+
+Vision is **off by default**. `--vision` enables a demand-driven figure stage;
+`--no-vision` records an explicit refusal. The effective choice is written to
+the run manifest, `dossier.metadata.vision_enabled`, the CLI text, and the CLI
+`--json` output.
+
+```bash
+# default: no image is sent; figure-body claims keep vision_disabled
+uv run aivony review examples/mini_paper --mock
+
+# opt in: only the regions named by the reviewer's vision_needs are rendered
+uv run aivony review examples/mini_paper --vision
+
+# explicit refusal
+uv run aivony review examples/mini_paper --no-vision
+```
+
+When vision is on, the reviewer lists the figures a claim needs. The stage
+consumes exactly that list, deduplicates by figure locator, and makes **at most
+three calls per paper** (`caps.vision_calls_per_paper`). It renders only the
+figure region at a bounded DPI (150 by default), never the whole page, and
+writes the PNG under `<run-dir>/artifacts/<paper_id>/`. Each call records the
+image SHA-256, bounding box, page, file, and provider-returned model version.
+
+The result is stored as an `image_transcription` span with tier
+`transcription` and `source_kind=vision_transcription`. It **corroborates, it
+does not prove**: a `Verified` still needs a non-vision reference that satisfies
+the policy matrix, and a vision-only `Verified` is rejected with
+`vision_transcription_only`. If a transcription disagrees with stronger
+evidence, the stronger evidence governs and a reporting gap records the
+disagreement.
+
+Privacy and cost:
+
+- the image and the full transcription stay in the local run directory/store;
+  the dossier publishes only a short quote and a locator;
+- the prompt hash covers the image hash, not its bytes, so text-only prompts
+  keep their previous hash;
+- image tokens are recorded on the `vision` call row and attributed to that
+  role in the run log;
+- a failed or malformed response stores no span and leaves the claim
+  `Cannot be assessed` with `vision_disabled`; it never invents a value.
+
+The `vision` role needs a provider with `supports_vision = true`,
+`supports_json = true`, and a context of at least 4096. Preflight stops with
+exit code 2 before the first image when the role is missing or incapable.
+`doctor` reports the role as optional information and never blocks on it. Under
+`--mock` there is no key: a missing role or an unrecorded response makes the
+stage fall back honestly (`vision_disabled`, `model_unavailable`, or
+`not_run`), and the run still succeeds.
+
 ## Measured run (pre-change)
 
 One real paper-01 run was measured with the `opencode` provider before the
@@ -314,8 +366,8 @@ token is spent.
 
 The provider must expose an OpenAI-compatible `POST /chat/completions` endpoint
 (the client builds it from `base_url`). Roles are `classifier`, `extractor`, and
-`reviewer`; a role may name its own provider and model, otherwise
-`default_provider` applies.
+`reviewer`, plus the optional `vision` role used only with `--vision`; a role
+may name its own provider and model, otherwise `default_provider` applies.
 
 ## Prices and cost
 
@@ -680,8 +732,9 @@ uv run aivony review examples/mini_paper --mock --no-checks
   read-mostly; the optional `aivony desktop` command wraps that same UI in a
   native window instead of implementing a second one. A separate
   index/failure/settings screen is not implemented yet.
-- No inspector/resolver loop and no vision: figures are cited by caption only;
-  figure-body claims become `Cannot be assessed` with `vision_disabled`.
+- No inspector/resolver loop and no vision by default: figures are cited by
+  caption only unless the run passes `--vision`; figure-body claims otherwise
+  become `Cannot be assessed` with `vision_disabled`.
 - The collection summary is `not_assessed` when fewer than two papers produce a
   dossier. The `summarizer` role is optional; without it the summary uses
   deterministic prose and the run continues.

@@ -102,7 +102,9 @@ references:
 - **OpenRouter** (`https://openrouter.ai/api/v1`, free tier in the example) for
   the classifier, extractor, and reviewer roles.
 - **OpenAI** (`https://api.openai.com/v1`) as an optional paid-tier provider
-  entry in the example; no role uses it by default.
+  entry in the example; no role uses it by default. The commented
+  `[roles.vision]` example uses it with `gpt-4o-mini` for figure-region
+  transcription when a run passes `--vision`.
 
 The **measured** paper-01 run did not use the example configuration. It used
 `opencode` at `https://opencode.ai/zen/v1` (paid tier) with these roles:

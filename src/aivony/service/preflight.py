@@ -57,6 +57,7 @@ RUNTIME_MODULES: Final[tuple[str, ...]] = (
     "httpx",
 )
 REQUIRED_ROLES: Final[tuple[Role, ...]] = (Role.EXTRACTOR, Role.CLASSIFIER, Role.REVIEWER)
+VISION_MIN_CONTEXT: Final[int] = 4096
 PROBE_PROMPT: Final[str] = "Reply with the single word ok."
 PROBE_MAX_OUTPUT_TOKENS: Final[int] = 8
 ESTIMATED_CALLS_PER_PAPER: Final[int] = 3
@@ -205,6 +206,46 @@ def inspector_available(
     return True, "ready"
 
 
+def vision_role_configured(config: AppConfig) -> bool:
+    """Whether a vision role is assigned to a provider and model."""
+    role_config = config.roles.get(Role.VISION)
+    if role_config is None or role_config.model is None or not role_config.model.strip():
+        return False
+    try:
+        provider, model = resolve_provider_config(config, Role.VISION)
+    except ProviderConfigError:
+        return False
+    return bool(provider.id.strip() and model.strip())
+
+
+def vision_available(config: AppConfig) -> tuple[bool, str]:
+    """Whether the vision role can serve an image request before any spend.
+
+    Mock runs only need a configured role; the recorded-response file decides
+    per prompt whether a call can be replayed. A real run also needs
+    ``supports_vision``, JSON output, and a positive context large enough for a
+    figure image.
+    """
+    role_config = config.roles.get(Role.VISION)
+    if role_config is None:
+        return False, "no_vision_role"
+    if role_config.model is None or not role_config.model.strip():
+        return False, "vision_role_has_no_model"
+    try:
+        provider, model = resolve_provider_config(config, Role.VISION)
+    except ProviderConfigError:
+        return False, "vision_provider_not_configured"
+    if not model.strip():
+        return False, "vision_role_has_no_model"
+    if not provider.supports_vision:
+        return False, "provider_lacks_supports_vision"
+    if not provider.supports_json:
+        return False, "provider_lacks_supports_json"
+    if provider.max_context < VISION_MIN_CONTEXT:
+        return False, "provider_context_too_small_for_vision"
+    return True, "ready"
+
+
 def doctor(
     config: AppConfig,
     out_root: str | Path,
@@ -228,6 +269,7 @@ def doctor(
         _pricing_check(config, mock=mock, pricing_path=pricing_path),
         _quota_check(config, mock=mock),
         _execution_check(config, mock=mock),
+        _vision_check(config, mock=mock),
         _output_check(output_root),
     ]
     if mock:
@@ -759,6 +801,40 @@ def _execution_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
     )
 
 
+def _vision_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report the optional vision role without ever making it a blocker."""
+    if Role.VISION not in config.roles:
+        return DoctorCheck(
+            "vision",
+            True,
+            "vision is opt-in; no vision role configured",
+        )
+    ok, reason = vision_available(config)
+    if ok:
+        try:
+            provider, model = resolve_provider_config(config, Role.VISION)
+        except ProviderConfigError:
+            return DoctorCheck("vision", True, "vision role cannot resolve its provider")
+        mode = "mock mode: recorded responses" if mock else "image requests enabled per run"
+        detail = f"vision role ready ({provider.id}/{model}); {mode}"
+        if not mock:
+            try:
+                _ = resolve_provider(config, Role.VISION)
+            except ProviderKeyError as error:
+                detail = (
+                    f"vision role configured ({provider.id}/{model}) but "
+                    f"{error.variable} is not set; --vision will fail at preflight; {mode}"
+                )
+        return DoctorCheck("vision", True, detail)
+    return DoctorCheck(
+        "vision",
+        True,
+        f"vision role configured but not ready: {reason}; --vision will be refused",
+        "set supports_vision = true, supports_json = true, and max_context >= 4096 "
+        "or remove the vision role",
+    )
+
+
 def _output_check(out_root: Path) -> DoctorCheck:
     """Prove the output root is writable with a short-lived probe file."""
     probe = out_root / f".aivony-doctor-{os.getpid()}.tmp"
@@ -834,4 +910,6 @@ __all__ = [
     "mock_responses_path",
     "plan",
     "summarizer_configured",
+    "vision_available",
+    "vision_role_configured",
 ]

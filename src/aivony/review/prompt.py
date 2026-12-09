@@ -32,6 +32,13 @@ _VISION_DISABLED_NOTICE: Final[str] = (
     "checked from a figure image, return `Cannot be assessed` with reason code "
     "`vision_disabled`; a caption is not a transcription of the figure body."
 )
+_VISION_ENABLED_NOTICE: Final[str] = (
+    "Vision is enabled for this run, but you cannot see a figure body yet. When a claim "
+    "can only be checked from a figure image, give your provisional verdict from the "
+    "visible text and list the figure in `vision_needs`; never guess the figure body. "
+    "A caption is not a transcription, and a vision transcription can corroborate but "
+    "cannot be the sole support for `Verified`."
+)
 _CHECKS_NOT_RUN_NOTICE: Final[str] = (
     "Data and code checks are not executed in this slice. Record the plan as "
     "`not_run` or `execution_disabled` and never present an unrun check as evidence."
@@ -162,8 +169,14 @@ def build_review_request(
     claims: list[Claim],
     policy: PolicyModule,
     output_schema: dict[str, Any],
+    *,
+    vision_enabled: bool = False,
 ) -> LLMRequest:
-    """Build the bounded review request over visible evidence only."""
+    """Build the bounded review request over visible evidence only.
+
+    ``vision_enabled`` only swaps the vision notice; the default prompt is kept
+    byte for byte so text-only requests and recorded mock responses still match.
+    """
     spans = [span for span in visible_spans if span.visible]
     data_lines: list[str] = [
         f"Paper ID: {_neutralize(paper_id)}",
@@ -222,12 +235,19 @@ def build_review_request(
     ]
     return LLMRequest(
         messages=[
-            LLMMessage(role="system", content=_REVIEW_SYSTEM),
+            LLMMessage(role="system", content=_review_system(vision_enabled)),
             LLMMessage(role="user", content="\n".join(lines)),
         ],
         response_schema=output_schema,
         paper_id=paper_id,
     )
+
+
+def _review_system(vision_enabled: bool) -> str:
+    """Return the review system prompt with the effective vision notice."""
+    if not vision_enabled:
+        return _REVIEW_SYSTEM
+    return _REVIEW_SYSTEM.replace(_VISION_DISABLED_NOTICE, _VISION_ENABLED_NOTICE)
 
 
 def _render_span(span: Span) -> str:

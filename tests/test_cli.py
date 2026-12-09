@@ -125,6 +125,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         max_requests: int | None = None,
         budget_usd: float | None = None,
         execution_consent: str | None = None,
+        vision_enabled: bool | None = None,
     ) -> ReviewService:
         return real_service(
             config,
@@ -139,6 +140,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             max_requests=max_requests,
             budget_usd=budget_usd,
             execution_consent=execution_consent,
+            vision_enabled=vision_enabled,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)

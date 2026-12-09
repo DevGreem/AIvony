@@ -11,7 +11,13 @@ from .prompt import (
     build_review_request,
     build_type_request,
 )
-from .reviewer import ReviewError, failure_dossier, review_paper
+from .reviewer import (
+    ReviewError,
+    apply_vision_transcriptions,
+    downgrade_vision_claims,
+    failure_dossier,
+    review_paper,
+)
 from .schema import (
     DataCodePlan,
     ReviewCandidate,
@@ -49,6 +55,7 @@ __all__ = [
     "TooLongReviewError",
     "TypeDisputeRequired",
     "apply_type_change",
+    "apply_vision_transcriptions",
     "build_extract",
     "build_extraction_request",
     "build_review_request",
@@ -56,6 +63,7 @@ __all__ = [
     "build_summarize_dossier",
     "build_type_request",
     "classify_types",
+    "downgrade_vision_claims",
     "estimate_request_tokens",
     "estimate_review",
     "extract_claims",
