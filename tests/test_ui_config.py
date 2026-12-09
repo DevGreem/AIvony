@@ -1,22 +1,25 @@
-"""NiceGUI tests for the editable Settings screen.
+"""NiceGUI tests for the structured Settings screen.
 
 The module is skipped when NiceGUI is not installed, so the offline core suite
 does not need the optional extra. A fake ``ConfigStore`` keeps the tests on the
-UI side of the boundary: no service, parser, validator, or filesystem write is
-involved.
+UI side of the boundary: no service write, parser, validator, or filesystem is
+involved; the fake only renders its documents as TOML for the advanced view.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
-from collections.abc import AsyncGenerator
+import tomllib
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from aivony.service.config_io import document_to_toml
 from aivony.ui.state import ConfigStore, UiState
 
 _CONFIG_TEXT = """\
@@ -90,6 +93,11 @@ class FakeConfigError(Exception):
     exit_code = 2
 
 
+def _parsed(text: str) -> dict[str, Any]:
+    """Parse test TOML into a fresh document mapping."""
+    return tomllib.loads(text)
+
+
 class FakeConfigStore:
     """An in-memory configuration store matching the UI protocol."""
 
@@ -99,15 +107,25 @@ class FakeConfigStore:
         path: str,
         text: str = _CONFIG_TEXT,
         example: str = _EXAMPLE_TEXT,
+        document: dict[str, Any] | None = None,
+        example_document: dict[str, Any] | None = None,
         canonical: str | None = None,
     ) -> None:
         self._path: str = path
         self._text: str = text
-        self._example: str = example
+        self._example_text: str = example
+        self._document: dict[str, Any] = copy.deepcopy(
+            document if document is not None else _parsed(text)
+        )
+        self._example_document: dict[str, Any] = copy.deepcopy(
+            example_document if example_document is not None else _parsed(example)
+        )
         self._canonical: str = text if canonical is None else canonical
         self.saved: list[str] = []
         self.imported: list[str] = []
         self.exported: list[str] = []
+        self.saved_documents: list[dict[str, Any]] = []
+        self.exported_documents: list[dict[str, Any]] = []
         self.resets: int = 0
         self.error: BaseException | None = None
 
@@ -125,17 +143,27 @@ class FakeConfigStore:
 
     def example_text(self) -> str:
         self._raise_if_error()
-        return self._example
+        return self._example_text
+
+    def load_document(self) -> dict[str, Any]:
+        self._raise_if_error()
+        return copy.deepcopy(self._document)
+
+    def example_document(self) -> dict[str, Any]:
+        self._raise_if_error()
+        return copy.deepcopy(self._example_document)
 
     def save_text(self, text: str) -> None:
         self._raise_if_error()
         self.saved.append(text)
         self._text = text
+        self._document = _parsed(text)
 
     def import_text(self, text: str) -> None:
         self._raise_if_error()
         self.imported.append(text)
         self._text = text
+        self._document = _parsed(text)
 
     def export_text(self, text: str) -> str:
         self._raise_if_error()
@@ -145,8 +173,20 @@ class FakeConfigStore:
     def reset(self) -> str:
         self._raise_if_error()
         self.resets += 1
-        self._text = self._example
-        return self._example
+        self._text = self._example_text
+        self._document = copy.deepcopy(self._example_document)
+        return self._example_text
+
+    def save_document(self, document: dict[str, Any]) -> None:
+        self._raise_if_error()
+        self.saved_documents.append(copy.deepcopy(document))
+        self._document = copy.deepcopy(document)
+        self._text = document_to_toml(document)
+
+    def export_document(self, document: dict[str, Any]) -> str:
+        self._raise_if_error()
+        self.exported_documents.append(copy.deepcopy(document))
+        return document_to_toml(document)
 
 
 @asynccontextmanager
@@ -198,16 +238,35 @@ def _factory(**kwargs: Any) -> Any:
     raise AssertionError("the settings page must not build a service")
 
 
+def _elements(user: Any, marker: str) -> list[Any]:
+    """Return the page elements carrying the marker, or an empty list."""
+    try:
+        return list(user.find(marker=marker).elements)
+    except AssertionError:
+        return []
+
+
 def _element(user: Any, marker: str) -> Any:
     """Return the first page element carrying the marker."""
-    interaction = user.find(marker=marker)
-    return next(iter(interaction.elements))
+    elements = _elements(user, marker)
+    assert elements, f"no element with marker {marker!r}"
+    return elements[0]
 
 
-def _set_editor(user: Any, text: str) -> None:
-    """Replace the TOML editor value as a user edit would."""
+def _has_marker(user: Any, marker: str) -> bool:
+    """Return whether any page element carries the marker."""
+    return bool(_elements(user, marker))
+
+
+def _set_value(user: Any, marker: str, value: Any) -> None:
+    """Set a widget value as a user edit would."""
     with user.client:
-        _element(user, "ui-config-editor").value = text
+        _element(user, marker).value = value
+
+
+def _click(user: Any, marker: str) -> None:
+    """Click one marked element."""
+    user.find(marker=marker).click()
 
 
 async def _upload_toml(user: Any, text: str) -> None:
@@ -223,7 +282,45 @@ async def _upload_toml(user: Any, text: str) -> None:
         await upload.handle_uploads([uploaded])
 
 
-def test_settings_page_shows_path_editor_and_preview(
+def _providers(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return the provider entries of a document, typed for assertions."""
+    raw = document.get("providers")
+    if not isinstance(raw, list):
+        return []
+    return [
+        cast(dict[str, Any], entry) for entry in cast(list[object], raw) if isinstance(entry, dict)
+    ]
+
+
+def _roles(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the role table of a document."""
+    raw = document.get("roles")
+    return cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+
+
+def _two_provider_store(tmp_path: Path) -> FakeConfigStore:
+    """Build a store whose document has two providers."""
+    document = _parsed(_CONFIG_TEXT)
+    provider_list = cast(list[dict[str, Any]], document["providers"])
+    assert isinstance(provider_list, list)
+    provider_list.append(
+        {
+            "id": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key_env": "AIVONY_OPENAI_KEY",
+            "tier": "paid",
+            "supports_json": True,
+            "max_context": 128000,
+        }
+    )
+    return FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text=document_to_toml(document),
+        document=document,
+    )
+
+
+def test_settings_page_renders_the_structured_form(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -239,14 +336,31 @@ def test_settings_page_shows_path_editor_and_preview(
         ) as user:
             await user.open("/settings")
             await user.should_see(store.path())
-            await user.should_see("AIVONY_OPENROUTER_KEY")
-            await user.should_see("openrouter")
-            await user.should_see("api_key_env: AIVONY_OPENROUTER_KEY")
-            await user.should_see("claims_per_paper: 12")
+            await user.should_see("Root")
+            await user.should_see("Providers")
+            await user.should_see("Roles")
             await user.should_see("Caps")
             await user.should_see("Budget")
-            await user.should_see("Roots")
-            await user.should_see("Toggles")
+            await user.should_see("Advanced TOML")
+            assert _element(user, "ui-config-default-provider").value == "openrouter"
+            assert _element(user, "ui-config-data-root").value == "~/.aivony"
+            assert _element(user, "ui-config-out-root").value == "~/.aivony/out"
+            assert _element(user, "ui-config-manifest-path").value == ""
+            assert _element(user, "ui-config-execution-policy").value == "disabled"
+            assert _element(user, "ui-config-vision-enabled").value is False
+            assert not _has_marker(user, "ui-config-resolve-enabled")
+            assert _element(user, "ui-config-too-long-threshold").value == 0.9
+            assert _element(user, "ui-config-provider-id-0").value == "openrouter"
+            assert (
+                _element(user, "ui-config-provider-api-key-env-0").value == "AIVONY_OPENROUTER_KEY"
+            )
+            assert _element(user, "ui-config-provider-tier-0").value == "free"
+            assert _element(user, "ui-config-provider-max-context-0").value == 128000
+            assert _element(user, "ui-config-role-provider-reviewer").value == "openrouter"
+            assert _element(user, "ui-config-role-model-reviewer").value == "openrouter/auto"
+            assert _element(user, "ui-config-cap-claims_per_paper").value == 12
+            assert _element(user, "ui-config-budget-max_requests").value == 32
+            assert _element(user, "ui-config-budget-budget_usd").value == 1.0
             editor = _element(user, "ui-config-editor")
             assert editor.value == _CONFIG_TEXT
             assert "sk-" not in str(editor.value)
@@ -267,19 +381,22 @@ def test_header_links_to_settings(tmp_path: Path, ui_api: tuple[Any, Any]) -> No
         ) as user:
             await user.open("/")
             await user.should_see("No runs in this session yet.")
-            user.find(marker="ui-settings-link").click()
+            _click(user, "ui-settings-link")
             await user.should_see(store.path(), retries=20)
 
     asyncio.run(scenario())
 
 
-def test_save_writes_and_reports_the_next_run(
+def test_empty_document_renders_defaults_without_inventing_a_provider(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
     _ui, build_pages = ui_api
-    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
-    new_text = _CONFIG_TEXT.replace("claims_per_paper = 12", "claims_per_paper = 8")
+    store = FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text="",
+        document={},
+    )
 
     async def scenario() -> None:
         async with _user(
@@ -289,17 +406,21 @@ def test_save_writes_and_reports_the_next_run(
             build_pages=build_pages,
         ) as user:
             await user.open("/settings")
-            _set_editor(user, new_text)
-            user.find(marker="ui-config-save").click()
+            assert _element(user, "ui-config-default-provider").value is None
+            assert not _has_marker(user, "ui-config-provider-id-0")
+            assert _element(user, "ui-config-role-provider-reviewer").value is None
+            assert _element(user, "ui-config-cap-claims_per_paper").value == 12
+            _click(user, "ui-config-save")
             await user.should_see("saved; the next run uses this configuration")
-            await user.should_see("claims_per_paper: 8")
 
     asyncio.run(scenario())
 
-    assert store.saved == [new_text]
+    saved = store.saved_documents[0]
+    assert saved["providers"] == []
+    assert saved["roles"]["reviewer"] is None
 
 
-def test_validate_checks_without_writing(
+def test_add_provider_adds_a_card_and_saves_it(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -314,16 +435,272 @@ def test_validate_checks_without_writing(
             build_pages=build_pages,
         ) as user:
             await user.open("/settings")
-            user.find(marker="ui-config-validate").click()
-            await user.should_see("valid")
+            assert not _has_marker(user, "ui-config-provider-id-1")
+            _click(user, "ui-config-provider-add")
+            assert _has_marker(user, "ui-config-provider-id-1")
+            _set_value(user, "ui-config-provider-id-1", "local")
+            _set_value(user, "ui-config-provider-base-url-1", "http://127.0.0.1:1234/v1")
+            _set_value(user, "ui-config-provider-api-key-env-1", "AIVONY_LOCAL_KEY")
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
 
     asyncio.run(scenario())
 
-    assert store.exported == [_CONFIG_TEXT]
-    assert store.saved == []
+    assert len(store.saved_documents) == 1
+    providers = _providers(store.saved_documents[0])
+    assert [provider["id"] for provider in providers] == ["openrouter", "local"]
+    assert providers[1]["base_url"] == "http://127.0.0.1:1234/v1"
+    assert providers[1]["api_key_env"] == "AIVONY_LOCAL_KEY"
 
 
-def test_invalid_save_shows_problem_cause_and_fix(
+def test_remove_provider_drops_the_card_and_the_entry(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = _two_provider_store(tmp_path)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            assert _element(user, "ui-config-provider-id-0").value == "openrouter"
+            assert _element(user, "ui-config-provider-id-1").value == "openai"
+            _click(user, "ui-config-provider-remove-0")
+            assert not _has_marker(user, "ui-config-provider-id-0")
+            assert _element(user, "ui-config-provider-id-1").value == "openai"
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    assert len(store.saved_documents) == 1
+    providers = _providers(store.saved_documents[0])
+    assert [provider["id"] for provider in providers] == ["openai"]
+
+
+def test_role_combobox_assigns_the_selected_provider(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = _two_provider_store(tmp_path)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-role-provider-reviewer", "openai")
+            _set_value(user, "ui-config-role-model-reviewer", "gpt-test")
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+            assert _element(user, "ui-config-role-provider-reviewer").value == "openai"
+
+    asyncio.run(scenario())
+
+    roles = _roles(store.saved_documents[0])
+    assert roles["reviewer"] == {"provider_id": "openai", "model": "gpt-test"}
+    assert roles["vision"] is None
+
+
+def test_caps_and_budget_save_typed_values(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-cap-claims_per_paper", 8)
+            _set_value(user, "ui-config-cap-preview_rows", 7)
+            _set_value(user, "ui-config-budget-max_requests", 16)
+            _set_value(user, "ui-config-budget-deadline_seconds", 120)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    saved = store.saved_documents[0]
+    caps = saved["caps"]
+    budget = saved["budget"]
+    assert caps["claims_per_paper"] == 8
+    assert caps["preview_rows"] == 7
+    assert isinstance(caps["preview_rows"], int)
+    assert budget["max_requests"] == 16
+    assert budget["deadline_seconds"] == 120
+    assert budget["budget_usd"] == 1.0
+
+
+def test_empty_budget_fields_are_omitted_from_the_document(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-budget-max_requests", None)
+            _set_value(user, "ui-config-budget-budget_usd", None)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    saved = store.saved_documents[0]
+    assert saved["budget"]["max_requests"] is None
+    assert saved["budget"]["budget_usd"] is None
+    assert "max_requests" not in document_to_toml(saved)
+    assert "budget_usd" not in document_to_toml(saved)
+
+
+def test_optional_provider_rate_limits_round_trip(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    document = _parsed(_CONFIG_TEXT)
+    provider_list = cast(list[dict[str, Any]], document["providers"])
+    provider_list[0]["rpm"] = 60
+    provider_list[0]["tpm"] = 9000
+    store = FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text=document_to_toml(document),
+        document=document,
+    )
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            assert _element(user, "ui-config-provider-rpm-0").value == 60
+            assert _element(user, "ui-config-provider-tpm-0").value == 9000
+            assert _element(user, "ui-config-provider-rpd-0").value is None
+            _set_value(user, "ui-config-provider-rpd-0", 100)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    provider = _providers(store.saved_documents[0])[0]
+    assert provider["requests_per_minute"] == 60
+    assert provider["tokens_per_minute"] == 9000
+    assert provider["requests_per_day"] == 100
+    assert "rpm" not in provider
+
+
+def test_resolve_switch_is_shown_and_saved_when_the_key_exists(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    document = _parsed(_CONFIG_TEXT)
+    document["resolve_enabled"] = True
+    store = FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text=document_to_toml(document),
+        document=document,
+    )
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            resolve_switch = _element(user, "ui-config-resolve-enabled")
+            assert resolve_switch.value is True
+            _set_value(user, "ui-config-resolve-enabled", False)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    assert store.saved_documents[0]["resolve_enabled"] is False
+
+
+def test_invalid_cap_shows_problem_cause_and_fix(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-cap-claims_per_paper", 0)
+            _click(user, "ui-config-save")
+            await user.should_see("caps.claims_per_paper must be at least 1")
+            await user.should_see("the value is 0")
+            await user.should_see("enter 1 or more for caps.claims_per_paper")
+            await user.should_not_see("Traceback")
+            assert _element(user, "ui-config-cap-claims_per_paper").value == 0
+
+    asyncio.run(scenario())
+
+    assert store.saved_documents == []
+
+
+def test_empty_provider_required_field_shows_an_error(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _click(user, "ui-config-provider-add")
+            _click(user, "ui-config-save")
+            await user.should_see("a provider is missing its id")
+            await user.should_see("provider card 2 has an empty id")
+            await user.should_see('enter an id such as "openrouter"')
+
+    asyncio.run(scenario())
+
+    assert store.saved_documents == []
+
+
+def test_store_error_is_rendered_without_writing(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -339,23 +716,103 @@ def test_invalid_save_shows_problem_cause_and_fix(
         ) as user:
             await user.open("/settings")
             store.error = FakeConfigError()
-            _set_editor(user, "not toml [")
-            await user.should_see("preview unavailable: the document is not valid TOML")
-            user.find(marker="ui-config-save").click()
+            _click(user, "ui-config-save")
             await user.should_see("the configuration is not valid")
             await user.should_see("claims_per_paper must be a positive integer")
             await user.should_see("set claims_per_paper to a positive integer")
             await user.should_not_see("Traceback")
-            assert _element(user, "ui-config-editor").value == "not toml ["
 
     asyncio.run(scenario())
 
-    assert store.saved == []
-    store.error = None
-    assert store.load_text() == _CONFIG_TEXT
+    assert store.saved_documents == []
 
 
-def test_import_updates_the_editor_and_saves(
+def test_advanced_toml_shows_the_same_saved_document(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-cap-claims_per_paper", 8)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+            _click(user, "ui-config-tab-advanced")
+            await user.should_see("Document (TOML)", retries=20)
+            editor = _element(user, "ui-config-editor")
+            assert "claims_per_paper = 8" in str(editor.value)
+            parsed = tomllib.loads(str(editor.value))
+            assert parsed["caps"]["claims_per_paper"] == 8
+            assert parsed["providers"][0]["id"] == "openrouter"
+
+    asyncio.run(scenario())
+
+
+def test_advanced_save_is_reflected_in_the_form(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _click(user, "ui-config-tab-advanced")
+            await user.should_see("Document (TOML)", retries=20)
+            _set_value(user, "ui-config-editor", _IMPORTED_TEXT)
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+            _click(user, "ui-config-tab-form")
+            await user.should_see("Root", retries=20)
+            assert _element(user, "ui-config-default-provider").value == "imported"
+            assert _element(user, "ui-config-provider-id-0").value == "imported"
+            assert _element(user, "ui-config-role-provider-reviewer").value == "imported"
+            assert _element(user, "ui-config-cap-claims_per_paper").value == 3
+
+    asyncio.run(scenario())
+
+    assert store.saved == [_IMPORTED_TEXT]
+
+
+def test_validate_checks_the_form_without_writing(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _click(user, "ui-config-validate")
+            await user.should_see("valid")
+
+    asyncio.run(scenario())
+
+    assert len(store.exported_documents) == 1
+    assert store.saved_documents == []
+
+
+def test_import_updates_the_form_and_the_editor(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -375,7 +832,8 @@ def test_import_updates_the_editor_and_saves(
                 "imported; the next run uses this configuration",
                 retries=20,
             )
-            await user.should_see("api_key_env: AIVONY_IMPORTED_KEY", retries=20)
+            assert _element(user, "ui-config-provider-id-0").value == "imported"
+            assert _element(user, "ui-config-role-provider-reviewer").value == "imported"
             assert _element(user, "ui-config-editor").value == _IMPORTED_TEXT
 
     asyncio.run(scenario())
@@ -383,7 +841,7 @@ def test_import_updates_the_editor_and_saves(
     assert store.imported == [_IMPORTED_TEXT]
 
 
-def test_import_error_is_visible_and_keeps_the_editor(
+def test_import_error_is_visible_and_keeps_both_views(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -403,6 +861,7 @@ def test_import_error_is_visible_and_keeps_the_editor(
             await user.should_see("the configuration is not valid", retries=20)
             await user.should_see("claims_per_paper must be a positive integer")
             assert _element(user, "ui-config-editor").value == _CONFIG_TEXT
+            assert _element(user, "ui-config-provider-id-0").value == "openrouter"
 
     asyncio.run(scenario())
 
@@ -433,12 +892,12 @@ def test_export_downloads_canonical_toml_without_a_key(
             build_pages=build_pages,
         ) as user:
             await user.open("/settings")
-            user.find(marker="ui-config-export").click()
+            _click(user, "ui-config-export")
             await user.should_see("exported; the downloaded document contains no key values")
 
     asyncio.run(scenario())
 
-    assert store.exported == [_CONFIG_TEXT]
+    assert len(store.exported_documents) == 1
     assert captured["filename"] == "config.toml"
     src = captured["src"]
     assert isinstance(src, bytes)
@@ -448,7 +907,7 @@ def test_export_downloads_canonical_toml_without_a_key(
     assert "sk-" not in document
 
 
-def test_reset_requires_confirmation_and_mentions_the_backup(
+def test_reset_requires_confirmation_and_reloads_the_form(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -463,12 +922,14 @@ def test_reset_requires_confirmation_and_mentions_the_backup(
             build_pages=build_pages,
         ) as user:
             await user.open("/settings")
-            user.find(marker="ui-config-reset").click()
+            _click(user, "ui-config-reset")
             await user.should_see("Reset the configuration?")
             assert store.resets == 0
-            user.find(marker="ui-config-reset-confirm").click()
+            _click(user, "ui-config-reset-confirm")
             await user.should_see("reset; the previous file was backed up", retries=20)
             await user.should_see("timestamped sibling")
+            assert _element(user, "ui-config-provider-id-0").value == "example"
+            assert _element(user, "ui-config-cap-claims_per_paper").value == 1
             assert _element(user, "ui-config-editor").value == _EXAMPLE_TEXT
 
     asyncio.run(scenario())
@@ -476,7 +937,7 @@ def test_reset_requires_confirmation_and_mentions_the_backup(
     assert store.resets == 1
 
 
-def test_load_example_fills_the_editor_without_writing(
+def test_load_example_fills_the_form_and_editor_without_writing(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -491,14 +952,17 @@ def test_load_example_fills_the_editor_without_writing(
             build_pages=build_pages,
         ) as user:
             await user.open("/settings")
-            user.find(marker="ui-config-example").click()
-            await user.should_see("example loaded into the editor; nothing was written")
+            _click(user, "ui-config-example")
+            await user.should_see("example loaded into the form and editor; nothing was written")
+            assert _element(user, "ui-config-provider-id-0").value == "example"
+            assert _element(user, "ui-config-provider-api-key-env-0").value == (
+                "AIVONY_EXAMPLE_KEY"
+            )
             assert _element(user, "ui-config-editor").value == _EXAMPLE_TEXT
-            await user.should_see("AIVONY_EXAMPLE_KEY")
 
     asyncio.run(scenario())
 
-    assert store.saved == []
+    assert store.saved_documents == []
     assert store.imported == []
 
 

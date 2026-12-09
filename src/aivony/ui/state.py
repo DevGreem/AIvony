@@ -56,8 +56,9 @@ class ServiceFactory(Protocol):
 class ConfigStore(Protocol):
     """The configuration backend injected into the Settings screen.
 
-    The UI never imports the service that implements this protocol. Every
-    method deals in strings; a failure is an exception whose optional
+    The UI never imports the service that implements this protocol. Text
+    methods edit the advanced TOML view; document methods edit the structured
+    form with typed values. A failure is an exception whose optional
     ``problem``/``cause``/``fix`` attributes are rendered by ``ErrorView``.
     """
 
@@ -74,6 +75,14 @@ class ConfigStore(Protocol):
     def export_text(self, text: str) -> str: ...
 
     def reset(self) -> str: ...
+
+    def load_document(self) -> dict[str, Any]: ...
+
+    def example_document(self) -> dict[str, Any]: ...
+
+    def save_document(self, document: dict[str, Any]) -> None: ...
+
+    def export_document(self, document: dict[str, Any]) -> str: ...
 
 
 class RunHistory(Protocol):

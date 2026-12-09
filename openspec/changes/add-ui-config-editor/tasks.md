@@ -35,6 +35,20 @@
 - [x] 1.7 Add `tests/test_config_io.py` for all of the above; no network, no
   NiceGUI. (evidence: `tests/test_config_io.py`, 18 tests, no network or
   NiceGUI imports.)
+- [x] 1.8 Add document-level backend methods (`load_document`,
+  `example_document`, `save_document`, `export_document`) that merge the edited
+  mapping over the current file, preserve unknown keys, validate with the CLI
+  loader, and write atomically; verify round-trip and deletion with `None`.
+  (evidence: document methods in `service/config_io.py`;
+  `tests/test_config_io.py`
+  `test_save_document_round_trips_every_section`,
+  `test_save_document_preserves_keys_the_form_did_not_send`, and
+  `test_save_document_deletes_a_key_set_to_none`.)
+- [x] 1.9 Add a generic TOML serializer for scalars, scalar lists, arrays of
+  tables, nested tables, unknown keys, and omitted `None`; verify a
+  `tomllib` round-trip. (evidence: `document_to_toml` in
+  `service/config_io.py`; `tests/test_config_io.py`
+  `test_document_to_toml_round_trips_generic_tables_and_unknown_keys`.)
 
 ## 2. Settings screen
 
@@ -61,17 +75,49 @@
 - [x] 2.6 Add `tests/test_ui_config.py` with a fake store covering save,
   invalid input, import, export, reset confirmation, load example, and the
   missing-store state; skip without NiceGUI. (evidence:
-  `tests/test_ui_config.py`, 11 tests.)
+  `tests/test_ui_config.py`, later expanded to the structured-form cases in
+  2.8–2.12.)
 - [x] 2.7 Verify the core suite and the import-boundary test still pass without
   NiceGUI; the UI package must import no service module. (evidence: full suite
   and `tests/test_ui_imports.py` pass with and without the `ui` extra.)
+- [x] 2.8 Replace the TOML-only Settings body with Form (default) and Advanced
+  TOML tabs over the same document; keep the resolved path, the permissions
+  and backup note, and problem/cause/fix errors. (evidence: `_settings_body` in
+  `ui/screens.py`; `tests/test_ui_config.py`
+  `test_settings_page_renders_the_structured_form` and
+  `test_advanced_toml_shows_the_same_saved_document`.)
+- [x] 2.9 Add root paths and toggles, provider cards with **Add provider** /
+  **Remove**, role provider comboboxes with model fields, numeric caps, and
+  numeric budget inputs; build a typed document and save it through
+  `save_document`. (evidence: `_settings_body`, `_add_provider_card`,
+  `_read_provider_card`, and `collect_document` in `ui/screens.py`;
+  `tests/test_ui_config.py` add/remove/role/caps tests.)
+- [x] 2.10 Add optional provider rate limits as number inputs that are omitted
+  when empty, and omit empty optional budget fields from the saved document.
+  (evidence: `_PROVIDER_LIMIT_FIELDS`, `_optional_whole_number`;
+  `tests/test_ui_config.py`
+  `test_optional_provider_rate_limits_round_trip` and
+  `test_empty_budget_fields_are_omitted_from_the_document`.)
+- [x] 2.11 Reload the document and the TOML after save, import, and reset; a
+  save in the advanced view is reflected in the form and a form save in the
+  TOML view. (evidence: `reload_document`, `save`, `import_upload`, and
+  `confirm_reset` in `ui/screens.py`; `tests/test_ui_config.py`
+  `test_advanced_save_is_reflected_in_the_form` and
+  `test_advanced_toml_shows_the_same_saved_document`.)
+- [x] 2.12 Reject invalid form values (empty required provider fields,
+  non-positive caps, out-of-range threshold) before any write with
+  problem/cause/fix. (evidence: `_ConfigFormError`, `_read_provider_card`, and
+  `collect_document` in `ui/screens.py`; `tests/test_ui_config.py`
+  `test_invalid_cap_shows_problem_cause_and_fix` and
+  `test_empty_provider_required_field_shows_an_error`.)
 
 ## 3. Documentation
 
 - [x] 3.1 Update `README.md` with the Settings screen, the resolved file path,
   save/import/export/reset behavior, the backup name, and the rule that keys
   remain environment variables. (evidence: `README.md` "Settings" subsection
-  and the updated limitations.)
+  now documents the Form/Advanced TOML views, add/remove provider cards, role
+  comboboxes, caps/budget inputs, and the toolbar order.)
 - [ ] 3.2 Verify the documented commands (`uv sync --extra ui`, `aivony ui`,
   `aivony desktop`) still work.
 
@@ -86,6 +132,12 @@
   saved configuration.
 - [ ] 4.4 Verify no key value, competition data, or full paper text is written
   by the screen or its tests.
+- [x] 4.5 Verify the structured form round-trip and the full suite:
+  `uv run pytest -q`, `uv run ruff check .`, `uv run pyright`, and
+  `uv run openspec validate add-ui-config-editor --strict` pass; the Settings
+  tests cover form save, add/remove, roles, caps/budget, advanced sync,
+  import/export/reset, and the missing-store state. (evidence: 954 passed
+  with the `ui` extra; full suite and checks recorded in the change report.)
 
 ## Workflow follow-up
 

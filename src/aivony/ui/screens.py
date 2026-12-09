@@ -10,14 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .state import (
     Artifact,
-    ConfigField,
-    ConfigProviderView,
-    ConfigRoleView,
     ConfigStore,
     ErrorView,
     PaperView,
@@ -25,7 +24,6 @@ from .state import (
     RunSession,
     RunView,
     UiState,
-    build_config_summary,
     build_run_view,
     escape_markdown,
 )
@@ -96,6 +94,75 @@ _STATUS_COLORS: dict[str, str] = {
     "not_run": "grey",
     "running": "blue",
 }
+
+# Form defaults mirror the documented AppConfig/Caps defaults. They are only
+# used to prefill a missing value; a saved document always carries the value.
+_CAP_FIELDS: tuple[tuple[str, int], ...] = (
+    ("claims_per_paper", 12),
+    ("vision_calls_per_paper", 3),
+    ("reviewer_tool_calls", 4),
+    ("inspector_tool_calls", 12),
+    ("data_checks_per_paper", 2),
+    ("preview_rows", 5),
+    ("preview_chars", 2000),
+)
+_BUDGET_FIELDS: tuple[tuple[str, str], ...] = (
+    ("max_requests", "Max requests"),
+    ("budget_usd", "Budget (USD)"),
+    ("deadline_seconds", "Deadline (seconds)"),
+)
+_ROLE_NAMES: tuple[str, ...] = (
+    "classifier",
+    "extractor",
+    "reviewer",
+    "summarizer",
+    "inspector",
+    "vision",
+)
+_EXECUTION_POLICIES: tuple[str, ...] = ("disabled", "allowed", "refused")
+_PROVIDER_TIERS: tuple[str, ...] = ("free", "paid")
+# ``(long key written to TOML, short alias read from older files, label, marker)``
+_PROVIDER_LIMIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
+    ("requests_per_minute", "rpm", "Requests per minute", "rpm"),
+    ("tokens_per_minute", "tpm", "Tokens per minute", "tpm"),
+    ("requests_per_day", "rpd", "Requests per day", "rpd"),
+)
+_DEFAULT_MAX_CONTEXT = 128000
+_DEFAULT_THRESHOLD = 0.9
+
+
+class _ConfigFormError(Exception):
+    """A form-level validation error rendered with problem, cause, and fix."""
+
+    problem: str
+    cause: str
+    fix: str
+    exit_code: int | None = None
+
+    def __init__(self, problem: str, *, cause: str, fix: str) -> None:
+        super().__init__(problem)
+        self.problem = problem
+        self.cause = cause
+        self.fix = fix
+
+
+@dataclass(slots=True)
+class _ProviderCard:
+    """The widgets of one editable provider card."""
+
+    index: int
+    container: Any
+    provider_id: Any
+    base_url: Any
+    api_key_env: Any
+    tier: Any
+    max_context: Any
+    max_output_tokens: Any
+    supports_json: Any
+    supports_json_schema: Any
+    supports_vision: Any
+    supports_tools: Any
+    limits: dict[str, Any]
 
 
 def build_pages(
@@ -335,8 +402,10 @@ def build_pages(
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
             ui.label("Settings").classes("text-2xl font-bold")
             ui.label(
-                "Edit the effective TOML configuration. Provider keys are environment "
-                "variables: this screen shows the api_key_env name only, never a value."
+                "Edit the effective configuration with a structured form, or switch to the "
+                "advanced TOML view for fields the form does not expose. Provider keys are "
+                "environment variables: this screen shows the api_key_env name only, never a "
+                "value."
             ).classes("text-sm text-grey-7 whitespace-pre-wrap")
             if config_store is None:
                 with ui.card().classes("w-full"):
@@ -368,14 +437,166 @@ async def _execute_run(
     session.finish(view)
 
 
+def _document_table(document: Mapping[str, Any], key: str) -> dict[str, Any]:
+    """Copy one nested table from a parsed document."""
+    raw = document.get(key)
+    if not isinstance(raw, dict):
+        return {}
+    return dict(cast(dict[str, Any], raw))
+
+
+def _document_providers(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Copy the provider entries that the form can render."""
+    raw = document.get("providers")
+    if not isinstance(raw, list):
+        return []
+    providers: list[dict[str, Any]] = []
+    for item in cast(list[object], raw):
+        if isinstance(item, dict):
+            providers.append(dict(cast(dict[str, Any], item)))
+    return providers
+
+
+def _document_text(document: Mapping[str, Any], key: str) -> str:
+    """Read an optional string field, returning an empty string when absent."""
+    value = document.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _document_bool(document: Mapping[str, Any], key: str, *, default: bool) -> bool:
+    """Read a boolean field, falling back to the documented default."""
+    value = document.get(key)
+    return value if isinstance(value, bool) else default
+
+
+def _document_int(document: Mapping[str, Any], key: str, *, default: int) -> int:
+    """Read an integer field, falling back to the documented default."""
+    value = document.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
+
+
+def _document_float(document: Mapping[str, Any], key: str, *, default: float) -> float:
+    """Read a numeric field, falling back to the documented default."""
+    value = document.get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return default
+
+
+def _provider_optional_int(provider: Mapping[str, Any], *keys: str) -> int | None:
+    """Read the first integer value among the accepted provider limit keys."""
+    for key in keys:
+        value = provider.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _widget_text(widget: Any) -> str:
+    """Read and trim the current value of a text widget."""
+    value = getattr(widget, "value", None)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _widget_number(widget: Any) -> float | None:
+    """Read the current value of a number widget."""
+    value = getattr(widget, "value", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _widget_bool(widget: Any) -> bool:
+    """Read the current value of a switch."""
+    return bool(getattr(widget, "value", False))
+
+
+def _whole_number(
+    widget: Any,
+    *,
+    field: str,
+    default: int,
+    minimum: int | None,
+) -> int:
+    """Convert a number widget to an integer or raise a form error."""
+    number = _widget_number(widget)
+    if number is None:
+        return default
+    if number != int(number):
+        raise _ConfigFormError(
+            f"{field} must be a whole number",
+            cause=f"the form contains the fractional value {number}",
+            fix=f"enter an integer for {field}",
+        )
+    value = int(number)
+    if minimum is not None and value < minimum:
+        raise _ConfigFormError(
+            f"{field} must be at least {minimum}",
+            cause=f"the value is {value}",
+            fix=f"enter {minimum} or more for {field}",
+        )
+    return value
+
+
+def _optional_whole_number(widget: Any, *, field: str, minimum: int | None) -> int | None:
+    """Convert an optional number widget to an integer or ``None``."""
+    if _widget_number(widget) is None:
+        return None
+    return _whole_number(widget, field=field, default=0, minimum=minimum)
+
+
+def _optional_float(widget: Any, *, field: str) -> float | None:
+    """Convert an optional number widget to a non-negative float or ``None``."""
+    number = _widget_number(widget)
+    if number is None:
+        return None
+    if number < 0.0:
+        raise _ConfigFormError(
+            f"{field} must not be negative",
+            cause=f"the form contains {number}",
+            fix=f"enter zero or a positive number for {field}",
+        )
+    return number
+
+
+def _threshold_value(widget: Any) -> float:
+    """Read the too-long threshold and keep it in its allowed interval."""
+    number = _widget_number(widget)
+    if number is None:
+        return _DEFAULT_THRESHOLD
+    if not 0.0 < number <= 1.0:
+        raise _ConfigFormError(
+            "too_long_threshold must be greater than 0 and at most 1",
+            cause=f"the form contains {number}",
+            fix="enter a fraction such as 0.9 for 90% of the provider context",
+        )
+    return number
+
+
+def _provider_options(provider_ids: list[str], current: str) -> list[str]:
+    """Build select options while keeping a value that is no longer listed."""
+    options = [provider_id for provider_id in provider_ids if provider_id]
+    if current and current not in options:
+        options.append(current)
+    return list(dict.fromkeys(options))
+
+
 def _settings_body(config_store: ConfigStore) -> None:
-    """Render the editable configuration document and its safe preview."""
+    """Render the structured configuration form and the advanced TOML view."""
     load_error: ErrorView | None = None
+    try:
+        document = config_store.load_document()
+    except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
+        document = {}
+        load_error = ErrorView.from_exception(error)
     try:
         initial_text = config_store.load_text()
     except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
         initial_text = ""
-        load_error = ErrorView.from_exception(error)
+        if load_error is None:
+            load_error = ErrorView.from_exception(error)
 
     with ui.card().classes("w-full"):
         ui.label("Configuration file").classes("text-lg font-semibold")
@@ -387,36 +608,292 @@ def _settings_body(config_store: ConfigStore) -> None:
     if load_error is not None:
         _error_card(load_error, title="Configuration not loaded")
 
-    with ui.card().classes("w-full"):
-        ui.label("Document (TOML)").classes("text-lg font-semibold")
-        editor = (
-            ui.textarea("Configuration", value=initial_text)
-            .classes("w-full font-mono")
-            .props("rows=20")
-        )
-        editor.mark("ui-config-editor")
-        ui.label(
-            "Save validates with the same loader as the CLI. Invalid input changes "
-            "nothing; a reset copies the current file to a timestamped backup first."
-        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+    provider_cards: list[_ProviderCard] = []
+    widgets: dict[str, Any] = {}
+    has_resolve_enabled = "resolve_enabled" in document
 
-    with ui.card().classes("w-full"):
-        ui.label("Preview (read-only)").classes("text-lg font-semibold")
-        ui.label(
-            "Values are read from the document above. Missing values are shown as not "
-            "set and fall back to the service defaults; the provider key is only the "
-            "environment variable name."
-        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
-        preview = ui.column().classes("w-full gap-1").mark("ui-config-preview")
+    with ui.tabs() as tabs:
+        form_tab = ui.tab("Form").mark("ui-config-tab-form")
+        advanced_tab = ui.tab("Advanced TOML").mark("ui-config-tab-advanced")
+    panels = ui.tab_panels(tabs, value=form_tab).classes("w-full")
+    with panels:
+        with ui.tab_panel(form_tab):
+            form_holder = ui.column().classes("w-full gap-4")
+        with ui.tab_panel(advanced_tab), ui.card().classes("w-full"):
+            ui.label("Document (TOML)").classes("text-lg font-semibold")
+            editor = (
+                ui.textarea("Configuration", value=initial_text)
+                .classes("w-full font-mono")
+                .props("rows=20")
+            )
+            editor.mark("ui-config-editor")
+            ui.label(
+                "Advanced view over the same document. Save validates with the same "
+                "loader as the CLI; invalid input changes nothing. Switch back to Form "
+                "to see a saved document as structured fields."
+            ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+
+    def active_view() -> str:
+        """Return which tab the toolbar acts on."""
+        value = tabs.value
+        if value is advanced_tab:
+            return "advanced"
+        if isinstance(value, str) and value == "Advanced TOML":
+            return "advanced"
+        return "form"
+
+    def render_form() -> None:
+        """Rebuild the form from the current document mapping."""
+        nonlocal provider_cards, widgets
+        form_holder.clear()
+        provider_cards = []
+        widgets = {}
+        provider_ids = [
+            provider_id
+            for provider in _document_providers(document)
+            if (provider_id := _document_text(provider, "id"))
+        ]
+
+        def add_provider() -> None:
+            """Append a blank provider card without touching the file."""
+            _add_provider_card(providers_container, {}, provider_cards)
+
+        with form_holder:
+            with ui.card().classes("w-full"):
+                ui.label("Root").classes("text-lg font-semibold")
+                ui.label(
+                    "Paths and deployment defaults. Keys stay environment variables; the "
+                    "screen shows only api_key_env names."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+                current_default = _document_text(document, "default_provider")
+                widgets["default_provider"] = (
+                    ui.select(
+                        _provider_options(provider_ids, current_default),
+                        label="Default provider",
+                        value=current_default or None,
+                        clearable=True,
+                        with_input=True,
+                        new_value_mode="add-unique",
+                    )
+                    .classes("w-full")
+                    .mark("ui-config-default-provider")
+                )
+                widgets["data_root"] = (
+                    ui.input(
+                        "data_root",
+                        value=_document_text(document, "data_root"),
+                    )
+                    .classes("w-full")
+                    .mark("ui-config-data-root")
+                )
+                widgets["out_root"] = (
+                    ui.input(
+                        "out_root",
+                        value=_document_text(document, "out_root"),
+                    )
+                    .classes("w-full")
+                    .mark("ui-config-out-root")
+                )
+                widgets["manifest_path"] = (
+                    ui.input(
+                        "manifest_path (optional)",
+                        value=_document_text(document, "manifest_path"),
+                    )
+                    .classes("w-full")
+                    .mark("ui-config-manifest-path")
+                )
+                with ui.row().classes("w-full gap-3 flex-wrap"):
+                    current_policy = _document_text(document, "execution_policy") or "disabled"
+                    policy_options = list(dict.fromkeys([*_EXECUTION_POLICIES, current_policy]))
+                    widgets["execution_policy"] = (
+                        ui.select(
+                            policy_options,
+                            label="execution_policy",
+                            value=current_policy,
+                        )
+                        .classes("min-w-48")
+                        .mark("ui-config-execution-policy")
+                    )
+                    widgets["too_long_threshold"] = (
+                        ui.number(
+                            "too_long_threshold (0-1)",
+                            value=_document_float(
+                                document,
+                                "too_long_threshold",
+                                default=_DEFAULT_THRESHOLD,
+                            ),
+                            min=0.0,
+                            max=1.0,
+                            step=0.01,
+                            precision=3,
+                        )
+                        .classes("min-w-48")
+                        .mark("ui-config-too-long-threshold")
+                    )
+                with ui.row().classes("items-center gap-6"):
+                    widgets["vision_enabled"] = ui.switch(
+                        "vision_enabled",
+                        value=_document_bool(document, "vision_enabled", default=False),
+                    ).mark("ui-config-vision-enabled")
+                    if has_resolve_enabled:
+                        widgets["resolve_enabled"] = ui.switch(
+                            "resolve_enabled",
+                            value=_document_bool(document, "resolve_enabled", default=False),
+                        ).mark("ui-config-resolve-enabled")
+
+            with ui.card().classes("w-full"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Providers").classes("text-lg font-semibold")
+                    ui.button("Add provider", on_click=add_provider).mark("ui-config-provider-add")
+                ui.label(
+                    "Add one card per OpenAI-compatible endpoint. Remove a card to drop it "
+                    "from the document; a role that still references it is reported as invalid."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+                providers_container = ui.column().classes("w-full gap-2")
+            for provider in _document_providers(document):
+                _add_provider_card(providers_container, provider, provider_cards)
+
+            with ui.card().classes("w-full"):
+                ui.label("Roles").classes("text-lg font-semibold")
+                ui.label(
+                    "Pick a provider and an optional model. An empty provider leaves the role "
+                    "unassigned; the form never invents a provider."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+                roles_table = _document_table(document, "roles")
+                for role in _ROLE_NAMES:
+                    raw_role = roles_table.get(role)
+                    role_table = (
+                        cast(dict[str, Any], raw_role) if isinstance(raw_role, dict) else {}
+                    )
+                    current_provider = _document_text(role_table, "provider_id")
+                    current_model = _document_text(role_table, "model")
+                    with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                        ui.label(role).classes("w-24 font-medium")
+                        widgets[f"role_provider_{role}"] = (
+                            ui.select(
+                                _provider_options(provider_ids, current_provider),
+                                label="provider",
+                                value=current_provider or None,
+                                clearable=True,
+                                with_input=True,
+                                new_value_mode="add-unique",
+                            )
+                            .classes("min-w-48")
+                            .mark(f"ui-config-role-provider-{role}")
+                        )
+                        widgets[f"role_model_{role}"] = (
+                            ui.input("model", value=current_model)
+                            .classes("min-w-48")
+                            .mark(f"ui-config-role-model-{role}")
+                        )
+
+            with ui.card().classes("w-full"):
+                ui.label("Caps").classes("text-lg font-semibold")
+                ui.label("Every cap must be a positive integer.").classes("text-xs text-grey-7")
+                caps_table = _document_table(document, "caps")
+                with ui.row().classes("w-full gap-3 flex-wrap"):
+                    for name, default in _CAP_FIELDS:
+                        widgets[f"cap_{name}"] = (
+                            ui.number(
+                                name,
+                                value=_document_int(caps_table, name, default=default),
+                                min=1,
+                                step=1,
+                                precision=0,
+                            )
+                            .classes("min-w-40")
+                            .mark(f"ui-config-cap-{name}")
+                        )
+
+            with ui.card().classes("w-full"):
+                ui.label("Budget").classes("text-lg font-semibold")
+                ui.label("Optional guards: leave a field empty to omit it.").classes(
+                    "text-xs text-grey-7"
+                )
+                budget_table = _document_table(document, "budget")
+                with ui.row().classes("w-full gap-3 flex-wrap"):
+                    for name, label in _BUDGET_FIELDS:
+                        raw_budget = budget_table.get(name)
+                        numeric = (
+                            float(raw_budget)
+                            if isinstance(raw_budget, (int, float))
+                            and not isinstance(raw_budget, bool)
+                            else None
+                        )
+                        widgets[f"budget_{name}"] = (
+                            ui.number(label, value=numeric)
+                            .classes("min-w-40")
+                            .mark(f"ui-config-budget-{name}")
+                        )
+
+    def collect_document() -> dict[str, Any]:
+        """Build a typed document mapping from the current form widgets."""
+        providers = [_read_provider_card(card) for card in provider_cards]
+
+        roles: dict[str, Any] = {}
+        for role in _ROLE_NAMES:
+            provider_id = _widget_text(widgets[f"role_provider_{role}"])
+            model = _widget_text(widgets[f"role_model_{role}"])
+            if provider_id:
+                role_entry: dict[str, Any] = {"provider_id": provider_id}
+                if model:
+                    role_entry["model"] = model
+                roles[role] = role_entry
+            else:
+                roles[role] = None
+
+        caps = {
+            name: _whole_number(
+                widgets[f"cap_{name}"],
+                field=f"caps.{name}",
+                default=default,
+                minimum=1,
+            )
+            for name, default in _CAP_FIELDS
+        }
+        budget: dict[str, Any] = {
+            "max_requests": _optional_whole_number(
+                widgets["budget_max_requests"],
+                field="budget.max_requests",
+                minimum=1,
+            ),
+            "budget_usd": _optional_float(
+                widgets["budget_budget_usd"],
+                field="budget.budget_usd",
+            ),
+            "deadline_seconds": _optional_whole_number(
+                widgets["budget_deadline_seconds"],
+                field="budget.deadline_seconds",
+                minimum=1,
+            ),
+        }
+
+        collected: dict[str, Any] = {
+            "default_provider": _widget_text(widgets["default_provider"]) or None,
+            "data_root": _widget_text(widgets["data_root"]) or None,
+            "out_root": _widget_text(widgets["out_root"]) or None,
+            "manifest_path": _widget_text(widgets["manifest_path"]) or None,
+            "execution_policy": _widget_text(widgets["execution_policy"]) or "disabled",
+            "vision_enabled": _widget_bool(widgets["vision_enabled"]),
+            "too_long_threshold": _threshold_value(widgets["too_long_threshold"]),
+            "providers": providers,
+            "roles": roles,
+            "caps": caps,
+            "budget": budget,
+        }
+        if has_resolve_enabled:
+            collected["resolve_enabled"] = _widget_bool(widgets["resolve_enabled"])
+        return collected
+
+    def reload_document() -> None:
+        """Read the saved document back and rebuild the form from it."""
+        nonlocal document, has_resolve_enabled
+        document = config_store.load_document()
+        has_resolve_enabled = "resolve_enabled" in document
+        render_form()
 
     status = ui.label("").classes("text-sm whitespace-pre-wrap").mark("ui-config-status")
     error_box = ui.column().classes("w-full").mark("ui-config-error")
-
-    def refresh_preview() -> None:
-        """Re-render the summary from the current editor text."""
-        _render_config_preview(preview, editor.value or "")
-
-    editor.on_value_change(refresh_preview)
 
     def clear_messages() -> None:
         """Clear the previous success or error before a new action."""
@@ -430,32 +907,41 @@ def _settings_body(config_store: ConfigStore) -> None:
             _error_card(ErrorView.from_exception(error), title="Configuration error")
 
     def save() -> None:
-        """Validate and write the editor text through the injected store."""
+        """Validate and write the active view, then refresh the other view."""
         clear_messages()
         try:
-            config_store.save_text(editor.value or "")
+            if active_view() == "advanced":
+                config_store.save_text(editor.value or "")
+            else:
+                config_store.save_document(collect_document())
+            reload_document()
+            editor.set_value(config_store.load_text())
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
-        refresh_preview()
         status.set_text("saved; the next run uses this configuration")
 
     def validate() -> None:
-        """Validate the text without writing anything."""
+        """Validate the active view without writing anything."""
         clear_messages()
         try:
-            config_store.export_text(editor.value or "")
+            if active_view() == "advanced":
+                _ = config_store.export_text(editor.value or "")
+            else:
+                _ = config_store.export_document(collect_document())
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
-        refresh_preview()
         status.set_text("valid")
 
     def export() -> None:
-        """Download the canonical TOML for the current editor text."""
+        """Download canonical TOML for the active view."""
         clear_messages()
         try:
-            canonical = config_store.export_text(editor.value or "")
+            if active_view() == "advanced":
+                canonical = config_store.export_text(editor.value or "")
+            else:
+                canonical = config_store.export_document(collect_document())
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
@@ -467,35 +953,38 @@ def _settings_body(config_store: ConfigStore) -> None:
         status.set_text("exported; the downloaded document contains no key values")
 
     def load_example() -> None:
-        """Fill the editor with the shipped example without writing it."""
+        """Fill the form and the editor with the shipped example without writing."""
+        nonlocal document, has_resolve_enabled
         clear_messages()
         try:
-            example = config_store.example_text()
+            document = config_store.example_document()
+            example_text = config_store.example_text()
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
-        editor.set_value(example)
-        refresh_preview()
-        status.set_text("example loaded into the editor; nothing was written")
+        has_resolve_enabled = "resolve_enabled" in document
+        render_form()
+        editor.set_value(example_text)
+        status.set_text("example loaded into the form and editor; nothing was written")
 
     def confirm_reset() -> None:
-        """Back up and replace the file after confirmation, then refresh the editor."""
+        """Back up and replace the file after confirmation, then reload both views."""
         reset_dialog.close()
         clear_messages()
         try:
             new_text = config_store.reset()
+            reload_document()
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
         editor.set_value(new_text)
-        refresh_preview()
         status.set_text(
             "reset; the previous file was backed up as a timestamped sibling and the "
             "example is now active"
         )
 
     async def import_upload(event: Any) -> None:
-        """Validate and save the uploaded TOML, then show it in the editor."""
+        """Validate and save the uploaded TOML, then show it in both views."""
         clear_messages()
         try:
             text = await event.file.text()
@@ -504,11 +993,11 @@ def _settings_body(config_store: ConfigStore) -> None:
             return
         try:
             config_store.import_text(text)
+            reload_document()
+            editor.set_value(config_store.load_text())
         except Exception as error:  # noqa: BLE001 - render problem/cause/fix
             show_error(error)
             return
-        editor.set_value(text)
-        refresh_preview()
         status.set_text("imported; the next run uses this configuration")
 
     with ui.dialog() as reset_dialog, ui.card():
@@ -533,57 +1022,198 @@ def _settings_body(config_store: ConfigStore) -> None:
         auto_upload=True,
     ).props("accept=.toml").classes("w-full").mark("ui-config-import")
 
-    refresh_preview()
+    render_form()
 
 
-def _render_config_preview(container: Any, text: str) -> None:
-    """Render the parsed document, or an explicit unavailable state."""
-    container.clear()
-    summary = build_config_summary(text)
-    with container:
-        if summary is None:
-            ui.label("preview unavailable: the document is not valid TOML").classes("text-orange-8")
-            return
-        ui.label("Providers").classes("font-semibold")
-        if not summary.providers:
-            ui.label("none configured").classes("text-xs text-grey-7")
-        for provider in summary.providers:
-            _preview_provider(provider)
-        ui.label("Roles").classes("font-semibold mt-2")
-        if not summary.roles:
-            ui.label("none configured").classes("text-xs text-grey-7")
-        for role in summary.roles:
-            _preview_role(role)
-        _preview_fields("Caps", summary.caps)
-        _preview_fields("Budget", summary.budget)
-        _preview_fields("Roots", summary.roots)
-        _preview_fields("Toggles", summary.toggles)
+def _add_provider_card(
+    container: Any,
+    provider: Mapping[str, Any],
+    cards: list[_ProviderCard],
+) -> None:
+    """Append one editable provider card to the providers container."""
+    index = max((card.index for card in cards), default=-1) + 1
+    provider_id = _document_text(provider, "id")
+    tier = _document_text(provider, "tier") or "free"
+    max_output = _provider_optional_int(provider, "max_output_tokens")
+    card_holder: list[_ProviderCard] = []
+
+    def remove() -> None:
+        """Drop this card from the form without writing the file."""
+        card = card_holder[0]
+        cards.remove(card)
+        card.container.delete()
+
+    with container, ui.card().classes("w-full") as card_container:
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label(f"Provider {index + 1}").classes("font-semibold")
+            ui.button("Remove", on_click=remove).mark(f"ui-config-provider-remove-{index}")
+        with ui.row().classes("w-full gap-3 flex-wrap"):
+            id_input = (
+                ui.input("id", value=provider_id, placeholder="openrouter")
+                .classes("min-w-40")
+                .mark(f"ui-config-provider-id-{index}")
+            )
+            base_url = (
+                ui.input(
+                    "base_url",
+                    value=_document_text(provider, "base_url"),
+                    placeholder="https://openrouter.ai/api/v1",
+                )
+                .classes("min-w-64")
+                .mark(f"ui-config-provider-base-url-{index}")
+            )
+            api_key_env = (
+                ui.input(
+                    "api_key_env",
+                    value=_document_text(provider, "api_key_env"),
+                    placeholder="AIVONY_OPENROUTER_KEY",
+                )
+                .classes("min-w-48")
+                .mark(f"ui-config-provider-api-key-env-{index}")
+            )
+            tier_select = (
+                ui.select(
+                    list(dict.fromkeys([*_PROVIDER_TIERS, tier])),
+                    label="tier",
+                    value=tier,
+                )
+                .classes("min-w-32")
+                .mark(f"ui-config-provider-tier-{index}")
+            )
+        with ui.row().classes("w-full gap-3 flex-wrap"):
+            max_context = (
+                ui.number(
+                    "max_context",
+                    value=_document_int(
+                        provider,
+                        "max_context",
+                        default=_DEFAULT_MAX_CONTEXT,
+                    ),
+                    min=1,
+                    step=1,
+                    precision=0,
+                )
+                .classes("min-w-36")
+                .mark(f"ui-config-provider-max-context-{index}")
+            )
+            max_output_tokens = (
+                ui.number(
+                    "max_output_tokens (optional)",
+                    value=max_output,
+                    min=1,
+                    step=1,
+                    precision=0,
+                )
+                .classes("min-w-44")
+                .mark(f"ui-config-provider-max-output-tokens-{index}")
+            )
+        with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+            supports_json = ui.switch(
+                "supports_json",
+                value=_document_bool(provider, "supports_json", default=True),
+            ).mark(f"ui-config-provider-supports-json-{index}")
+            supports_json_schema = ui.switch(
+                "supports_json_schema",
+                value=_document_bool(provider, "supports_json_schema", default=False),
+            ).mark(f"ui-config-provider-supports-json-schema-{index}")
+            supports_vision = ui.switch(
+                "supports_vision",
+                value=_document_bool(provider, "supports_vision", default=False),
+            ).mark(f"ui-config-provider-supports-vision-{index}")
+            supports_tools = ui.switch(
+                "supports_tools",
+                value=_document_bool(provider, "supports_tools", default=False),
+            ).mark(f"ui-config-provider-supports-tools-{index}")
+        with ui.row().classes("w-full gap-3 flex-wrap"):
+            limits: dict[str, Any] = {}
+            for long_key, short_key, label, marker in _PROVIDER_LIMIT_FIELDS:
+                limits[long_key] = (
+                    ui.number(
+                        f"{label} (optional)",
+                        value=_provider_optional_int(provider, long_key, short_key),
+                        min=1,
+                        step=1,
+                        precision=0,
+                    )
+                    .classes("min-w-44")
+                    .mark(f"ui-config-provider-{marker}-{index}")
+                )
+
+    card = _ProviderCard(
+        index=index,
+        container=card_container,
+        provider_id=id_input,
+        base_url=base_url,
+        api_key_env=api_key_env,
+        tier=tier_select,
+        max_context=max_context,
+        max_output_tokens=max_output_tokens,
+        supports_json=supports_json,
+        supports_json_schema=supports_json_schema,
+        supports_vision=supports_vision,
+        supports_tools=supports_tools,
+        limits=limits,
+    )
+    card_holder.append(card)
+    cards.append(card)
 
 
-def _preview_provider(provider: ConfigProviderView) -> None:
-    """Render one provider without any key value."""
-    with ui.card().classes("w-full"):
-        ui.label(f"{provider.provider_id} ({provider.tier})").classes("font-semibold break-all")
-        ui.label(f"base_url: {provider.base_url}").classes("text-xs break-all")
-        ui.label(f"api_key_env: {provider.api_key_env}").classes("text-xs break-all")
-        if provider.supports:
-            ui.label(f"supports: {', '.join(provider.supports)}").classes("text-xs")
-        ui.label(f"max_context: {provider.max_context}").classes("text-xs")
-        if provider.max_output_tokens != "not set":
-            ui.label(f"max_output_tokens: {provider.max_output_tokens}").classes("text-xs")
+def _read_provider_card(card: _ProviderCard) -> dict[str, Any]:
+    """Read one provider card into a typed mapping or raise a form error."""
+    provider_id = _widget_text(card.provider_id)
+    if not provider_id:
+        raise _ConfigFormError(
+            "a provider is missing its id",
+            cause=f"provider card {card.index + 1} has an empty id",
+            fix='enter an id such as "openrouter" or remove the card',
+        )
+    base_url = _widget_text(card.base_url)
+    if not base_url:
+        raise _ConfigFormError(
+            f"provider '{provider_id}' is missing its base_url",
+            cause="a provider must name an OpenAI-compatible endpoint",
+            fix="enter a URL such as https://openrouter.ai/api/v1 or remove the card",
+        )
+    api_key_env = _widget_text(card.api_key_env)
+    if not api_key_env:
+        raise _ConfigFormError(
+            f"provider '{provider_id}' is missing its api_key_env",
+            cause="the configuration names the environment variable, never the key value",
+            fix="enter the variable name such as AIVONY_OPENROUTER_KEY or remove the card",
+        )
 
-
-def _preview_role(role: ConfigRoleView) -> None:
-    """Render one role assignment."""
-    model = role.model or "provider default model"
-    ui.label(f"{role.role}: {role.provider_id} / {model}").classes("text-sm break-all")
-
-
-def _preview_fields(title: str, fields: tuple[ConfigField, ...]) -> None:
-    """Render one labeled group from the parsed document."""
-    ui.label(title).classes("font-semibold mt-2")
-    for item in fields:
-        ui.label(f"{item.label}: {item.value}").classes("text-sm break-all")
+    provider: dict[str, Any] = {
+        "id": provider_id,
+        "base_url": base_url,
+        "api_key_env": api_key_env,
+        "tier": _widget_text(card.tier) or "free",
+        "supports_json": _widget_bool(card.supports_json),
+        "supports_json_schema": _widget_bool(card.supports_json_schema),
+        "supports_vision": _widget_bool(card.supports_vision),
+        "supports_tools": _widget_bool(card.supports_tools),
+        "max_context": _whole_number(
+            card.max_context,
+            field=f"provider '{provider_id}' max_context",
+            default=_DEFAULT_MAX_CONTEXT,
+            minimum=1,
+        ),
+    }
+    max_output = _optional_whole_number(
+        card.max_output_tokens,
+        field=f"provider '{provider_id}' max_output_tokens",
+        minimum=1,
+    )
+    if max_output is not None:
+        provider["max_output_tokens"] = max_output
+    for long_key, _short_key, _label, _marker in _PROVIDER_LIMIT_FIELDS:
+        limit = _optional_whole_number(
+            card.limits[long_key],
+            field=f"provider '{provider_id}' {long_key}",
+            minimum=1,
+        )
+        if limit is not None:
+            provider[long_key] = limit
+    return provider
 
 
 def _header() -> None:

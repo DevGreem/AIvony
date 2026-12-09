@@ -11,12 +11,15 @@ variables through ``api_key_env``, and export is a pure function of the text.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import tempfile
-from datetime import UTC, datetime
+import tomllib
+from collections.abc import Mapping
+from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from aivony.types import AppConfig
 
@@ -149,6 +152,65 @@ def config_to_toml(config: AppConfig) -> str:
     return "\n\n".join(sections) + "\n"
 
 
+def document_to_toml(document: Mapping[str, Any]) -> str:
+    """Render an arbitrary TOML document as canonical text.
+
+    Unlike :func:`config_to_toml`, this serializer does not require an
+    :class:`AppConfig`: it keeps unknown keys, nested tables, arrays of tables,
+    and scalar lists so a form edit never drops a field it does not understand.
+    ``None`` values are omitted, which is how the form deletes an optional key
+    before the merge.
+    """
+    body = _render_table_body(document, ())
+    if not body:
+        return ""
+    return body + "\n"
+
+
+def load_document() -> dict[str, Any]:
+    """Parse the effective TOML document, falling back to the shipped example.
+
+    A missing file is not an error: the screen starts from the documented
+    example so it can be reviewed and saved. A present but invalid document is
+    an actionable ``ConfigError``.
+    """
+    return _parse_document(load_config_text(), description="the configuration document")
+
+
+def example_document() -> dict[str, Any]:
+    """Parse the shipped example document, or the canonical default one."""
+    return _parse_document(example_config_text(), description="the example configuration")
+
+
+def save_document(document: Mapping[str, Any]) -> None:
+    """Merge, validate, and atomically write a form document.
+
+    The edited mapping is merged over the current file so a key the form does
+    not expose survives the save. A ``None`` value deletes a key from the
+    merged document. The result is validated with the CLI loader before the
+    atomic write; an invalid document leaves the previous file untouched.
+
+    Raises:
+        ConfigError: if the current or merged document is invalid.
+    """
+    merged = _merge_documents(_current_document(), document)
+    text = document_to_toml(merged)
+    _ = parse_config_text(text)
+    _write_atomic(resolve_config_file(), text)
+
+
+def export_document(document: Mapping[str, Any]) -> str:
+    """Return canonical TOML for a form document without writing it.
+
+    Export merges exactly like :func:`save_document`, validates with the same
+    loader, and never reads the environment, so it cannot leak a key value.
+    """
+    merged = _merge_documents(_current_document(), document)
+    text = document_to_toml(merged)
+    _ = parse_config_text(text)
+    return text
+
+
 def save_config_text(text: str) -> AppConfig:
     """Validate the document and replace the resolved file atomically.
 
@@ -220,6 +282,22 @@ class DefaultConfigStore:
     def example_text(self) -> str:
         """Return the shipped example document."""
         return example_config_text()
+
+    def load_document(self) -> dict[str, Any]:
+        """Parse the current document (or the example) as a mapping."""
+        return load_document()
+
+    def example_document(self) -> dict[str, Any]:
+        """Parse the shipped example as a mapping."""
+        return example_document()
+
+    def save_document(self, document: dict[str, Any]) -> None:
+        """Merge, validate, and save a structured form document."""
+        save_document(document)
+
+    def export_document(self, document: dict[str, Any]) -> str:
+        """Validate a form document and return canonical TOML."""
+        return export_document(document)
 
     def save_text(self, text: str) -> None:
         """Validate and save the edited document."""
@@ -316,6 +394,138 @@ def _utc_timestamp() -> str:
     return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
 
 
+def _parse_document(text: str, *, description: str) -> dict[str, Any]:
+    """Parse TOML text into a mapping with a problem/cause/fix error."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(
+            f"invalid TOML in {description}: {error}",
+            cause="the document is not valid TOML",
+            fix="fix the TOML syntax or use Load example to start from a valid document",
+        ) from None
+
+
+def _current_document() -> dict[str, Any]:
+    """Read the resolved file as a mapping, or return an empty one when absent.
+
+    Unlike :func:`load_document`, the example is not used as the merge base:
+    when no file exists the edited document becomes the whole file.
+    """
+    path = resolve_config_file()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(
+            f"cannot read configuration file '{path}': {error}",
+            cause="the file exists but is not readable",
+            fix="check the file permissions or point AIVONY_CONFIG at a readable file",
+        ) from None
+    return _parse_document(text, description=f"'{path}'")
+
+
+def _merge_documents(base: Mapping[str, Any], edited: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge ``edited`` over ``base``, preserving keys the form did not send.
+
+    Nested mappings merge recursively; lists and scalars replace the previous
+    value; a ``None`` in the edited mapping removes the key from the result.
+    """
+    merged: dict[str, Any] = {key: copy.deepcopy(value) for key, value in base.items()}
+    for key, value in edited.items():
+        if value is None:
+            merged.pop(key, None)
+            continue
+        previous = merged.get(key)
+        if isinstance(value, Mapping) and isinstance(previous, Mapping):
+            merged[key] = _merge_documents(
+                cast(Mapping[str, Any], previous),
+                cast(Mapping[str, Any], value),
+            )
+        else:
+            merged[key] = copy.deepcopy(cast(object, value))
+    return merged
+
+
+def _render_table_body(table: Mapping[str, Any], path: tuple[str, ...]) -> str:
+    """Render one table's scalars followed by its child tables, if any."""
+    blocks: list[str] = []
+    scalar_lines: list[str] = []
+    child_tables: list[tuple[str, Mapping[str, Any]]] = []
+    child_arrays: list[tuple[str, list[Mapping[str, Any]]]] = []
+
+    for key, value in table.items():
+        if value is None:
+            continue
+        if isinstance(value, Mapping):
+            child_tables.append((key, cast(Mapping[str, Any], value)))
+            continue
+        if _is_table_array(value):
+            child_arrays.append((key, value))
+            continue
+        rendered = _value_text(value)
+        if rendered is not None:
+            scalar_lines.append(f"{_key_text(key)} = {rendered}")
+
+    if scalar_lines:
+        blocks.append("\n".join(scalar_lines))
+
+    for key, child in child_tables:
+        child_path = (*path, key)
+        body = _render_table_body(child, child_path)
+        header = _table_header(child_path)
+        blocks.append(f"{header}\n{body}" if body else header)
+
+    for key, items in child_arrays:
+        child_path = (*path, key)
+        header = f"[[{_path_text(child_path)}]]"
+        for item in items:
+            body = _render_table_body(item, child_path)
+            blocks.append(f"{header}\n{body}" if body else header)
+
+    return "\n\n".join(blocks)
+
+
+def _is_table_array(value: object) -> bool:
+    """Return whether a list holds only table entries (and at least one)."""
+    if not isinstance(value, list):
+        return False
+    items = cast(list[object], value)
+    return bool(items) and all(isinstance(item, Mapping) for item in items)
+
+
+def _value_text(value: object) -> str | None:
+    """Render a scalar, a scalar list, or an inline table, or return ``None``."""
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for key, item in cast(Mapping[str, Any], value).items():
+            if item is None:
+                continue
+            rendered = _value_text(item)
+            if rendered is None:
+                return None
+            parts.append(f"{_key_text(key)} = {rendered}")
+        return "{" + ", ".join(parts) + "}"
+    if isinstance(value, list):
+        items = cast(list[object], value)
+        rendered_items = [_value_text(item) for item in items]
+        if any(item is None for item in rendered_items):
+            return None
+        return "[" + ", ".join(item for item in rendered_items if item is not None) + "]"
+    return _scalar_text(value)
+
+
+def _table_header(path: tuple[str, ...]) -> str:
+    """Render a TOML table header for a dotted path."""
+    return f"[{_path_text(path)}]"
+
+
+def _path_text(path: tuple[str, ...]) -> str:
+    """Render every dotted-key segment, quoting the ones that need it."""
+    return ".".join(_key_text(part) for part in path)
+
+
 def _table_lines(values: dict[str, Any]) -> list[str]:
     """Render every non-``None`` scalar of a table as ``key = value``."""
     lines: list[str] = []
@@ -338,6 +548,8 @@ def _scalar_text(value: object) -> str | None:
         return repr(value)
     if isinstance(value, str):
         return _string_text(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
     return None
 
 
