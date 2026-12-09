@@ -1518,7 +1518,7 @@ def _reasoning_card(reasoning: ReasoningView, *, title: str, marker: str) -> Non
                 metadata.append(call.model)
             metadata.append(f"{call.reasoning_tokens} reasoning tokens")
             if call.truncated:
-                metadata.append("· truncated")
+                metadata.append("truncated")
             ui.label(" · ".join(metadata)).classes("text-xs text-grey-7")
             ui.code(call.text, language="text").classes("w-full max-h-96 overflow-auto").mark(
                 f"{marker}-call-{index}"
