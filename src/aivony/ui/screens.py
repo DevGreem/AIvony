@@ -51,6 +51,14 @@ _SELECTABLE_CSS = """
   user-select: text !important;
   -webkit-user-select: text !important;
 }
+.aivony-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.aivony-scroll table {
+  width: max-content;
+  min-width: 100%;
+}
 """
 
 # The clipboard API is only available in secure contexts; 127.0.0.1 qualifies,
@@ -232,8 +240,9 @@ def build_pages(
             ui.label(
                 "This form calls the same ReviewService as the CLI. Mock replays "
                 "recorded responses; real mode reads the provider keys from the "
-                "environment through the service. The response cache is on by "
-                "default; turn it off to force a fresh provider call."
+                "environment through the service. The response cache is off by "
+                "default so a normal run calls the model; turn it on to reuse a "
+                "recorded response."
             ).classes("text-sm text-grey-7 whitespace-pre-wrap")
             folder = ui.input(
                 "Paper folder",
@@ -242,14 +251,35 @@ def build_pages(
             folder.mark("ui-folder")
             mock = ui.switch(
                 "Mock (recorded responses; no API key)",
-                value=True,
+                value=False,
             )
             mock.mark("ui-mock")
             use_cache = ui.switch(
                 "Use response cache (reuse a recorded response instead of calling the model)",
-                value=True,
+                value=False,
             )
             use_cache.mark("ui-use-cache")
+            with ui.column().classes("w-full gap-1"):
+                allow_execution = ui.switch(
+                    "Allow code execution (sandbox; process tier is not a security boundary)",
+                    value=False,
+                )
+                allow_execution.mark("ui-allow-execution")
+                ui.label(
+                    "Warning: enabling code execution runs extracted commands inside the "
+                    "sandbox. The process isolation tier is not a security boundary; leave "
+                    "it off unless the sandbox is configured for the paper."
+                ).classes("text-xs text-orange-8 whitespace-pre-wrap")
+            vision = ui.switch(
+                "Enable vision (requires a vision-capable provider)",
+                value=False,
+            )
+            vision.mark("ui-vision-enabled")
+            resolve = ui.switch(
+                "Resolve cited resources (network; allowlisted)",
+                value=False,
+            )
+            resolve.mark("ui-resolve-enabled")
             out = ui.input(
                 "Output directory (optional)",
                 placeholder="Leave empty for <out_root>/<folder>-<timestamp>-<hex>",
@@ -285,6 +315,9 @@ def build_pages(
                     debug=bool(debug.value),
                     allow_in_repo=bool(allow_in_repo.value),
                     use_cache=bool(use_cache.value),
+                    execution_consent=("allowed" if bool(allow_execution.value) else "disabled"),
+                    vision_enabled=bool(vision.value),
+                    resolve_enabled=bool(resolve.value),
                 )
                 try:
                     service = factory(
@@ -294,6 +327,9 @@ def build_pages(
                         out=options.out,
                         debug=options.debug,
                         no_cache=not options.use_cache,
+                        execution_consent=options.execution_consent,
+                        vision_enabled=options.vision_enabled,
+                        resolve_enabled=options.resolve_enabled,
                     )
                     resolved = await asyncio.to_thread(service.resolve_out, folder_value)
                 except Exception as error:  # noqa: BLE001 - the page reports it
@@ -382,7 +418,7 @@ def build_pages(
                     ui.markdown(
                         escape_markdown(paper.markdown.text or ""),
                         sanitize=True,
-                    ).classes("w-full aivony-selectable").mark("ui-dossier-markdown")
+                    ).classes("w-full aivony-selectable aivony-scroll").mark("ui-dossier-markdown")
                 else:
                     ui.label(paper.markdown.note).classes("text-grey-7")
             with ui.expansion("Raw dossier.json (read-only)", icon="data_object").classes("w-full"):
@@ -1248,7 +1284,7 @@ def _run_row(session: RunSession, entry: RunHistoryEntry | None = None) -> None:
                         "text-lg font-semibold break-all"
                     )
                 ui.label(session.out_dir).classes("text-xs text-grey-7 break-all")
-            _status_badge(session.status)
+            _run_status_badge(session, entry)
         with ui.row().classes("items-center gap-4"):
             ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
             paper_count = entry.paper_count if entry is not None else None
@@ -1434,10 +1470,12 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
             ui.label(paper.error).classes("text-negative whitespace-pre-wrap aivony-selectable")
         with ui.row().classes("items-center gap-4"):
             if paper.markdown.available:
-                ui.link(
-                    "Open dossier",
-                    f"/runs/{session.ui_id}/papers/{paper.paper_id}",
-                ).mark("ui-dossier-link")
+                ui.button(
+                    "Open Dossier",
+                    on_click=lambda: ui.navigate.to(
+                        f"/runs/{session.ui_id}/papers/{paper.paper_id}"
+                    ),
+                ).props("color=primary").mark("ui-dossier-button")
             else:
                 ui.label(paper.markdown.note).classes("text-xs text-grey-7")
             if paper.validation.available:
@@ -1530,7 +1568,7 @@ def _markdown_artifact(title: str, artifact: Artifact) -> None:
     ui.label(title).classes("font-semibold")
     if artifact.available:
         ui.markdown(escape_markdown(artifact.text or ""), sanitize=True).classes(
-            "w-full aivony-selectable"
+            "w-full aivony-selectable aivony-scroll"
         )
     else:
         ui.label(artifact.note).classes("text-xs text-grey-7")
@@ -1549,9 +1587,25 @@ def _error_card(error: ErrorView, *, title: str = "Run failed") -> None:
             ui.label(f"Exit code: {error.exit_code}").classes("text-xs text-grey-7")
 
 
-def _status_badge(status: str) -> None:
+def _status_badge(status: str, label: str | None = None) -> None:
     """Render a colored status badge."""
-    ui.badge(status, color=_STATUS_COLORS.get(status, "grey"))
+    ui.badge(status if label is None else label, color=_STATUS_COLORS.get(status, "grey"))
+
+
+def _run_status_badge(session: RunSession, entry: RunHistoryEntry | None) -> None:
+    """Render a run status, clarifying older runs that have no run log.
+
+    ``published`` is the history reader's honest fallback when a run predates
+    ``run_log.json``. The badge keeps that state but spells out why it is not a
+    modern status such as ``complete`` or ``partial``.
+    """
+    legacy = session.status == "published" or (
+        session.history and entry is not None and not entry.has_run_log
+    )
+    if legacy:
+        _status_badge("published", label="published (legacy, no run log)")
+        return
+    _status_badge(session.status)
 
 
 def _not_found(message: str) -> None:

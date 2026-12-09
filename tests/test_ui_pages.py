@@ -68,6 +68,9 @@ class FakeFactory:
         out: str | Path | None,
         debug: bool,
         no_cache: bool = False,
+        execution_consent: str = "disabled",
+        vision_enabled: bool = False,
+        resolve_enabled: bool = False,
     ) -> FakeService:
         self.calls.append(
             {
@@ -77,6 +80,9 @@ class FakeFactory:
                 "out": out,
                 "debug": debug,
                 "no_cache": no_cache,
+                "execution_consent": execution_consent,
+                "vision_enabled": vision_enabled,
+                "resolve_enabled": resolve_enabled,
             }
         )
         return self.service
@@ -272,10 +278,10 @@ def test_new_run_flow_and_escaped_dossier(
             await user.open("/new-run")
             user.find(marker="ui-folder").type(str(tmp_path / "collection"))
             user.find(marker="ui-start-run").click()
-            await user.should_see("Open dossier", retries=80)
+            await user.should_see("Open Dossier", retries=80)
             await user.should_see("execution: not available")
             await user.should_see("Cost: not available")
-            user.find(marker="ui-dossier-link").click()
+            user.find(marker="ui-dossier-button").click()
             await user.should_see("Dossier (Markdown)", retries=40)
             markdowns = [
                 element
@@ -291,11 +297,11 @@ def test_new_run_flow_and_escaped_dossier(
     asyncio.run(scenario())
 
     assert factory.calls
-    assert factory.calls[0]["mock"] is True
+    assert factory.calls[0]["mock"] is False
     assert (out / "paper" / "dossier.md").read_text(encoding="utf-8") == before
 
 
-def test_new_run_cache_switch_defaults_on_and_forwards_the_bypass(
+def test_new_run_cache_switch_defaults_off_and_forwards_the_bypass(
     tmp_path: Path,
     ui_api: tuple[Any, Any],
 ) -> None:
@@ -312,17 +318,59 @@ def test_new_run_cache_switch_defaults_on_and_forwards_the_bypass(
             await user.should_see("Use response cache")
             user.find(marker="ui-folder").type(str(tmp_path / "collection"))
             user.find(marker="ui-start-run").click()
-            await user.should_see("Open dossier", retries=80)
+            await user.should_see("Open Dossier", retries=80)
 
             await user.open("/new-run")
             user.find(marker="ui-folder").type(str(tmp_path / "collection"))
             user.find(marker="ui-use-cache").click()
             user.find(marker="ui-start-run").click()
-            await user.should_see("Open dossier", retries=80)
+            await user.should_see("Open Dossier", retries=80)
 
     asyncio.run(scenario())
 
-    assert [call["no_cache"] for call in factory.calls] == [False, True]
+    # The cache is off by default, so a normal run calls the model; turning the
+    # switch on stops forwarding --no-cache.
+    assert [call["no_cache"] for call in factory.calls] == [True, False]
+
+
+def test_new_run_execution_vision_and_resolution_switches_forward(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            await user.should_see("Allow code execution")
+            await user.should_see("not a security boundary")
+            await user.should_see("Enable vision (requires a vision-capable provider)")
+            await user.should_see("Resolve cited resources (network; allowlisted)")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+            await user.open("/new-run")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-allow-execution").click()
+            user.find(marker="ui-vision-enabled").click()
+            user.find(marker="ui-resolve-enabled").click()
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+    asyncio.run(scenario())
+
+    assert factory.calls[0]["execution_consent"] == "disabled"
+    assert factory.calls[0]["vision_enabled"] is False
+    assert factory.calls[0]["resolve_enabled"] is False
+    assert factory.calls[1]["execution_consent"] == "allowed"
+    assert factory.calls[1]["vision_enabled"] is True
+    assert factory.calls[1]["resolve_enabled"] is True
 
 
 def test_run_page_shows_the_recorded_cache_hits(
@@ -473,7 +521,7 @@ def test_partial_run_shows_the_failure_and_keeps_the_good_dossier(
             await user.should_see("partial")
             await user.should_see("model_unavailable")
             await user.should_see("2 paper(s)")
-            user.find(marker="ui-dossier-link").click()
+            user.find(marker="ui-dossier-button").click()
             await user.should_see("Readable.", retries=40)
             await user.should_see("Good paper")
 
@@ -518,7 +566,7 @@ def test_validation_failure_shows_the_report_path(
             await user.open(f"/runs/{session.ui_id}")
             await user.should_see("validation_failed")
             await user.should_see(str(validation))
-            user.find(marker="ui-dossier-link").click()
+            user.find(marker="ui-dossier-button").click()
             await user.should_see("Validation report (read-only)", retries=40)
             await user.should_see(f"Path: {validation}")
 
@@ -538,7 +586,12 @@ def test_unknown_run_is_not_found(tmp_path: Path, ui_api: tuple[Any, Any]) -> No
     asyncio.run(scenario())
 
 
-def _history_entry(out: Path, *, status: str = "complete") -> RunHistoryEntry:
+def _history_entry(
+    out: Path,
+    *,
+    status: str = "complete",
+    has_run_log: bool = True,
+) -> RunHistoryEntry:
     """Build a published-run entry for the page tests."""
     return RunHistoryEntry(
         run_id=out.name,
@@ -546,7 +599,7 @@ def _history_entry(out: Path, *, status: str = "complete") -> RunHistoryEntry:
         status=status,
         paper_count=1,
         created_at="2026-12-09T10:00:00+00:00",
-        has_run_log=True,
+        has_run_log=has_run_log,
     )
 
 
@@ -577,6 +630,32 @@ def test_runs_page_lists_previous_runs_from_history(
             await user.should_see("Open run")
             assert state.history()
             assert state.history()[0].status_hint == "complete"
+
+    asyncio.run(scenario())
+
+
+def test_legacy_history_run_is_labelled_without_a_run_log(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "legacy-run"
+    _write_dossier(out, "paper")
+    entry = _history_entry(out, status="published", has_run_log=False)
+    history = FakeHistory(entries=[entry], results={str(out): _result(out, [_paper("paper")])})
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open("/")
+            await user.should_see("legacy-run")
+            await user.should_see("published (legacy, no run log)")
 
     asyncio.run(scenario())
 
@@ -632,7 +711,8 @@ def test_opening_a_history_run_loads_the_view_and_the_dossier(
                 ),
             }
             assert all("aivony-selectable" in element._classes for element in rendered.values())
-            user.find(marker="ui-dossier-link").click()
+            assert all("aivony-scroll" in element._classes for element in rendered.values())
+            user.find(marker="ui-dossier-button").click()
             await user.should_see("Dossier (Markdown)", retries=40)
             await user.should_see("Selectable dossier text.")
             dossier_markdown = next(
@@ -642,6 +722,7 @@ def test_opening_a_history_run_loads_the_view_and_the_dossier(
                 and "Selectable dossier text" in str(element._props.get("innerHTML", ""))
             )
             assert "aivony-selectable" in dossier_markdown._classes
+            assert "aivony-scroll" in dossier_markdown._classes
             _ = user.find(marker="ui-dossier-markdown")
             _ = user.find(marker="ui-copy-dossier")
             _ = user.find(marker="ui-copy-status")
@@ -758,7 +839,7 @@ def test_the_real_history_reader_backs_the_runs_and_dossier_pages(
             assert len(sessions) == 1
             await user.open(f"/runs/{sessions[0].ui_id}")
             await user.should_see("1 paper(s)", retries=40)
-            user.find(marker="ui-dossier-link").click()
+            user.find(marker="ui-dossier-button").click()
             await user.should_see("Stored dossier text.", retries=40)
             assert dossier["markdown"].endswith("dossier.md")
 

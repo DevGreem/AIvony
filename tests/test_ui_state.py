@@ -148,7 +148,7 @@ def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
     assert view.errors == ()
 
 
-def test_run_view_copies_the_cache_hits_and_options_default_to_on(tmp_path: Path) -> None:
+def test_run_view_copies_the_cache_hits_and_options_default_to_off(tmp_path: Path) -> None:
     out = tmp_path / "run"
     out.mkdir()
     dossier = _write_dossier(out, "paper")
@@ -158,8 +158,12 @@ def test_run_view_copies_the_cache_hits_and_options_default_to_on(tmp_path: Path
 
     assert cached.cache_hits == 2
     assert uncached.cache_hits == 0
-    assert RunOptions().use_cache is True
-    assert RunOptions(use_cache=False).use_cache is False
+    assert RunOptions().use_cache is False
+    assert RunOptions(use_cache=True).use_cache is True
+    assert RunOptions().mock is False
+    assert RunOptions().execution_consent == "disabled"
+    assert RunOptions().vision_enabled is False
+    assert RunOptions().resolve_enabled is False
 
 
 def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> None:

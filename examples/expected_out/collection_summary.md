@@ -4,21 +4,8 @@
 - **Assessed papers:** 1
 - **Reason:** fewer_than_two_dossiers
 - **Summarizer:** not_called
-- **Metadata:** `{"summarizer": {"reason": null, "status": "not_called"}}`
 
 Cross-paper findings cannot be assessed.
-
-## Conflicting findings
-
-_Not assessed._
-
-## Shared data
-
-_Not assessed._
-
-## Further evidence needed
-
-_Not assessed._
 
 ## Synthesis
 
