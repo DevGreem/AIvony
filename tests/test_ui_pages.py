@@ -19,7 +19,7 @@ import pytest
 
 from aivony.service import PaperResult, RunResult
 from aivony.service.history import DefaultRunHistory
-from aivony.types import RunHistoryEntry
+from aivony.types import ReasoningArtifact, RunHistoryEntry
 from aivony.ui.state import RunOptions, UiState, build_run_view
 
 
@@ -761,5 +761,251 @@ def test_the_real_history_reader_backs_the_runs_and_dossier_pages(
             user.find(marker="ui-dossier-link").click()
             await user.should_see("Stored dossier text.", retries=40)
             assert dossier["markdown"].endswith("dossier.md")
+
+    asyncio.run(scenario())
+
+
+def _reasoning_call(
+    *,
+    call_id: str = "call-1",
+    role: str = "reviewer",
+    model: str | None = "stub-model",
+    text: str = "Checked the table and the claim.",
+    reasoning_tokens: int = 12,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one reasoning call entry that ``ReasoningArtifact`` accepts."""
+    return {
+        "call_id": call_id,
+        "role": role,
+        "provider_id": "stub",
+        "model": model,
+        "created_at": "2026-12-09T10:00:00+00:00",
+        "reasoning": text,
+        "reasoning_tokens": reasoning_tokens,
+        "truncated": truncated,
+    }
+
+
+def _write_reasoning(
+    out: Path,
+    paper_id: str | None,
+    calls: list[dict[str, Any]],
+    *,
+    truncated: bool = False,
+) -> Path:
+    """Write reasoning/<paper_id>.json (or collection.json) and return the path."""
+    artifact = ReasoningArtifact.model_validate(
+        {
+            "run_id": out.name,
+            "paper_id": paper_id,
+            "truncated": truncated,
+            "calls": calls,
+        }
+    )
+    path = out / "reasoning" / ("collection.json" if paper_id is None else f"{paper_id}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(artifact.model_dump_json(), encoding="utf-8")
+    return path
+
+
+def test_dossier_reasoning_panel_shows_the_captured_call(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        [_reasoning_call(role="reviewer", model="stub-model")],
+    )
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}/papers/paper")
+            await user.should_see("Model reasoning (not evidence)")
+            user.find(marker="ui-reasoning").click()
+            await user.should_see("reviewer")
+            await user.should_see("stub-model")
+            await user.should_see("Checked the table and the claim.")
+
+    asyncio.run(scenario())
+
+
+def test_dossier_reasoning_panel_reports_not_available(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}/papers/paper")
+            user.find(marker="ui-reasoning").click()
+            await user.should_see("Model reasoning (not evidence)")
+            await user.should_see("not available: paper.json was not published")
+            await user.should_see("Dossier (Markdown)")
+            await user.should_see("Readable.")
+
+    asyncio.run(scenario())
+
+
+def test_reasoning_text_is_rendered_as_escaped_plain_text(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    script = "<script>alert('x')</script>"
+    text = f"Checked `the` table.\n{script}\nInvestigated **not bold**."
+    _ = _write_reasoning(out, "paper", [_reasoning_call(text=text)])
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}/papers/paper")
+            user.find(marker="ui-reasoning").click()
+            await user.should_see(script)
+            await user.should_see("Checked `the` table.")
+            codes = [
+                element
+                for element in user.client.elements.values()
+                if isinstance(element, ui.code)
+            ]
+            code = next(element for element in codes if script in element.content)
+            fenced = code.markdown.content
+            assert fenced.lstrip().startswith("```")
+            assert script in fenced
+
+    asyncio.run(scenario())
+
+
+def test_reasoning_panel_reports_both_truncation_notices(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        [
+            _reasoning_call(
+                text="The reasoning stops here.",
+                reasoning_tokens=64000,
+                truncated=True,
+            )
+        ],
+        truncated=True,
+    )
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}/papers/paper")
+            user.find(marker="ui-reasoning").click()
+            await user.should_see(
+                "The artifact reached its size cap; later reasoning was omitted."
+            )
+            await user.should_see("64000 reasoning tokens")
+            await user.should_see("· truncated")
+
+    asyncio.run(scenario())
+
+
+def test_run_page_shows_the_collection_reasoning_panel(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        None,
+        [
+            _reasoning_call(
+                role="summarizer",
+                model="stub-model",
+                text="Collection reasoning text.",
+            )
+        ],
+    )
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Collection summary reasoning (not evidence)")
+            user.find(marker="ui-collection-reasoning").click()
+            await user.should_see("Collection reasoning text.")
+
+    asyncio.run(scenario())
+
+
+def test_run_page_collection_reasoning_reports_not_available(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            user.find(marker="ui-collection-reasoning").click()
+            await user.should_see("not available: collection.json was not published")
 
     asyncio.run(scenario())

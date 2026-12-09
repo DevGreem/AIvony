@@ -20,6 +20,7 @@ from .state import (
     ConfigStore,
     ErrorView,
     PaperView,
+    ReasoningView,
     RunOptions,
     RunSession,
     RunView,
@@ -389,6 +390,7 @@ def build_pages(
                     ui.code(paper.json_artifact.text or "", language="json").classes("w-full")
                 else:
                     ui.label(paper.json_artifact.note).classes("text-grey-7")
+            _reasoning_card(paper.reasoning, title="Model reasoning", marker="ui-reasoning")
             _checks_card(paper)
             if paper.validation.available:
                 with ui.expansion("Validation report (read-only)", icon="rule").classes("w-full"):
@@ -1393,6 +1395,11 @@ def _render_view(session: RunSession, view: RunView) -> None:
     for paper in view.papers:
         _paper_card(session, paper)
     _optional_artifacts_card(view)
+    _reasoning_card(
+        view.collection_reasoning,
+        title="Collection summary reasoning",
+        marker="ui-collection-reasoning",
+    )
 
 
 def _render_cache_hits(session: RunSession, view: RunView) -> None:
@@ -1487,6 +1494,35 @@ def _checks_card(paper: PaperView) -> None:
             )
         for outcome in paper.checks.outcomes:
             ui.label(outcome).classes("text-xs text-grey-7")
+
+
+def _reasoning_card(reasoning: ReasoningView, *, title: str, marker: str) -> None:
+    """Render captured model narration as escaped plain text, never as evidence."""
+    with (
+        ui.card().classes("w-full"),
+        ui.expansion(f"{title} (not evidence)", icon="psychology").mark(marker),
+    ):
+        if not reasoning.available:
+            ui.label(reasoning.note or "not available").classes("text-sm text-grey-7")
+            return
+        ui.label(
+            "The model's own narration. It is not evidence and did not decide any verdict."
+        ).classes("text-xs text-grey-7")
+        if reasoning.truncated:
+            ui.label("The artifact reached its size cap; later reasoning was omitted.").classes(
+                "text-xs text-orange-8"
+            )
+        for index, call in enumerate(reasoning.calls):
+            metadata = [call.role]
+            if call.model is not None:
+                metadata.append(call.model)
+            metadata.append(f"{call.reasoning_tokens} reasoning tokens")
+            if call.truncated:
+                metadata.append("· truncated")
+            ui.label(" · ".join(metadata)).classes("text-xs text-grey-7")
+            ui.code(call.text, language="text").classes("w-full max-h-96 overflow-auto").mark(
+                f"{marker}-call-{index}"
+            )
 
 
 def _markdown_artifact(title: str, artifact: Artifact) -> None:
