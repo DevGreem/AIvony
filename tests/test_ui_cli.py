@@ -139,6 +139,55 @@ def test_factory_builds_the_real_service(
     assert isinstance(captured[0], ReviewService)
 
 
+def test_factory_forwards_execution_vision_and_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    captured: list[dict[str, Any]] = []
+
+    class RecordingService(ReviewService):
+        """Record the keyword arguments while building the real service."""
+
+        def __init__(self, config: AppConfig, **kwargs: Any) -> None:
+            super().__init__(config, **kwargs)
+            captured.append(kwargs)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del host, port, open_browser, config_store, history
+        _ = factory(
+            mock=False,
+            allow_in_repo=False,
+            manifest=None,
+            out=None,
+            debug=False,
+            no_cache=True,
+            execution_consent="allowed",
+            vision_enabled=True,
+            resolve_enabled=True,
+        )
+
+    monkeypatch.setattr(main_module, "ReviewService", RecordingService)
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+    assert captured[0]["execution_consent"] == "allowed"
+    assert captured[0]["vision_enabled"] is True
+    assert captured[0]["resolve_enabled"] is True
+    assert captured[0]["no_cache"] is True
+
+
 def test_factory_reloads_the_configuration_for_each_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

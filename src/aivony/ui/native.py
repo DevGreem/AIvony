@@ -331,6 +331,9 @@ def _open_window(webview: WebViewModule, url: str) -> None:
                 height=_WINDOW_HEIGHT,
                 min_size=(_MIN_WINDOW_WIDTH, _MIN_WINDOW_HEIGHT),
                 resizable=True,
+                # pywebview disables text selection by default; dossier and
+                # evidence text must stay selectable in the native window.
+                text_select=True,
             )
             webview.start()
     except Exception as error:  # noqa: BLE001 - platform failures are the fallback

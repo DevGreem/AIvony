@@ -7,8 +7,6 @@ and reason instead of presenting an invented finding.
 
 from __future__ import annotations
 
-import json
-
 from aivony.types import CollectionSummaryRecord, SummaryAssertion, locator_human
 
 _SECTION_TITLES = (
@@ -41,19 +39,22 @@ def render_collection_summary(
     summarizer = _inline(summarizer_status)
     if summarizer_reason is not None:
         summarizer += f" ({_inline(summarizer_reason)})"
-    metadata = {
-        "summarizer": {
-            "status": summarizer_status,
-            "reason": summarizer_reason,
-        }
-    }
     lines.extend(
         [
             f"- **Summarizer:** {summarizer}",
-            f"- **Metadata:** `{json.dumps(metadata, sort_keys=True)}`",
             "",
         ]
     )
+
+    has_assertions = bool(record.conflicts or record.shared_data or record.further_evidence)
+    if status != "ok" and not has_assertions:
+        # A single-dossier run has nothing to assess. Three empty "Not assessed"
+        # sections would add noise without evidence, so state the outcome once
+        # and keep the deterministic synthesis.
+        lines.extend(["Cross-paper findings cannot be assessed.", ""])
+        if synthesis is not None and synthesis.strip():
+            lines.extend(["## Synthesis", "", _inline(synthesis), ""])
+        return "\n".join(lines).rstrip() + "\n"
 
     if status != "ok":
         detail = (
