@@ -11,9 +11,12 @@ the local app and the first thing a new user hits after the offline demo.
 
 ## What Changes
 
-- Add an editable **Settings** screen to the browser UI. It edits the effective
-  TOML configuration, validates it, saves it, imports a TOML file, exports the
-  effective configuration, and resets to the shipped example.
+- Add an editable **Settings** screen to the browser UI. Its primary editor is a
+  structured form: root paths and toggles, provider cards with add/remove,
+  role-to-provider comboboxes with model fields, and numeric caps/budget
+  fields. The raw TOML editor remains available as an **Advanced** view. The
+  screen validates, saves, imports a TOML file, exports the effective
+  configuration, and resets to the shipped example.
 - Save and import MUST validate with the same loader and validation used by the
   CLI, write atomically, and create the file with mode `0600`. Invalid input
   MUST change nothing and MUST report problem, cause, and fix.

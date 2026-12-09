@@ -31,6 +31,46 @@ unchanged.
 - **WHEN** the document is invalid TOML or fails validation
 - **THEN** the screen shows problem, cause, and fix and the file is unchanged
 
+### Requirement: The Settings screen provides a structured form
+
+The Settings screen SHALL provide a structured form as the primary editor and
+the TOML view as an advanced editor over the same document. The form MUST cover
+the root fields, providers (add/remove), roles (provider and model), caps,
+budget, and toggles. A form save MUST validate and write the same atomic file,
+preserve unknown keys, and be visible in both views.
+
+#### Scenario: Add a provider
+
+- **WHEN** the user adds a provider card, fills its id, base URL, and
+  `api_key_env`, and saves
+- **THEN** the document contains a new `[[providers]]` entry
+
+#### Scenario: Remove a provider
+
+- **WHEN** the user removes a provider card and saves
+- **THEN** the provider entry is gone and any role still referencing it is
+  reported as an invalid configuration
+
+#### Scenario: Role combobox
+
+- **WHEN** the user selects a provider for a role and saves
+- **THEN** `roles.<role>.provider_id` is that provider ID
+
+#### Scenario: Caps and budget
+
+- **WHEN** the user changes a numeric cap or budget field and saves
+- **THEN** the new value is written to `[caps]` or `[budget]`
+
+#### Scenario: Invalid form value
+
+- **WHEN** a cap is zero or a required provider field is empty
+- **THEN** the save fails with problem, cause, and fix and the file is unchanged
+
+#### Scenario: Advanced view
+
+- **WHEN** the user switches to the TOML view
+- **THEN** it shows the same document and a save there is reflected in the form
+
 ### Requirement: The configuration path is fixed and private
 
 The screen SHALL read and write only the path resolved by the CLI precedence:

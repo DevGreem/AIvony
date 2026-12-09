@@ -33,19 +33,33 @@ See `proposal.md` for motivation and `docs/design/aivony.md` §11.
 
 ## Decisions
 
-### D1. A TOML editor with a structured preview
+### D1. A structured form with an advanced TOML view
 
-The Settings screen edits the full TOML document in a text area and renders a
-read-only summary of the parsed providers, roles, caps, budget, roots, and
-toggles. This covers every current and future field without a fragile dynamic
-form, and it makes import/export trivial. Validation is the same loader and
-validator the CLI uses, so the text area cannot accept a configuration the
-service would reject.
+The Settings screen has two views over the same document:
 
-Alternative considered: a hand-built form for every field. Rejected for the
-first version because provider lists, role maps, optional fields, and future
-resolver/vision/inspector fields would each need bespoke widgets; the TOML
-editor plus preview is smaller and honest.
+- **Form** (default): root paths and toggles, provider cards with add/remove
+  (id, base URL, key env name, tier combobox, context/output numbers, capability
+  switches, optional rate limits), a role-to-provider combobox plus a model
+  field for every role, numeric caps, and numeric budget fields. Buttons:
+  Save, Reset, Load example, Import, Export, and Add provider.
+- **Advanced TOML**: the full document in a text area, for fields the form does
+  not expose or for copy/paste between machines.
+
+The form builds a document mapping; the backend merges it over the current
+document (preserving unknown keys), validates with the same loader and
+validator as the CLI, and writes it atomically. Switching views reloads the
+other from the saved document. The structured form is the human-friendly path;
+the TOML view keeps every current and future field reachable without a fragile
+bespoke widget for every optional key.
+
+The `ConfigStore` protocol grows document-level methods (`load_document`,
+`example_document`, `save_document`, `export_document`) in addition to the text
+methods, so the UI never imports the service layer and the backend owns TOML
+serialization and validation.
+
+Alternative considered: a TOML-only editor. Rejected after user testing: a plain
+textarea is not usable for a non-technical reviewer, and the common fields
+(providers, roles, caps, budget) are stable enough for a form.
 
 ### D2. The backend is injected into the UI
 
