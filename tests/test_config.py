@@ -216,6 +216,17 @@ def test_validate_app_config_rejects_non_positive_caps() -> None:
     assert any("caps.preview_rows" in message for message in messages)
 
 
+def test_validate_app_config_accepts_a_low_claims_cap() -> None:
+    one = AppConfig(caps=Caps(claims_per_paper=1))
+    four = AppConfig(caps=Caps(claims_per_paper=4))
+    default = AppConfig(caps=Caps())
+
+    assert validate_app_config(one) == []
+    assert validate_app_config(four) == []
+    assert validate_app_config(default) == []
+    assert default.caps.claims_per_paper == 12
+
+
 def test_validate_app_config_reports_unresolvable_root(tmp_path: Path) -> None:
     blocker = tmp_path / "not-a-directory"
     _ = blocker.write_text("blocked\n", encoding="utf-8")

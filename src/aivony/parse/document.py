@@ -16,11 +16,12 @@ from pathlib import Path
 
 import pdfplumber
 
-from aivony.types import FileRecord, LocatorKind, PageQuality, Span
+from aivony.types import Caps, FileRecord, LocatorKind, PageQuality, Span
 
 from .code import is_code_path, read_code_doc
 from .pdf import BBox, PageText, parse_pdf, text_hash
 from .spreadsheets import (
+    PreviewLimits,
     SheetData,
     TextDoc,
     Unsupported,
@@ -135,20 +136,26 @@ class _PdfResult:
 
 
 def parse_folder(
-    files: list[FileRecord], paper_id: str, folder: Path | str | None = None
+    files: list[FileRecord],
+    paper_id: str,
+    folder: Path | str | None = None,
+    *,
+    caps: Caps | None = None,
 ) -> ParsedDocument:
     """Parse the visible files of one paper into a :class:`ParsedDocument`.
 
     ``folder`` is the paper directory used to resolve each ``FileRecord.path``.
     The contract signature only carries relative file records, so the base
     directory is an additive optional argument and defaults to the current
-    working directory.
+    working directory. ``caps`` bounds every data preview; omitting it keeps
+    the default five rows and 2000 characters.
     """
     warnings: list[str] = []
     pdf_results: list[_PdfResult] = []
     data_documents: list[SheetData] = []
     text_docs: list[TextDoc] = []
     figure_ids = _FigureIds()
+    preview_limits = PreviewLimits.from_caps(caps)
 
     # A stable file order keeps span and figure IDs reproducible even when the
     # caller hands the file records in a different order.
@@ -173,7 +180,7 @@ def parse_folder(
             if doc.error is not None:
                 warnings.append(f"{record.path}: {doc.error}")
             continue
-        _read_data_file(record, path, data_documents, text_docs, warnings)
+        _read_data_file(record, path, data_documents, text_docs, warnings, preview_limits)
 
     spans: list[Span] = []
     ids = _SpanIds()
@@ -294,10 +301,11 @@ def _read_data_file(
     data_documents: list[SheetData],
     text_docs: list[TextDoc],
     warnings: list[str],
+    preview_limits: PreviewLimits,
 ) -> None:
     """Dispatch a non-PDF file into data or text documents."""
     try:
-        result = read_any(path)
+        result = read_any(path, limits=preview_limits)
     except Exception as error:  # noqa: BLE001 - defensive parser boundary
         warnings.append(f"{record.path}: read_failed:{type(error).__name__}")
         return

@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+import aivony.service.preflight as preflight_module
+from aivony.parse import parse_folder
 from aivony.service import DoctorReport, PreflightError, doctor, plan
-from aivony.service.preflight import inspector_available
-from aivony.types import AppConfig, ProviderConfig, Role, RoleConfig
+from aivony.service.preflight import inspector_available, tool_loop_role
+from aivony.types import AppConfig, Caps, FileRecord, ProviderConfig, Role, RoleConfig
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
 _KEY_VAR = "AIVONY_TEST_KEY"
@@ -261,6 +263,81 @@ def test_inspector_missing_role_falls_back(tmp_path: Path) -> None:
         False,
         "no_inspector_role",
     )
+
+
+def _tooled(config: AppConfig) -> AppConfig:
+    """Give every provider tool support so the reviewer can lead the loop."""
+    return config.model_copy(
+        update={
+            "providers": [
+                provider.model_copy(update={"supports_tools": True})
+                for provider in config.providers
+            ]
+        }
+    )
+
+
+def test_tool_loop_falls_back_to_a_tool_capable_reviewer(tmp_path: Path) -> None:
+    config = _tooled(_config(tmp_path))
+
+    assert tool_loop_role(config, allow_exec=True) == (Role.REVIEWER, "reviewer_fallback")
+    assert inspector_available(config, allow_exec=True) == (True, "reviewer_fallback")
+
+    dedicated = config.model_copy(
+        update={
+            "roles": {
+                **config.roles,
+                Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model"),
+            }
+        }
+    )
+    assert tool_loop_role(dedicated, allow_exec=True) == (Role.INSPECTOR, "ready")
+    assert inspector_available(dedicated, allow_exec=True) == (True, "ready")
+
+
+def test_tool_loop_needs_consent_and_a_positive_reviewer_cap(tmp_path: Path) -> None:
+    config = _tooled(_config(tmp_path)).model_copy(update={"caps": Caps(reviewer_tool_calls=0)})
+
+    assert tool_loop_role(config, allow_exec=False) == (None, "execution_disabled")
+    assert tool_loop_role(config, allow_exec=True) == (None, "reviewer_fallback_disabled")
+    assert inspector_available(config, allow_exec=True) == (False, "reviewer_fallback_disabled")
+
+
+def test_plan_passes_the_configured_caps_to_the_parser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[Caps | None] = []
+
+    def patched(
+        files: list[FileRecord],
+        paper_id: str,
+        folder: Path | str | None = None,
+        *,
+        caps: Caps | None = None,
+    ):
+        seen.append(caps)
+        return parse_folder(files, paper_id, folder, caps=caps)
+
+    monkeypatch.setattr(preflight_module, "parse_folder", patched)
+    caps = Caps(preview_rows=2, preview_chars=50)
+
+    _ = plan(_FIXTURE, None, AppConfig(data_root=str(tmp_path / "data"), caps=caps))
+
+    assert seen == [caps]
+
+
+def test_doctor_reports_the_reviewer_tool_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_KEY_VAR, "test-value")
+
+    report = doctor(_tooled(_config(tmp_path)), tmp_path / "out", no_probe=True)
+
+    execution = next(check for check in report.checks if check.name == "execution")
+    assert execution.ok is True
+    assert "reviewer role ready as the tool-loop fallback" in execution.detail
 
 
 def test_doctor_reports_the_execution_tier(

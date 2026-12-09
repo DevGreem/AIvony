@@ -24,6 +24,7 @@ from aivony.ui.state import (
     clip_output_lines,
     escape_markdown,
     read_artifact,
+    vision_configuration_problem,
 )
 
 
@@ -186,6 +187,7 @@ def test_run_view_copies_the_cache_hits_and_options_default_to_off(tmp_path: Pat
     assert RunOptions().execution_consent == "disabled"
     assert RunOptions().vision_enabled is False
     assert RunOptions().resolve_enabled is False
+    assert RunOptions().too_long_policy == "stop"
 
 
 def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> None:
@@ -828,3 +830,51 @@ def test_config_summary_tolerates_mistyped_tables() -> None:
     assert summary.providers == ()
     assert summary.roles == ()
     assert {item.value for item in summary.caps} == {"not set"}
+
+
+def _vision_document(**provider_overrides: Any) -> dict[str, Any]:
+    """Build a raw configuration document with a vision role and one provider."""
+    provider: dict[str, Any] = {
+        "id": "vision-provider",
+        "supports_vision": True,
+        "supports_json": True,
+        "max_context": 4096,
+    }
+    provider.update(provider_overrides)
+    return {
+        "providers": [provider],
+        "roles": {"vision": {"provider_id": "vision-provider", "model": "vision-model"}},
+    }
+
+
+def test_vision_configuration_problem_requires_a_role() -> None:
+    assert vision_configuration_problem({}) == "no vision role is configured"
+    assert (
+        vision_configuration_problem({"roles": {"reviewer": {"provider_id": "p"}}})
+        == "no vision role is configured"
+    )
+
+
+def test_vision_configuration_problem_accepts_a_ready_provider() -> None:
+    assert vision_configuration_problem(_vision_document()) is None
+
+
+def test_vision_configuration_problem_requires_a_provider_and_model() -> None:
+    document = _vision_document()
+    document["roles"]["vision"] = {"provider_id": "vision-provider"}
+    assert vision_configuration_problem(document) == "the vision role has no model"
+
+    document = _vision_document()
+    document["roles"]["vision"] = {"provider_id": "missing", "model": "model"}
+    assert vision_configuration_problem(document) == "provider 'missing' is not defined"
+
+
+def test_vision_configuration_problem_checks_capabilities_and_context() -> None:
+    problem = vision_configuration_problem(_vision_document(supports_vision=False))
+    assert problem is not None and "supports_vision" in problem
+
+    problem = vision_configuration_problem(_vision_document(supports_json=False))
+    assert problem is not None and "supports_json" in problem
+
+    problem = vision_configuration_problem(_vision_document(max_context=2048))
+    assert problem is not None and "max_context" in problem

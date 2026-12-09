@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, cast
 from uuid import uuid4
 
 from aivony.types import RunHistoryEntry
@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 # A dossier with a very large citation table is still readable; the cap only
 # stops one pathological artifact from freezing the browser.
 _MAX_ARTIFACT_CHARS = 2_000_000
+# Mirrors ``aivony.service.preflight.VISION_MIN_CONTEXT``. The UI boundary
+# stays dependency-free, so the bound is duplicated instead of imported.
+VISION_MIN_CONTEXT: Final[int] = 4096
+_DEFAULT_PROVIDER_MAX_CONTEXT: Final[int] = 128000
 
 # The published execution artifact is frozen at this schema version. An
 # unknown version is rendered as unavailable instead of guessed.
@@ -61,6 +65,7 @@ class ServiceFactory(Protocol):
         execution_consent: str = "disabled",
         vision_enabled: bool = False,
         resolve_enabled: bool = False,
+        too_long_policy: str = "stop",
     ) -> ReviewServiceLike: ...
 
 
@@ -88,6 +93,8 @@ class ConfigStore(Protocol):
     def reset(self) -> str: ...
 
     def load_document(self) -> dict[str, Any]: ...
+
+    def validate_document(self, document: dict[str, Any]) -> list[str]: ...
 
     def example_document(self) -> dict[str, Any]: ...
 
@@ -278,6 +285,7 @@ class PaperView:
     validation: Artifact
     checks: ChecksView
     executions: ExecutionsView
+    sections_not_assessed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +358,9 @@ class RunOptions:
     execution_consent: str = "disabled"
     vision_enabled: bool = False
     resolve_enabled: bool = False
+    # The browser never inherits the CLI's interactive ``ask`` policy: the
+    # run would block on a stdin prompt nobody can answer.
+    too_long_policy: str = "stop"
 
 
 @dataclass(slots=True)
@@ -516,6 +527,65 @@ def build_config_summary(text: str) -> ConfigSummary | None:
         roots=_table_fields(document, "", _ROOT_KEYS),
         toggles=_table_fields(document, "", _TOGGLE_KEYS),
     )
+
+
+def vision_configuration_problem(document: Mapping[str, Any]) -> str | None:
+    """Return why a saved document cannot serve vision, or ``None`` when ready.
+
+    Mirrors ``preflight.vision_available`` over the raw document so the New run
+    screen can warn before a service is built: the vision role needs a provider
+    and model, and that provider needs ``supports_vision``, JSON output
+    (documented default true), and a context of at least
+    :data:`VISION_MIN_CONTEXT` tokens. This is advisory; preflight still makes
+    the final decision and every warning is only shown for the switch.
+    """
+    raw_roles = document.get("roles")
+    roles = cast(Mapping[str, object], raw_roles) if isinstance(raw_roles, Mapping) else None
+    raw_role = roles.get("vision") if roles is not None else None
+    if not isinstance(raw_role, Mapping):
+        return "no vision role is configured"
+    role = cast(Mapping[str, object], raw_role)
+    provider_id = role.get("provider_id")
+    model = role.get("model")
+    if not isinstance(provider_id, str) or not provider_id.strip():
+        return "the vision role has no provider"
+    if not isinstance(model, str) or not model.strip():
+        return "the vision role has no model"
+    provider = _find_provider(document, provider_id)
+    if provider is None:
+        return f"provider '{provider_id}' is not defined"
+    if provider.get("supports_vision") is not True:
+        return f"provider '{provider_id}' does not declare supports_vision = true"
+    if provider.get("supports_json", True) is not True:
+        return f"provider '{provider_id}' does not declare supports_json = true"
+    max_context = provider.get("max_context", _DEFAULT_PROVIDER_MAX_CONTEXT)
+    if (
+        not isinstance(max_context, int)
+        or isinstance(max_context, bool)
+        or max_context < VISION_MIN_CONTEXT
+    ):
+        return (
+            f"provider '{provider_id}' declares max_context below the "
+            f"{VISION_MIN_CONTEXT} needed for a figure image"
+        )
+    return None
+
+
+def _find_provider(
+    document: Mapping[str, Any],
+    provider_id: str,
+) -> Mapping[str, object] | None:
+    """Return the provider table with ``provider_id``, or ``None``."""
+    raw_providers = document.get("providers")
+    if not isinstance(raw_providers, list):
+        return None
+    for item in cast(list[object], raw_providers):
+        if not isinstance(item, Mapping):
+            continue
+        provider = cast(Mapping[str, object], item)
+        if provider.get("id") == provider_id:
+            return provider
+    return None
 
 
 def _provider_view(raw: Mapping[str, object]) -> ConfigProviderView:
@@ -697,6 +767,7 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         validation=validation,
         checks=_checks_view(json_artifact),
         executions=build_executions_view(executions),
+        sections_not_assessed=_sections_not_assessed(json_artifact),
     )
 
 
@@ -751,6 +822,17 @@ def _checks_view(json_artifact: Artifact) -> ChecksView:
             if isinstance(item, str):
                 outcomes.append(item)
     return ChecksView(execution_status=status, check_count=count, outcomes=tuple(outcomes))
+
+
+def _sections_not_assessed(json_artifact: Artifact) -> tuple[str, ...]:
+    """Read the sections a too-long (or failed) dossier could not assess."""
+    document = _json_document(json_artifact)
+    if document is None:
+        return ()
+    raw = document.get("sections_not_assessed")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in cast(list[object], raw) if isinstance(item, str))
 
 
 def build_executions_view(artifact: Artifact) -> ExecutionsView:
@@ -1021,4 +1103,5 @@ __all__ = [
     "clip_output_lines",
     "escape_markdown",
     "read_artifact",
+    "vision_configuration_problem",
 ]

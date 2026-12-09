@@ -173,6 +173,7 @@ def test_factory_forwards_execution_vision_and_resolution(
             execution_consent="allowed",
             vision_enabled=True,
             resolve_enabled=True,
+            too_long_policy="summarize",
         )
 
     monkeypatch.setattr(main_module, "ReviewService", RecordingService)
@@ -185,6 +186,7 @@ def test_factory_forwards_execution_vision_and_resolution(
     assert captured[0]["execution_consent"] == "allowed"
     assert captured[0]["vision_enabled"] is True
     assert captured[0]["resolve_enabled"] is True
+    assert captured[0]["too_long_policy"] == "summarize"
     assert captured[0]["no_cache"] is True
 
 
