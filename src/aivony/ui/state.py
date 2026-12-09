@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import threading
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -23,7 +24,13 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from aivony.types import ProgressSink, ReasoningArtifact, ReasoningProgress, RunHistoryEntry
+from aivony.types import (
+    CancelToken,
+    ProgressSink,
+    ReasoningArtifact,
+    ReasoningProgress,
+    RunHistoryEntry,
+)
 
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
@@ -56,6 +63,7 @@ class ReviewServiceLike(Protocol):
         folder: str | Path,
         *,
         progress: ProgressSink | None = None,
+        cancel: CancelToken | None = None,
     ) -> RunResult: ...
 
 
@@ -419,7 +427,10 @@ class RunSession:
 
     ``progress`` is the thread-safe queue the worker writes to through
     ``push_progress``; ``live`` is the UI-side bounded history filled by
-    ``drain_progress`` on the browser thread.
+    ``drain_progress`` on the browser thread. ``cancel_event`` is the
+    cooperative stop flag handed to the service: setting it only asks the
+    worker to stop at its next safe point, so a run that has already finished
+    is unaffected.
     """
 
     ui_id: str
@@ -433,6 +444,8 @@ class RunSession:
     status_hint: str | None = None
     progress: SimpleQueue[ReasoningProgress] = field(default_factory=_empty_progress_queue)
     live: list[ReasoningProgress] = field(default_factory=_empty_live_events)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_requested: bool = False
 
     @property
     def status(self) -> str:
@@ -459,6 +472,11 @@ class RunSession:
     def push_progress(self, event: ReasoningProgress) -> None:
         """Queue one live event from the run thread; the UI drains it later."""
         self.progress.put(event)
+
+    def request_cancel(self) -> None:
+        """Ask the worker to stop at the next safe point."""
+        self.cancel_requested = True
+        self.cancel_event.set()
 
     def drain_progress(self) -> None:
         """Move queued events into ``live`` on the UI thread, keeping the newest."""
