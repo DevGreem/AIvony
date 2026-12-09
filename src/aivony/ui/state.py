@@ -50,6 +50,9 @@ class ServiceFactory(Protocol):
         out: str | Path | None,
         debug: bool,
         no_cache: bool = False,
+        execution_consent: str = "disabled",
+        vision_enabled: bool = False,
+        resolve_enabled: bool = False,
     ) -> ReviewServiceLike: ...
 
 
@@ -282,14 +285,22 @@ class ErrorView:
 
 @dataclass(frozen=True, slots=True)
 class RunOptions:
-    """Options selected in the new-run form and forwarded to the service."""
+    """Options selected in the new-run form and forwarded to the service.
 
-    mock: bool = True
+    Mock and the response cache are opt-in: a normal run calls the configured
+    provider. Code execution, vision, and resource resolution are also opt-in,
+    and each one has a visible warning or requirement on the form.
+    """
+
+    mock: bool = False
     out: str | None = None
     manifest: str | None = None
     debug: bool = False
     allow_in_repo: bool = False
-    use_cache: bool = True
+    use_cache: bool = False
+    execution_consent: str = "disabled"
+    vision_enabled: bool = False
+    resolve_enabled: bool = False
 
 
 @dataclass(slots=True)

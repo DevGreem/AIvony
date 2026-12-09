@@ -603,6 +603,11 @@ def test_mock_run_reproduces_expected_dossier(
     expected_summary = (EXPECTED_RUN_DIR / "collection_summary.md").read_text(encoding="utf-8")
     assert actual_summary == expected_summary
     assert "**Status:** not_assessed" in actual_summary
+    assert "## Synthesis" in actual_summary
+    assert "## Conflicting findings" not in actual_summary
+    assert "## Shared data" not in actual_summary
+    assert "## Further evidence needed" not in actual_summary
+    assert "**Metadata:**" not in actual_summary
 
     raw_run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
     expected_run_log: dict[str, Any] = json.loads(

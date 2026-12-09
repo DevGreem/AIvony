@@ -142,6 +142,7 @@ def test_fake_window_receives_the_local_url(
     assert title == "AIvony"
     assert url == _LOCAL_URL
     assert kwargs["width"] > 0
+    assert kwargs["text_select"] is True
     assert webview.starts == 1
     assert server.stops == 1
     assert f"AIvony UI: {_LOCAL_URL}" in capsys.readouterr().out

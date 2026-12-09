@@ -582,6 +582,9 @@ def ui_command(
         out: str | Path | None,
         debug: bool,
         no_cache: bool = False,
+        execution_consent: str = "disabled",
+        vision_enabled: bool = False,
+        resolve_enabled: bool = False,
     ) -> ReviewService:
         """Build the service from the configuration on disk for this run.
 
@@ -596,6 +599,9 @@ def ui_command(
             out=out,
             debug=debug,
             no_cache=no_cache,
+            execution_consent=execution_consent,
+            vision_enabled=vision_enabled,
+            resolve_enabled=resolve_enabled,
         )
 
     try:

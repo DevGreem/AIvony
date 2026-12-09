@@ -629,7 +629,7 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
     assert "Total: 3 paper(s); 1 published; 1 failed; 1 not reviewed." in rendered
 
 
-def test_collection_summary_renders_assertions_and_fallback_metadata() -> None:
+def test_collection_summary_renders_assertions_and_readable_summarizer() -> None:
     record = CollectionSummaryRecord(
         conflicts=[
             SummaryAssertion(
@@ -670,11 +670,13 @@ def test_collection_summary_renders_assertions_and_fallback_metadata() -> None:
     assert "paper.pdf p. 1" in rendered
     assert "paper.pdf p. 2" in rendered
     assert "deterministic_fallback (role_not_configured)" in rendered
+    assert "**Metadata:**" not in rendered
     assert "The shared file has no single document locator." in rendered
     assert "The shared input is the only cross-paper link." in rendered
 
 
 def test_collection_summary_marks_a_single_paper_run_as_not_assessed() -> None:
+    synthesis = "Only one paper produced a dossier, so nothing crosses papers."
     rendered = render_collection_summary(
         CollectionSummaryRecord(),
         run_id="run",
@@ -683,11 +685,20 @@ def test_collection_summary_marks_a_single_paper_run_as_not_assessed() -> None:
         assessed_papers=1,
         summarizer_status="not_called",
         summarizer_reason=None,
+        synthesis=synthesis,
     )
 
     assert "**Status:** not_assessed" in rendered
     assert "fewer_than_two_dossiers" in rendered
     assert "cannot be assessed" in rendered
+    assert "**Summarizer:** not_called" in rendered
+    assert "**Metadata:**" not in rendered
+    assert "## Conflicting findings" not in rendered
+    assert "## Shared data" not in rendered
+    assert "## Further evidence needed" not in rendered
+    assert "_Not assessed._" not in rendered
+    assert "## Synthesis" in rendered
+    assert synthesis in rendered
     assert "Verified" not in rendered
     assert "Contradicted" not in rendered
 

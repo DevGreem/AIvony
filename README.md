@@ -303,11 +303,14 @@ for explicit overrides, but a non-loopback bind is unsafe.
 
 The screens cover the current lifecycle: the runs started from this UI session,
 the runs already published under `out_root` (including after the UI restarts),
-a new run (folder, mock/real, optional output directory and manifest, debug,
-allow-in-repo), the running/result view with each paper's status and validation,
-and a read-only dossier viewer. Dossier Markdown is escaped before rendering;
-the raw `dossier.json` is collapsible and read-only. The UI calls
-`ReviewService` only; it never reads the SQLite store or imports the pipeline.
+a new run (folder, real mode with off-by-default mock and response cache,
+optional output directory and manifest, debug, allow-in-repo, plus code
+execution, vision, and resource resolution switches), the running/result view
+with each paper's status and validation, and a read-only dossier viewer.
+Dossier Markdown is escaped before rendering; the raw `dossier.json` is
+collapsible and read-only. Each paper has a primary **Open Dossier** button
+instead of a decorative link. The UI calls `ReviewService` only; it never reads
+the SQLite store or imports the pipeline.
 
 The runs page lists two groups: **Runs in this session** and **Previous runs**.
 The history reader scans only immediate children of `out_root`, accepts a
@@ -315,13 +318,18 @@ directory when it has `run_log.json` or a paper dossier, and skips hidden
 directories such as `.staging`. It validates that every loaded path resolves
 inside `out_root`, rebuilds the view from `run_log.json`, and falls back to the
 dossier files (and `validation.json`) for older runs that predate the run log.
-It never opens SQLite, so a UI restart shows the same published runs.
+An older run with no run log keeps the honest `published` state but the badge
+reads **published (legacy, no run log)**. It never opens SQLite, so a UI restart
+shows the same published runs.
 
 Dossier, collection index, and collection summary text remains selectable,
 including inside the native desktop window: the `.aivony-selectable` rule sets
-`user-select: text !important` on the Markdown and its descendants. The dossier
-page also has a **Copy dossier** button that copies the full Markdown to the
-clipboard and reports `copied` or a copy error.
+`user-select: text !important` on the Markdown and its descendants, and the
+native window passes `text_select=True` to pywebview. A 14-column index or
+summary table scrolls horizontally inside its card through the
+`.aivony-scroll` rule (`overflow-x: auto`), so it never overflows the layout.
+The dossier page also has a **Copy dossier** button that copies the full
+Markdown to the clipboard and reports `copied` or a copy error.
 
 The collection index, collection summary, `run_log.json`, checks, and measured
 cost are read from the published files when present; a missing value stays “not
@@ -373,10 +381,28 @@ The Settings page is served under the same localhost token and `Host` checks as
 every other page. When the configuration backend is not injected, the page
 shows “settings backend not available” and the other screens keep working.
 
+### New run defaults
+
+**Mock** and **Use response cache** are off by default, so a normal run calls
+the configured provider; turn Mock on for the offline recorded-response path.
+The response cache can be disabled explicitly here, just like
+`review --no-cache`. Three further switches are also off by default and are
+forwarded to `ReviewService`:
+
+- **Allow code execution (sandbox; process tier is not a security boundary)**
+  sends `execution_consent="allowed"`; leaving it off keeps `disabled`. The
+  warning is visible under the switch.
+- **Enable vision (requires a vision-capable provider)** sends
+  `vision_enabled=True`.
+- **Resolve cited resources (network; allowlisted)** sends `resolve_enabled=True`.
+
+The choices are stored in `RunOptions` and passed through the CLI service
+factory, so the browser form and the CLI construct the same service.
+
 The core install and every CLI command work without the extra; `aivony ui`
 exits with code 2 and an install hint when NiceGUI is missing. To try the
-offline path, start the UI as above and use folder `examples/mini_paper` with
-**Mock** enabled.
+offline path, start the UI as above, use folder `examples/mini_paper`, and turn
+**Mock** on.
 
 ### Native desktop window (optional)
 
@@ -712,12 +738,12 @@ are recorded with `cache_hit=true`, zero provider cost, and no network request.
 
 A run can bypass that cache explicitly. `review --no-cache` builds the real
 client with the cache disabled, and the UI New run form offers a **Use response
-cache** switch, on by default, that does the same when turned off. A bypassed
-run does not create, read, or write `<data_root>/cache/responses/`: every
-request reaches the provider. The rate limiter, the budget, and the deadline
-still apply. `--resume --no-cache` keeps the resume semantics: papers already
-published as `ok` are skipped, and the pending papers are re-evaluated without
-reading the cache.
+cache** switch, off by default, that disables the cache when turned off. A
+bypassed run does not create, read, or write `<data_root>/cache/responses/`:
+every request reaches the provider. The rate limiter, the budget, and the
+deadline still apply. `--resume --no-cache` keeps the resume semantics: papers
+already published as `ok` are skipped, and the pending papers are re-evaluated
+without reading the cache.
 
 The CLI prints `cache hits: N` after every run, and the run page shows the same
 count (or "no cache hits"; a previous run loaded from history shows
