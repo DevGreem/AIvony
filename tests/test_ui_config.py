@@ -1345,3 +1345,70 @@ def test_repeated_provider_and_role_edits_keep_the_live_timer_healthy(
     asyncio.run(scenario())
 
     assert errors == []
+
+
+def test_provider_field_edits_trigger_live_validation(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    nicegui: Any = __import__("nicegui")
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+    errors: list[Exception] = []
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            nicegui.app.on_exception(errors.append)
+            await user.open("/settings")
+
+            _click(user, "ui-config-provider-add")
+            _set_value(user, "ui-config-provider-id-1", "hola")
+            await user.should_see(
+                "provider 'hola' is missing its base_url",
+                retries=20,
+            )
+
+            _set_value(user, "ui-config-provider-base-url-1", "https://opencode.ai")
+            await user.should_see(
+                "provider 'hola' is missing its api_key_env",
+                retries=20,
+            )
+
+            _set_value(user, "ui-config-provider-api-key-env-1", "AIVONY_HOLA_KEY")
+            await user.should_see("The current form is valid.", retries=20)
+            await asyncio.sleep(0.45)
+
+            before = len(store.validated_documents)
+            _set_value(user, "ui-config-provider-tier-1", "paid")
+            await asyncio.sleep(0.45)
+            assert len(store.validated_documents) > before
+            assert store.validated_documents[-1]["providers"][1]["tier"] == "paid"
+            await user.should_see("The current form is valid.", retries=2)
+
+            before = len(store.validated_documents)
+            _set_value(user, "ui-config-provider-api-key-env-1", "AIVONY_HOLA_KEY_2")
+            await asyncio.sleep(0.45)
+            assert len(store.validated_documents) > before
+            assert (
+                store.validated_documents[-1]["providers"][1]["api_key_env"]
+                == "AIVONY_HOLA_KEY_2"
+            )
+
+            before = len(store.validated_documents)
+            _set_value(user, "ui-config-provider-max-context-1", 4096)
+            _set_value(user, "ui-config-provider-supports-tools-1", True)
+            await asyncio.sleep(0.45)
+            assert len(store.validated_documents) > before
+            provider = store.validated_documents[-1]["providers"][1]
+            assert provider["max_context"] == 4096
+            assert provider["supports_tools"] is True
+            await user.should_see("The current form is valid.", retries=2)
+
+    asyncio.run(scenario())
+
+    assert errors == []

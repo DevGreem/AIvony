@@ -863,6 +863,7 @@ def _settings_body(config_store: ConfigStore) -> None:
                 {},
                 provider_cards,
                 on_change=on_provider_change,
+                on_edit=schedule_live_validation,
             )
 
         def add_role_rows(roles: tuple[str, ...]) -> None:
@@ -999,6 +1000,7 @@ def _settings_body(config_store: ConfigStore) -> None:
                     provider,
                     provider_cards,
                     on_change=on_provider_change,
+                    on_edit=schedule_live_validation,
                 )
 
             with ui.card().classes("w-full"):
@@ -1285,8 +1287,14 @@ def _add_provider_card(
     cards: list[_ProviderCard],
     *,
     on_change: Callable[[], None] | None = None,
+    on_edit: Callable[[], None] | None = None,
 ) -> None:
-    """Append one editable provider card to the providers container."""
+    """Append one editable provider card to the providers container.
+
+    ``on_change`` runs when the id changes (it refreshes the role comboboxes);
+    ``on_edit`` schedules the live validation for every other field that feeds
+    the document.
+    """
     index = max((card.index for card in cards), default=-1) + 1
     provider_id = _document_text(provider, "id")
     tier = _document_text(provider, "tier") or "free"
@@ -1299,7 +1307,7 @@ def _add_provider_card(
         cards.remove(card)
         if on_change is not None:
             # Refresh dependent widgets while this card's slot is still alive;
-            # the handler may create a debounce timer in the stable holder.
+            # the handler schedules the shared live-validation timer.
             on_change()
         card.container.delete()
 
@@ -1418,6 +1426,22 @@ def _add_provider_card(
     cards.append(card)
     if on_change is not None:
         id_input.on_value_change(on_change)
+    if on_edit is not None:
+        # Every provider field feeds collect_document(); without these handlers
+        # the live panel keeps the result from when the card was empty.
+        for widget in (
+            base_url,
+            api_key_env,
+            tier_select,
+            max_context,
+            max_output_tokens,
+            supports_json,
+            supports_json_schema,
+            supports_vision,
+            supports_tools,
+            *limits.values(),
+        ):
+            widget.on_value_change(on_edit)
 
 
 def _read_provider_card(card: _ProviderCard) -> dict[str, Any]:
