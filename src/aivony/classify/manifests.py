@@ -40,6 +40,7 @@ class PageManifests:
     excluded_files: list[ExcludedFile]
     visible_hash: str
     warnings: list[str] = field(default_factory=list[str])
+    visible_pages: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
 
 
 def page_file_map(parsed: ParsedDocument) -> list[str | None]:

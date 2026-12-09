@@ -19,6 +19,7 @@ from typing import Final
 
 from aivony.classify import classify_pages
 from aivony.ingest import FileManifest, PaperFolder, ingest_files, load_manifest
+from aivony.inspect import detect_isolation_tier
 from aivony.llm import (
     ENV_MOCK_RESPONSES,
     LLMError,
@@ -28,6 +29,8 @@ from aivony.llm import (
     PricingTable,
     ProviderConfigError,
     ProviderKeyError,
+    QuotaExceeded,
+    RateLimiter,
     TokenUsage,
     entry_cost,
     load_mock_responses,
@@ -38,7 +41,8 @@ from aivony.llm import (
     validate_capabilities,
 )
 from aivony.parse import parse_folder
-from aivony.types import AppConfig, LLMMessage, Role
+from aivony.resolve import extract_identifiers, resource_scope
+from aivony.types import AppConfig, LLMMessage, ProviderConfig, Role
 
 from .errors import PreflightError
 
@@ -54,6 +58,7 @@ RUNTIME_MODULES: Final[tuple[str, ...]] = (
     "httpx",
 )
 REQUIRED_ROLES: Final[tuple[Role, ...]] = (Role.EXTRACTOR, Role.CLASSIFIER, Role.REVIEWER)
+VISION_MIN_CONTEXT: Final[int] = 4096
 PROBE_PROMPT: Final[str] = "Reply with the single word ok."
 PROBE_MAX_OUTPUT_TOKENS: Final[int] = 8
 ESTIMATED_CALLS_PER_PAPER: Final[int] = 3
@@ -119,6 +124,7 @@ class PlanPaper:
     estimated_tokens: int
     pages_by_file: dict[str, int] = field(default_factory=dict[str, int])
     estimated_cost_usd: float | None = None
+    resource_identifiers: list[str] = field(default_factory=list[str])
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +137,7 @@ class PlanReport:
     estimated_cost_usd: float | None = None
     cost_note: str = COST_NOTE
     warnings: list[str] = field(default_factory=list[str])
+    resolve_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +157,96 @@ def mock_responses_path() -> Path | None:
         return Path(env_path).expanduser()
     candidate = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "mock_responses.json"
     return candidate if candidate.is_file() else None
+
+
+def summarizer_configured(config: AppConfig) -> bool:
+    """Whether the optional summarizer role resolves to a provider and model.
+
+    The summarizer is deliberately not part of ``REQUIRED_ROLES``: a run without
+    it publishes deterministic prose. This helper only answers whether a call
+    should be attempted; the key is still read by the gateway at call time.
+    """
+    role_config = config.roles.get(Role.SUMMARIZER)
+    if role_config is None or role_config.model is None or not role_config.model.strip():
+        return False
+    try:
+        provider, _ = resolve_provider_config(config, Role.SUMMARIZER)
+    except ProviderConfigError:
+        return False
+    return bool(provider.id.strip())
+
+
+def inspector_available(
+    config: AppConfig,
+    *,
+    allow_exec: bool,
+    mock: bool = False,
+) -> tuple[bool, str]:
+    """Whether the optional inspector loop can run before any token is spent.
+
+    The inspector needs an explicitly configured role whose provider declares
+    ``supports_tools``. A mock run has no tool-calling transport, so it always
+    uses the deterministic path. Every failure is a fallback reason, never a
+    reason to start a half-working loop.
+    """
+    if not allow_exec:
+        return False, "execution_disabled"
+    if mock:
+        return False, "mock_mode_has_no_tool_calling"
+    role_config = config.roles.get(Role.INSPECTOR)
+    if role_config is None:
+        return False, "no_inspector_role"
+    if role_config.model is None or not role_config.model.strip():
+        return False, "inspector_role_has_no_model"
+    try:
+        provider, model = resolve_provider_config(config, Role.INSPECTOR)
+    except ProviderConfigError:
+        return False, "inspector_provider_not_configured"
+    if not model.strip():
+        return False, "inspector_role_has_no_model"
+    if not provider.supports_tools:
+        return False, "provider_lacks_supports_tools"
+    return True, "ready"
+
+
+def vision_role_configured(config: AppConfig) -> bool:
+    """Whether a vision role is assigned to a provider and model."""
+    role_config = config.roles.get(Role.VISION)
+    if role_config is None or role_config.model is None or not role_config.model.strip():
+        return False
+    try:
+        provider, model = resolve_provider_config(config, Role.VISION)
+    except ProviderConfigError:
+        return False
+    return bool(provider.id.strip() and model.strip())
+
+
+def vision_available(config: AppConfig) -> tuple[bool, str]:
+    """Whether the vision role can serve an image request before any spend.
+
+    Mock runs only need a configured role; the recorded-response file decides
+    per prompt whether a call can be replayed. A real run also needs
+    ``supports_vision``, JSON output, and a positive context large enough for a
+    figure image.
+    """
+    role_config = config.roles.get(Role.VISION)
+    if role_config is None:
+        return False, "no_vision_role"
+    if role_config.model is None or not role_config.model.strip():
+        return False, "vision_role_has_no_model"
+    try:
+        provider, model = resolve_provider_config(config, Role.VISION)
+    except ProviderConfigError:
+        return False, "vision_provider_not_configured"
+    if not model.strip():
+        return False, "vision_role_has_no_model"
+    if not provider.supports_vision:
+        return False, "provider_lacks_supports_vision"
+    if not provider.supports_json:
+        return False, "provider_lacks_supports_json"
+    if provider.max_context < VISION_MIN_CONTEXT:
+        return False, "provider_context_too_small_for_vision"
+    return True, "ready"
 
 
 def doctor(
@@ -173,6 +270,9 @@ def doctor(
         _keys_check(config, mock=mock),
         _capabilities_check(config, mock=mock),
         _pricing_check(config, mock=mock, pricing_path=pricing_path),
+        _quota_check(config, mock=mock),
+        _execution_check(config, mock=mock),
+        _vision_check(config, mock=mock),
         _output_check(output_root),
     ]
     if mock:
@@ -188,8 +288,12 @@ def plan(
     config: AppConfig,
     *,
     pricing_path: str | Path | None = None,
+    resolve: bool = False,
 ) -> PlanReport:
     """Inventory every paper and estimate calls, tokens, and cost without a model.
+
+    ``resolve`` only previews the in-scope identifiers that the optional
+    resolver would attempt; it never performs a network request.
 
     Raises:
         PreflightError: if the folder is not a readable paper collection.
@@ -216,7 +320,7 @@ def plan(
 
     papers: list[PlanPaper] = []
     for paper in ingested.papers:
-        entry, paper_warnings = _plan_paper(paper, ingested, config)
+        entry, paper_warnings = _plan_paper(paper, ingested, config, resolve=resolve)
         if table is not None and not pricing_issues:
             entry = replace(
                 entry,
@@ -227,6 +331,7 @@ def plan(
 
     estimated_calls = sum(entry.estimated_calls for entry in papers)
     estimated_tokens = sum(entry.estimated_tokens for entry in papers)
+    warnings.extend(_quota_warnings(config, estimated_calls, estimated_tokens))
     if pricing_issues:
         estimated_cost = None
         cost_note = "cost unavailable: " + "; ".join(pricing_issues)
@@ -241,6 +346,7 @@ def plan(
         estimated_cost_usd=estimated_cost,
         cost_note=cost_note,
         warnings=warnings,
+        resolve_enabled=resolve,
     )
 
 
@@ -248,6 +354,8 @@ def _plan_paper(
     paper: PaperFolder,
     ingested: FileManifest,
     config: AppConfig,
+    *,
+    resolve: bool = False,
 ) -> tuple[PlanPaper, list[str]]:
     """Inventory one paper, degrading to a warning when parsing fails."""
     files = [record.path for record in paper.files]
@@ -274,6 +382,20 @@ def _plan_paper(
             ),
             [warning],
         )
+
+    files_by_path = {record.path: record for record in parsed.files}
+    identifiers = (
+        [
+            item.identifier
+            for item in extract_identifiers(
+                manifests.visible_spans,
+                files_by_path,
+                scope=resource_scope(manifests.visible_spans, files_by_path),
+            )
+        ]
+        if resolve
+        else []
+    )
 
     quarantined = list(
         dict.fromkeys(
@@ -303,6 +425,7 @@ def _plan_paper(
         estimated_calls=ESTIMATED_CALLS_PER_PAPER,
         estimated_tokens=estimated_tokens,
         pages_by_file=pages_by_file,
+        resource_identifiers=identifiers,
     )
     return entry, list(manifests.warnings)
 
@@ -491,6 +614,95 @@ def _pricing_check(
     )
 
 
+def _quota_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report configured rate limits and whether any remaining quota is zero."""
+    if mock:
+        return DoctorCheck("quota", True, "mock mode: rate limits are not used")
+    limited = [provider for provider in config.providers if _has_limits(provider)]
+    if not limited:
+        return DoctorCheck("quota", True, "no provider rate limits configured")
+    limiter = RateLimiter(_data_root(config))
+    problems: list[str] = []
+    details: list[str] = []
+    for role in REQUIRED_ROLES:
+        try:
+            provider, model = resolve_provider_config(config, role)
+        except ProviderConfigError:
+            continue
+        if not _has_limits(provider):
+            continue
+        remaining = limiter.remaining(provider, model)
+        parts: list[str] = []
+        if remaining.rpd is not None:
+            parts.append(f"RPD {remaining.rpd}")
+            if remaining.rpd <= 0:
+                problems.append(f"role '{role.value}': daily request quota is exhausted")
+        if remaining.rpm is not None:
+            parts.append(f"RPM {remaining.rpm}")
+        if remaining.tpm is not None:
+            parts.append(f"TPM {remaining.tpm}")
+        details.append(f"role '{role.value}' ({provider.id}): " + ", ".join(parts))
+    if problems:
+        return DoctorCheck(
+            "quota",
+            False,
+            "; ".join(problems),
+            "wait for the daily counter to reset or raise the provider limit",
+        )
+    return DoctorCheck("quota", True, "; ".join(details))
+
+
+def _quota_warnings(
+    config: AppConfig,
+    estimated_calls: int,
+    estimated_tokens: int,
+) -> list[str]:
+    """Warn when the plan estimate cannot fit the remaining provider quota."""
+    limited = [provider for provider in config.providers if _has_limits(provider)]
+    if not limited:
+        return []
+    limiter = RateLimiter(_data_root(config))
+    warnings: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for role in REQUIRED_ROLES:
+        try:
+            provider, model = resolve_provider_config(config, role)
+        except ProviderConfigError:
+            continue
+        if not _has_limits(provider) or (provider.id, model) in seen:
+            continue
+        seen.add((provider.id, model))
+        remaining = limiter.remaining(provider, model)
+        if remaining.rpd is not None and estimated_calls > remaining.rpd:
+            warnings.append(
+                f"plan needs {estimated_calls} calls but provider '{provider.id}' "
+                f"has {remaining.rpd} daily requests left; the run may stop early"
+            )
+        if remaining.tpm is not None and estimated_tokens > remaining.tpm:
+            warnings.append(
+                f"plan needs {estimated_tokens} tokens but provider '{provider.id}' "
+                f"has {remaining.tpm} tokens left in the current minute"
+            )
+        if remaining.rpm is not None and estimated_calls > remaining.rpm:
+            warnings.append(
+                f"plan needs {estimated_calls} calls but provider '{provider.id}' "
+                f"has {remaining.rpm} requests left in the current minute; the gateway "
+                "will wait between calls"
+            )
+    return warnings
+
+
+def _has_limits(provider: ProviderConfig) -> bool:
+    """Whether a provider config carries at least one rate limit."""
+    return provider.rpm is not None or provider.tpm is not None or provider.rpd is not None
+
+
+def _data_root(config: AppConfig) -> Path:
+    """Resolve the data root used by the limiter counters."""
+    value = config.data_root or os.environ.get("AIVONY_DATA_ROOT") or "~/.aivony"
+    return Path(value).expanduser()
+
+
 def _utc_date() -> date:
     """Return today's UTC date for deterministic price lookups."""
     return datetime.now(UTC).date()
@@ -552,10 +764,11 @@ def _keys_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
 
 
 def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
-    """Check JSON output and context sizes for every required role."""
+    """Check JSON output, context sizes, and the structured-output mode per role."""
     if mock:
         return DoctorCheck("capabilities", True, "mock mode: capabilities are not used")
-    problems = validate_capabilities(config, list(REQUIRED_ROLES))
+    modes: list[str] = []
+    problems = validate_capabilities(config, list(REQUIRED_ROLES), modes)
     if problems:
         return DoctorCheck(
             "capabilities",
@@ -563,7 +776,88 @@ def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
             "; ".join(problems),
             "assign each role to a JSON-capable provider with a positive max_context",
         )
-    return DoctorCheck("capabilities", True, "required roles support structured output")
+    detail = "required roles support structured output"
+    if modes:
+        detail += "; " + "; ".join(modes)
+    return DoctorCheck("capabilities", True, detail)
+
+
+def _execution_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report the sandbox tier and whether the optional inspector can run."""
+    tier = detect_isolation_tier()
+    if mock:
+        return DoctorCheck(
+            "execution",
+            True,
+            "mock mode: no subprocess runs; tool calling is not simulated",
+        )
+    ready, reason = inspector_available(config, allow_exec=True, mock=False)
+    disclosure = (
+        "process isolation is not a security boundary"
+        if tier.value == "process"
+        else "Docker --network=none with CPU/memory/time limits"
+    )
+    if ready:
+        try:
+            _ = resolve_provider(config, Role.INSPECTOR)
+        except ProviderKeyError as error:
+            return DoctorCheck(
+                "execution",
+                True,
+                f"inspector role configured but {error.variable} is not set; "
+                f"--allow-exec will fall back (sandbox tier {tier.value})",
+            )
+        return DoctorCheck(
+            "execution",
+            True,
+            f"inspector role ready; sandbox tier {tier.value} ({disclosure})",
+        )
+    if reason == "no_inspector_role":
+        return DoctorCheck(
+            "execution",
+            True,
+            "execution is opt-in; no inspector role configured "
+            f"(deterministic fallback; sandbox tier {tier.value})",
+        )
+    return DoctorCheck(
+        "execution",
+        True,
+        f"inspector fallback: {reason}; sandbox tier {tier.value} ({disclosure})",
+    )
+
+
+def _vision_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report the optional vision role without ever making it a blocker."""
+    if Role.VISION not in config.roles:
+        return DoctorCheck(
+            "vision",
+            True,
+            "vision is opt-in; no vision role configured",
+        )
+    ok, reason = vision_available(config)
+    if ok:
+        try:
+            provider, model = resolve_provider_config(config, Role.VISION)
+        except ProviderConfigError:
+            return DoctorCheck("vision", True, "vision role cannot resolve its provider")
+        mode = "mock mode: recorded responses" if mock else "image requests enabled per run"
+        detail = f"vision role ready ({provider.id}/{model}); {mode}"
+        if not mock:
+            try:
+                _ = resolve_provider(config, Role.VISION)
+            except ProviderKeyError as error:
+                detail = (
+                    f"vision role configured ({provider.id}/{model}) but "
+                    f"{error.variable} is not set; --vision will fail at preflight; {mode}"
+                )
+        return DoctorCheck("vision", True, detail)
+    return DoctorCheck(
+        "vision",
+        True,
+        f"vision role configured but not ready: {reason}; --vision will be refused",
+        "set supports_vision = true, supports_json = true, and max_context >= 4096 "
+        "or remove the vision role",
+    )
 
 
 def _output_check(out_root: Path) -> DoctorCheck:
@@ -615,7 +909,7 @@ def _probe_check(config: AppConfig) -> DoctorCheck:
             max_output_tokens=PROBE_MAX_OUTPUT_TOKENS,
         )
         _ = client.complete(Role.EXTRACTOR, request)
-    except (LLMError, ProviderKeyError, ProviderConfigError) as error:
+    except (LLMError, ProviderKeyError, ProviderConfigError, QuotaExceeded) as error:
         message = getattr(error, "message", str(error))
         return DoctorCheck(
             "probe",
@@ -637,6 +931,10 @@ __all__ = [
     "PlanPaper",
     "PlanReport",
     "doctor",
+    "inspector_available",
     "mock_responses_path",
     "plan",
+    "summarizer_configured",
+    "vision_available",
+    "vision_role_configured",
 ]

@@ -18,6 +18,7 @@ from .files import (
     acquire_lock,
     compute_file_hashes,
     find_git_root,
+    prepare_resume,
     prepare_run,
     publish_dossier,
     release_lock,
@@ -25,7 +26,7 @@ from .files import (
     write_validation,
 )
 from .migrations import SCHEMA_VERSION, TABLES, migrate
-from .repository import Repository
+from .repository import ManifestVersion, Repository
 
 __all__ = [
     "DEFAULT_DATA_ROOT",
@@ -39,6 +40,7 @@ __all__ = [
     "VALIDATION_FILENAME",
     "Database",
     "LockError",
+    "ManifestVersion",
     "Repository",
     "Roots",
     "RunPaths",
@@ -47,6 +49,7 @@ __all__ = [
     "compute_file_hashes",
     "find_git_root",
     "migrate",
+    "prepare_resume",
     "prepare_run",
     "publish_dossier",
     "release_lock",

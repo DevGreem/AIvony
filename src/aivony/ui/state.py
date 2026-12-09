@@ -1,22 +1,26 @@
-"""Read-only view models for the browser UI.
+"""Read-only view models and injected boundaries for the browser UI.
 
 The module is a boundary: it consumes the public ``RunResult``/``PaperResult``
 types and the published files under the run directory. It never imports the
-store, the parser, the reviewer, or the validator, never opens SQLite, and
-never imports NiceGUI. Keeping it dependency-free lets the offline test suite
-exercise the view models without the optional ``ui`` extra.
+store, the parser, the reviewer, the validator, or the service that edits the
+configuration, never opens SQLite, and never imports NiceGUI. Keeping it
+dependency-free lets the offline test suite exercise the view models without
+the optional ``ui`` extra.
 """
 
 from __future__ import annotations
 
 import html
 import json
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
+
+from aivony.types import RunHistoryEntry
 
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
@@ -45,7 +49,117 @@ class ServiceFactory(Protocol):
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        no_cache: bool = False,
+        execution_consent: str = "disabled",
+        vision_enabled: bool = False,
+        resolve_enabled: bool = False,
     ) -> ReviewServiceLike: ...
+
+
+class ConfigStore(Protocol):
+    """The configuration backend injected into the Settings screen.
+
+    The UI never imports the service that implements this protocol. Text
+    methods edit the advanced TOML view; document methods edit the structured
+    form with typed values. A failure is an exception whose optional
+    ``problem``/``cause``/``fix`` attributes are rendered by ``ErrorView``.
+    """
+
+    def path(self) -> str: ...
+
+    def load_text(self) -> str: ...
+
+    def example_text(self) -> str: ...
+
+    def save_text(self, text: str) -> None: ...
+
+    def import_text(self, text: str) -> None: ...
+
+    def export_text(self, text: str) -> str: ...
+
+    def reset(self) -> str: ...
+
+    def load_document(self) -> dict[str, Any]: ...
+
+    def example_document(self) -> dict[str, Any]: ...
+
+    def save_document(self, document: dict[str, Any]) -> None: ...
+
+    def export_document(self, document: dict[str, Any]) -> str: ...
+
+
+class RunHistory(Protocol):
+    """The published-run backend injected into the Runs and dossier screens.
+
+    The implementation scans the output tree and never opens SQLite. The UI
+    only consumes the shared ``RunHistoryEntry`` and public ``RunResult``; a
+    missing or unreadable run returns ``None`` instead of raising.
+    """
+
+    def list_runs(self) -> list[RunHistoryEntry]: ...
+
+    def load_run(self, out_dir: str) -> RunResult | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigField:
+    """One label/value pair in the read-only configuration preview."""
+
+    label: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigProviderView:
+    """The non-secret fields of one provider in the Settings preview."""
+
+    provider_id: str
+    base_url: str
+    api_key_env: str
+    tier: str
+    supports: tuple[str, ...]
+    max_context: str
+    max_output_tokens: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigRoleView:
+    """One role assignment in the Settings preview."""
+
+    role: str
+    provider_id: str
+    model: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSummary:
+    """The parsed document shown under the TOML editor.
+
+    ``None`` from :func:`build_config_summary` means the text is not TOML, so
+    the screen shows "preview unavailable" instead of guessing values. The
+    summary never carries a key value; providers expose ``api_key_env`` only.
+    """
+
+    providers: tuple[ConfigProviderView, ...]
+    roles: tuple[ConfigRoleView, ...]
+    caps: tuple[ConfigField, ...]
+    budget: tuple[ConfigField, ...]
+    roots: tuple[ConfigField, ...]
+    toggles: tuple[ConfigField, ...]
+
+
+_CAP_KEYS: tuple[str, ...] = (
+    "claims_per_paper",
+    "vision_calls_per_paper",
+    "reviewer_tool_calls",
+    "inspector_tool_calls",
+    "data_checks_per_paper",
+    "preview_rows",
+    "preview_chars",
+)
+_BUDGET_KEYS: tuple[str, ...] = ("max_requests", "budget_usd", "deadline_seconds")
+_ROOT_KEYS: tuple[str, ...] = ("default_provider", "data_root", "out_root", "manifest_path")
+_TOGGLE_KEYS: tuple[str, ...] = ("execution_policy", "vision_enabled", "too_long_threshold")
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +246,7 @@ class RunView:
     run_log: Artifact
     cost: str | None
     vision: str | None
+    cache_hits: int
     debug_paths: tuple[str, ...]
 
     def paper(self, paper_id: str) -> PaperView | None:
@@ -170,22 +285,32 @@ class ErrorView:
 
 @dataclass(frozen=True, slots=True)
 class RunOptions:
-    """Options selected in the new-run form and forwarded to the service."""
+    """Options selected in the new-run form and forwarded to the service.
 
-    mock: bool = True
+    Mock and the response cache are opt-in: a normal run calls the configured
+    provider. Code execution, vision, and resource resolution are also opt-in,
+    and each one has a visible warning or requirement on the form.
+    """
+
+    mock: bool = False
     out: str | None = None
     manifest: str | None = None
     debug: bool = False
     allow_in_repo: bool = False
+    use_cache: bool = False
+    execution_consent: str = "disabled"
+    vision_enabled: bool = False
+    resolve_enabled: bool = False
 
 
 @dataclass(slots=True)
 class RunSession:
-    """One run started from this UI process.
+    """One run known to this UI process.
 
-    There is no store query behind the run list: this session registry is the
-    UI's only memory of runs, so it can never expose a run the service did not
-    produce in this process.
+    A live session is created by the new-run form and owned by this process. A
+    history session is a published run discovered under the output root; it has
+    no in-memory result until the run page loads it, so ``status_hint`` carries
+    the status recorded in ``run_log.json`` (or ``published`` for older runs).
     """
 
     ui_id: str
@@ -195,15 +320,21 @@ class RunSession:
     created_at: str
     view: RunView | None = None
     error: ErrorView | None = None
+    history: bool = False
+    status_hint: str | None = None
 
     @property
     def status(self) -> str:
-        """Return running, error, or the completed run status."""
+        """Return error, the loaded status, the recorded hint, or running."""
         if self.error is not None:
             return "error"
-        if self.view is None:
-            return "running"
-        return self.view.status
+        if self.view is not None:
+            return self.view.status
+        if self.status_hint is not None:
+            return self.status_hint
+        if self.history:
+            return "published"
+        return "running"
 
     def finish(self, view: RunView) -> None:
         """Attach the completed view and clear an earlier error."""
@@ -211,7 +342,7 @@ class RunSession:
         self.error = None
 
     def fail(self, error: ErrorView) -> None:
-        """Attach a start failure; the run never produced a view."""
+        """Attach a start or load failure; the run never produced a view."""
         self.error = error
 
 
@@ -222,7 +353,7 @@ def _empty_runs() -> dict[str, RunSession]:
 
 @dataclass(slots=True)
 class UiState:
-    """The runs started by this server process, in start order."""
+    """The runs known to this server process, in registration order."""
 
     runs: dict[str, RunSession] = field(default_factory=_empty_runs)
 
@@ -244,17 +375,166 @@ class UiState:
         self.runs[session.ui_id] = session
         return session
 
+    def register_history(self, entry: RunHistoryEntry) -> RunSession:
+        """Register a published run, returning the existing session on a match.
+
+        Deduplication is by output directory so a run completed in this process
+        is never listed twice, and reloading the runs page does not grow the
+        registry.
+        """
+        existing = self.find_by_out_dir(entry.out_dir)
+        if existing is not None:
+            return existing
+        session = RunSession(
+            ui_id=uuid4().hex[:12],
+            folder="",
+            out_dir=entry.out_dir,
+            options=RunOptions(),
+            created_at=entry.created_at,
+            history=True,
+            status_hint=entry.status,
+        )
+        self.runs[session.ui_id] = session
+        return session
+
     def get(self, ui_id: str) -> RunSession | None:
         """Return one session by its UI id."""
         return self.runs.get(ui_id)
 
+    def find_by_out_dir(self, out_dir: str) -> RunSession | None:
+        """Return the session published at ``out_dir``, live or historical."""
+        key = _out_dir_key(out_dir)
+        for session in self.runs.values():
+            if _out_dir_key(session.out_dir) == key:
+                return session
+        return None
+
     def all(self) -> tuple[RunSession, ...]:
-        """Return every session in start order."""
+        """Return every session in registration order, live and historical."""
         return tuple(self.runs.values())
 
+    def history(self) -> tuple[RunSession, ...]:
+        """Return only the sessions discovered from the output tree."""
+        return tuple(session for session in self.runs.values() if session.history)
+
     def __len__(self) -> int:
-        """Number of runs started in this process."""
+        """Number of runs known to this process."""
         return len(self.runs)
+
+
+def _out_dir_key(path: str) -> str:
+    """Normalize an output directory for live/history deduplication."""
+    try:
+        return str(Path(path).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        return path
+
+
+def build_config_summary(text: str) -> ConfigSummary | None:
+    """Parse a TOML configuration document for the read-only preview.
+
+    Only the fields the screen knows how to describe are copied. A provider's
+    key is never read: the preview exposes ``api_key_env`` (the variable name)
+    and never looks for an ``api_key`` or environment value. Invalid TOML
+    returns ``None`` so the caller can render "preview unavailable".
+    """
+    try:
+        document = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+
+    providers: list[ConfigProviderView] = []
+    raw_providers = document.get("providers")
+    if isinstance(raw_providers, list):
+        for raw_provider in cast(list[object], raw_providers):
+            if isinstance(raw_provider, Mapping):
+                providers.append(_provider_view(cast(Mapping[str, object], raw_provider)))
+
+    roles: list[ConfigRoleView] = []
+    raw_roles = document.get("roles")
+    if isinstance(raw_roles, Mapping):
+        role_table = cast(Mapping[str, object], raw_roles)
+        for role_name in sorted(role_table):
+            raw_role = role_table[role_name]
+            if isinstance(raw_role, Mapping):
+                roles.append(_role_view(role_name, cast(Mapping[str, object], raw_role)))
+
+    return ConfigSummary(
+        providers=tuple(providers),
+        roles=tuple(roles),
+        caps=_table_fields(document, "caps", _CAP_KEYS),
+        budget=_table_fields(document, "budget", _BUDGET_KEYS),
+        roots=_table_fields(document, "", _ROOT_KEYS),
+        toggles=_table_fields(document, "", _TOGGLE_KEYS),
+    )
+
+
+def _provider_view(raw: Mapping[str, object]) -> ConfigProviderView:
+    """Copy the non-secret provider fields, applying the documented defaults."""
+    supports: list[str] = []
+    if _as_bool(raw.get("supports_json"), default=True):
+        supports.append("json")
+    if _as_bool(raw.get("supports_json_schema"), default=False):
+        supports.append("json_schema")
+    if _as_bool(raw.get("supports_vision"), default=False):
+        supports.append("vision")
+    if _as_bool(raw.get("supports_tools"), default=False):
+        supports.append("tools")
+    return ConfigProviderView(
+        provider_id=_text_or(raw.get("id"), "not set"),
+        base_url=_text_or(raw.get("base_url"), "not set"),
+        api_key_env=_text_or(raw.get("api_key_env"), "not set"),
+        tier=_text_or(raw.get("tier"), "free"),
+        supports=tuple(supports),
+        max_context=_display(raw.get("max_context")),
+        max_output_tokens=_display(raw.get("max_output_tokens")),
+    )
+
+
+def _role_view(role_name: str, raw: Mapping[str, object]) -> ConfigRoleView:
+    """Copy one role's provider and optional model."""
+    model = raw.get("model")
+    return ConfigRoleView(
+        role=role_name,
+        provider_id=_text_or(raw.get("provider_id"), "not set"),
+        model=model if isinstance(model, str) else None,
+    )
+
+
+def _table_fields(
+    document: Mapping[str, object],
+    table_name: str,
+    keys: tuple[str, ...],
+) -> tuple[ConfigField, ...]:
+    """Read the requested keys from a table, keeping absent values explicit."""
+    raw_table: object = document if not table_name else document.get(table_name)
+    table: Mapping[str, object] = (
+        cast(Mapping[str, object], raw_table) if isinstance(raw_table, Mapping) else {}
+    )
+    return tuple(ConfigField(label=key, value=_display(table.get(key))) for key in keys)
+
+
+def _as_bool(value: object, *, default: bool) -> bool:
+    """Read a boolean, falling back to the documented default."""
+    return value if isinstance(value, bool) else default
+
+
+def _text_or(value: object, fallback: str) -> str:
+    """Return a non-empty string value or the fallback label."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return fallback
+
+
+def _display(value: object) -> str:
+    """Render a scalar for the preview without inventing a value."""
+    if value is None:
+        return "not set"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return "not set"
 
 
 def build_run_view(result: RunResult) -> RunView:
@@ -284,6 +564,7 @@ def build_run_view(result: RunResult) -> RunView:
         run_log=run_log,
         cost=cost,
         vision=vision,
+        cache_hits=result.cache_hits,
         debug_paths=_debug_paths(base),
     )
 
@@ -475,14 +756,22 @@ def _text_attribute(error: BaseException, name: str) -> str:
 __all__ = [
     "Artifact",
     "ChecksView",
+    "ConfigField",
+    "ConfigProviderView",
+    "ConfigRoleView",
+    "ConfigStore",
+    "ConfigSummary",
     "ErrorView",
     "PaperView",
     "ReviewServiceLike",
+    "RunHistory",
+    "RunHistoryEntry",
     "RunOptions",
     "RunSession",
     "RunView",
     "ServiceFactory",
     "UiState",
+    "build_config_summary",
     "build_run_view",
     "escape_markdown",
     "read_artifact",

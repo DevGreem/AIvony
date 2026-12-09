@@ -11,18 +11,27 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, cast
 
 from aivony import policy
+from aivony.inspect import (
+    EXECUTION_TEMPLATE_ID,
+    FAILURE_CLASSES,
+    NO_TEMPLATE_ID,
+    TEMPLATE_IDS,
+)
 from aivony.policy import POLICY_VERSION
 from aivony.render.placeholders import PlaceholderError, compute_derived, expand_text
 from aivony.types import (
     SCHEMA_VERSION,
     BasisCode,
+    CheckResult,
+    CheckStatus,
     Claim,
     ClaimStatus,
     ClaimType,
     ClaimTypeSource,
+    CollectionSummaryRecord,
     Confidence,
     DataCodeCheck,
     DerivedValue,
@@ -30,18 +39,26 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     FigureCaption,
+    FileLine,
     GapType,
     ImageTranscription,
+    IndependenceStatus,
+    IsolationTier,
     Locator,
     PageQuality,
     PageSpan,
     PaperStatus,
     ReportingGap,
+    ResourceAccess,
+    ResourceCard,
     SectionSpan,
+    SheetCell,
     SourceKind,
     Span,
+    SummaryAssertion,
     TableCell,
     ValidationFinding,
+    ValidationReport,
     VerdictReason,
     VerdictRecord,
     VerdictValue,
@@ -102,6 +119,38 @@ class SpanResolver(Protocol):
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         """Return the stored parse quality for one paper."""
+        ...
+
+
+class CollectionSummaryResolver(Protocol):
+    """Cross-paper lookup surface used to validate a collection summary.
+
+    Unlike the per-paper resolver, every lookup names the paper that owns the
+    span or claim. Span IDs restart per paper, so a resolver that ignored the
+    paper would validate or reject the wrong citation.
+    """
+
+    def has_paper(self, paper_id: str) -> bool:
+        """Whether the run contains ``paper_id``."""
+        ...
+
+    def get_claim(self, paper_id: str, claim_id: str) -> Claim | None:
+        """Return the stored claim of ``paper_id`` or ``None``."""
+        ...
+
+    def resolve_locator(self, paper_id: str, locator: Locator) -> Span | None:
+        """Return a stored span of ``paper_id`` that contains ``locator``."""
+        ...
+
+    def is_quarantined(
+        self,
+        paper_id: str,
+        *,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+    ) -> bool:
+        """Whether a span, file, or file page of ``paper_id`` is quarantined."""
         ...
 
 
@@ -183,6 +232,8 @@ def check_required_sections(context: RuleContext) -> list[ValidationFinding]:
     """Ensure every required section has content, or is empty for a failure."""
     record = context.record
     findings: list[ValidationFinding] = []
+    if record.status is PaperStatus.TOO_LONG:
+        return _check_too_long_sections(record, context)
     if _is_system_record(record):
         if not _text(record.failure_reason):
             findings.append(
@@ -233,6 +284,113 @@ def check_required_sections(context: RuleContext) -> list[ValidationFinding]:
     if record.data_code_check == DataCodeCheck():
         findings.append(
             _finding("required_sections", "data and code check section is missing", context)
+        )
+    return findings
+
+
+def _check_too_long_sections(
+    record: DossierRecord,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate the optional sections of a too-long system record."""
+    findings: list[ValidationFinding] = []
+    if not record.sections_not_assessed:
+        findings.append(
+            _finding(
+                "required_sections",
+                "a too_long record must list the sections it did not assess",
+                context,
+            )
+        )
+    policy = _too_long_policy(record)
+    if policy == "summarize" and not record.summary.strip():
+        findings.append(
+            _finding(
+                "required_sections",
+                "a summarized too-long record needs the deterministic extract summary",
+                context,
+            )
+        )
+    if record.recommendation is not None and not record.recommendation.rationale.strip():
+        findings.append(
+            _finding(
+                "required_sections",
+                "a too-long recommendation needs a rationale",
+                context,
+            )
+        )
+    return findings
+
+
+def check_too_long(context: RuleContext) -> list[ValidationFinding]:
+    """Enforce the honesty invariants of a too-long record.
+
+    A too-long record is a system record: it can carry a deterministic summary
+    and a capped recommendation, but it may not claim a verdict for a section it
+    recorded as not assessed, and its confidence may not exceed ``medium``.
+    """
+    record = context.record
+    if record.status is not PaperStatus.TOO_LONG:
+        return []
+    findings: list[ValidationFinding] = []
+    if record.failure_reason is None or not record.failure_reason.strip():
+        findings.append(
+            _finding(
+                "too_long",
+                "a too_long record needs a failure_reason",
+                context,
+            )
+        )
+    if not record.sections_not_assessed:
+        findings.append(
+            _finding(
+                "too_long",
+                "a too_long record must list the sections it did not assess",
+                context,
+            )
+        )
+    missing = {section.strip().lower() for section in record.sections_not_assessed}
+    policy = _too_long_policy(record)
+    if policy == "stop":
+        if record.main_claims or record.evidence_check:
+            findings.append(
+                _finding(
+                    "too_long",
+                    "a stop record must not carry claims or verdicts for unassessed text",
+                    context,
+                )
+            )
+        if record.recommendation is not None:
+            findings.append(
+                _finding(
+                    "too_long",
+                    "a stop record must not carry a recommendation",
+                    context,
+                )
+            )
+    for claim in record.main_claims:
+        span = context.resolver.get_span(claim.span_id) if claim.span_id is not None else None
+        if span is None or span.section is None:
+            continue
+        section = span.section.strip().lower()
+        if section in missing:
+            findings.append(
+                _finding(
+                    "too_long",
+                    f"claim {claim.id} cites the unassessed section {span.section!r}",
+                    context,
+                    claim_id=claim.id,
+                    span_id=claim.span_id,
+                )
+            )
+    recommendation = record.recommendation
+    if recommendation is not None and recommendation.confidence is Confidence.HIGH:
+        findings.append(
+            _finding(
+                "too_long",
+                "a too-long recommendation confidence is capped at medium",
+                context,
+            )
         )
     return findings
 
@@ -776,6 +934,10 @@ def check_confidence(context: RuleContext) -> list[ValidationFinding]:
 def check_recommendation(context: RuleContext) -> list[ValidationFinding]:
     """Compare the recorded recommendation with the deterministic function."""
     record = context.record
+    if record.status is PaperStatus.TOO_LONG:
+        # A partial extract cannot reproduce the full policy decision; the cap
+        # and the no-fabricated-coverage rule are enforced by ``check_too_long``.
+        return []
     if _is_system_record(record):
         if record.recommendation is not None:
             return [
@@ -923,6 +1085,190 @@ def check_basis_refs(context: RuleContext) -> list[ValidationFinding]:
     return findings
 
 
+def check_resource_evidence(context: RuleContext) -> list[ValidationFinding]:
+    """Allow ``independent_data`` only for an accessible, independent resource.
+
+    A resource ref must match a catalog card stored for this run, be open,
+    independent, in scope, and carry a content hash. Missing, controlled,
+    forbidden, or fabricated cards are rejected, so a fetch failure can never
+    become evidence.
+    """
+    record = context.record
+    findings: list[ValidationFinding] = []
+    cards = _metadata_cards(record)
+    for entry in record.evidence_check:
+        for reference in entry.verdict.evidence_refs:
+            if reference.tier is not EvidenceTier.INDEPENDENT_DATA:
+                continue
+            findings.extend(_check_independent_reference(reference, entry.claim_id, cards, context))
+    for check in record.data_code_check.checks:
+        reference = check.evidence_ref
+        if reference is None or reference.tier is not EvidenceTier.INDEPENDENT_DATA:
+            continue
+        findings.extend(_check_independent_reference(reference, check.claim_id, cards, context))
+    return findings
+
+
+def _check_independent_reference(
+    reference: EvidenceRef,
+    claim_id: str | None,
+    cards: list[ResourceCard],
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate one reference that claims the independent-data tier."""
+    card = next(
+        (
+            candidate
+            for candidate in cards
+            if candidate.evidence_id == reference.span_id
+            or candidate.resource_id == reference.span_id
+        ),
+        None,
+    )
+    label = f"evidence for claim {claim_id}" if claim_id is not None else "evidence"
+    if card is None:
+        return [
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites {reference.span_id} at independent_data but the run "
+                    "has no matching resource catalog card"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        ]
+    findings: list[ValidationFinding] = []
+    if card.failure_class is not None:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but the fetch failed with {card.failure_class}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.access_status is not ResourceAccess.OPEN:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but its access status is {card.access_status.value}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.independence is not IndependenceStatus.INDEPENDENT:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but its independence is {card.independence.value}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if not card.in_scope:
+        findings.append(
+            _finding(
+                "independent_data",
+                f"{label} cites an out-of-scope resource {card.evidence_id}",
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.sha256 is None:
+        findings.append(
+            _finding(
+                "independent_data",
+                f"{label} cites resource {card.evidence_id} without a content hash",
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if not isinstance(reference.locator, FileLine | SheetCell):
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} without a locator over "
+                    "the cached resource catalog"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    getter = cast(Any, getattr(context.resolver, "get_resource", None))
+    if callable(getter):
+        stored = cast(
+            ResourceCard | None,
+            getter(context.run_id, context.record.paper_id, card.resource_id),
+        )
+        if stored is None:
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} cites resource {card.evidence_id} but no stored "
+                        "resource card backs it"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
+            )
+        elif (
+            stored.access_status is not card.access_status
+            or stored.independence is not card.independence
+            or stored.sha256 != card.sha256
+            or stored.failure_class != card.failure_class
+            or stored.in_scope != card.in_scope
+        ):
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} catalog card for {card.evidence_id} does not match the "
+                        "stored resource record"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
+            )
+    return findings
+
+
+def _metadata_cards(record: DossierRecord) -> list[ResourceCard]:
+    """Parse the catalog cards stored in dossier metadata, ignoring bad rows."""
+    raw = record.metadata.get("resource_catalog")
+    if not isinstance(raw, list):
+        return []
+    cards: list[ResourceCard] = []
+    for item in cast(list[object], raw):
+        if not isinstance(item, dict):
+            continue
+        try:
+            cards.append(ResourceCard.model_validate(item))
+        except ValueError:
+            continue
+    return cards
+
+
 def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
     """Reject any citation, claim, evidence, or placeholder touching quarantine."""
     record = context.record
@@ -980,6 +1326,346 @@ def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
                         span_id=span_id,
                     )
                 )
+    return findings
+
+
+def check_check_results(context: RuleContext) -> list[ValidationFinding]:
+    """Validate structured check results, their statuses, and their evidence.
+
+    An ``ok`` result must name a known template, carry a non-empty output and
+    reported value, and resolve to a stored evidence ref whose tier, source kind,
+    and match flag agree with the result. A non-ok result must carry an explicit
+    reason and must not present a locator or evidence ref, so an invented or
+    unrun check cannot pass as support.
+    """
+    record = context.record
+    findings: list[ValidationFinding] = []
+    claim_ids = {claim.id for claim in record.main_claims}
+    checks = record.data_code_check.checks
+    for duplicate in _duplicates([check.check_id for check in checks]):
+        findings.append(_finding("check_results", f"duplicate check id {duplicate}", context))
+    for check in checks:
+        findings.extend(_check_one_check(check, claim_ids, context))
+    return findings
+
+
+def _check_one_check(
+    check: CheckResult,
+    claim_ids: set[str],
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate one structured check result."""
+    findings: list[ValidationFinding] = []
+    if not check.check_id.strip():
+        findings.append(_finding("check_results", "check id is empty", context))
+    if check.claim_id not in claim_ids:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} references unknown claim {check.claim_id}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.status is CheckStatus.OK:
+        findings.extend(_check_ok_result(check, context))
+    else:
+        findings.extend(_check_non_ok_result(check, context))
+    if check.template_id == EXECUTION_TEMPLATE_ID:
+        findings.extend(_check_execution_result(check, context))
+    if check.locator is not None and _is_quarantined(None, check.locator, context):
+        findings.append(
+            _finding(
+                "quarantine",
+                f"check {check.check_id} locator references quarantine",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    return findings
+
+
+def _check_ok_result(check: CheckResult, context: RuleContext) -> list[ValidationFinding]:
+    """Validate the invariants of a completed check result."""
+    findings: list[ValidationFinding] = []
+    if check.template_id not in TEMPLATE_IDS and check.template_id != EXECUTION_TEMPLATE_ID:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} claims ok with unknown template {check.template_id!r}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not _text(check.output):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without an output",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not _text(check.reported_value):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without a reported value",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.locator is None:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without a locator",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.tier is EvidenceTier.NONE:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without an evidence tier",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    reference = check.evidence_ref
+    if reference is None:
+        findings.append(
+            _finding(
+                "invented_check_result",
+                f"check {check.check_id} claims ok without a stored evidence reference",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+        return findings
+    if reference.tier is not check.tier:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} evidence tier does not match the result",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if reference.source_kind is not check.source_kind:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} source kind does not match the result",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    expected_match = check.inputs.get("match")
+    if not isinstance(expected_match, bool):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has no boolean match flag",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    elif reference.matches_claim is not expected_match:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} match flag disagrees with its evidence reference",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if check.locator is not None and locator_stable_str(check.locator) != locator_stable_str(
+        reference.locator
+    ):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} locator disagrees with its evidence reference",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    return findings
+
+
+def _check_non_ok_result(check: CheckResult, context: RuleContext) -> list[ValidationFinding]:
+    """Validate the honest not-run invariants of a non-ok check result."""
+    findings: list[ValidationFinding] = []
+    reason = check.inputs.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has status {check.status.value} without a reason",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.template_id not in TEMPLATE_IDS and check.template_id not in {
+        NO_TEMPLATE_ID,
+        EXECUTION_TEMPLATE_ID,
+    }:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has an unknown template {check.template_id!r}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.locator is not None:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} did not run but carries a locator",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.evidence_ref is not None:
+        findings.append(
+            _finding(
+                "invented_check_result",
+                f"check {check.check_id} did not run but carries evidence",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.tier is not EvidenceTier.NONE:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} did not run but claims an evidence tier",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    return findings
+
+
+_EXECUTION_PROVENANCE_REASONS: Final[frozenset[str]] = frozenset(
+    {"unresolved_locator", "uncited_output"}
+)
+_EXECUTION_FAILURE_REASONS: Final[frozenset[str]] = FAILURE_CLASSES | _EXECUTION_PROVENANCE_REASONS
+
+
+def _check_execution_result(
+    check: CheckResult,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate that an execution check cites a run and a resolvable line."""
+    findings: list[ValidationFinding] = []
+    execution_id = check.inputs.get("execution_id")
+    command = check.inputs.get("command")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        findings.append(
+            _finding(
+                "execution_check",
+                f"code check {check.check_id} has no execution_id",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not isinstance(command, str) or not command.strip():
+        findings.append(
+            _finding(
+                "execution_check",
+                f"code check {check.check_id} has no command",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.status is CheckStatus.OK:
+        if check.locator is None or check.locator.kind != "file_line":
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} is ok without a file_line locator",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+        if check.tier is EvidenceTier.NONE:
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} is ok without an evidence tier",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+    else:
+        reason = check.inputs.get("reason")
+        if not isinstance(reason, str) or reason not in _EXECUTION_FAILURE_REASONS:
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} failed with an unknown failure class {reason!r}",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+    return findings
+
+
+def check_execution_consistency(context: RuleContext) -> list[ValidationFinding]:
+    """Validate the dossier's execution status, tier, and code checks agree.
+
+    A code check cannot exist without an execution status, an ``ok`` execution
+    cannot claim no isolation tier, and a disabled run cannot present executed
+    checks. This keeps a failed or disabled execution from masquerading as a
+    successful scientific result.
+    """
+    section = context.record.data_code_check
+    findings: list[ValidationFinding] = []
+    code_checks = [check for check in section.checks if check.template_id == EXECUTION_TEMPLATE_ID]
+    if not code_checks:
+        if section.execution_status is CheckStatus.OK and section.isolation_tier is (
+            IsolationTier.NONE
+        ):
+            findings.append(
+                _finding(
+                    "execution_check",
+                    "execution status is ok without an isolation tier",
+                    context,
+                )
+            )
+        return findings
+    if section.execution_status is CheckStatus.EXECUTION_DISABLED:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist but the dossier records execution_disabled",
+                context,
+            )
+        )
+    elif section.execution_status is CheckStatus.NOT_RUN:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist but the dossier records the execution as not run",
+                context,
+            )
+        )
+    if section.isolation_tier is IsolationTier.NONE:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist without an isolation tier",
+                context,
+            )
+        )
     return findings
 
 
@@ -1446,6 +2132,15 @@ def _is_system_record(record: DossierRecord) -> bool:
     return record.status is not PaperStatus.OK
 
 
+def _too_long_policy(record: DossierRecord) -> str:
+    """Return the recorded too-long policy, defaulting to ``stop``."""
+    value = record.metadata.get("too_long")
+    if not isinstance(value, dict):
+        return "stop"
+    policy = cast(dict[str, object], value).get("policy")
+    return policy if isinstance(policy, str) else "stop"
+
+
 def _finding(
     rule: str,
     message: str,
@@ -1466,9 +2161,236 @@ def _finding(
     )
 
 
+def validate_collection_summary(
+    record: CollectionSummaryRecord,
+    resolver: CollectionSummaryResolver,
+) -> ValidationReport:
+    """Validate every cross-paper assertion before publication.
+
+    An assertion must name at least one known paper and either (a) carry claim
+    references plus a resolvable, non-quarantined locator for every referenced
+    paper, or (b) be explicitly marked as inference with a reason. Any locator
+    that is supplied is always resolved and checked for quarantine, even on an
+    inference assertion.
+    """
+    findings: list[ValidationFinding] = []
+    for section, assertions in (
+        ("conflicts", record.conflicts),
+        ("shared_data", record.shared_data),
+        ("further_evidence", record.further_evidence),
+    ):
+        for index, assertion in enumerate(assertions, start=1):
+            findings.extend(
+                _check_collection_assertion(assertion, resolver, section=section, index=index)
+            )
+    return ValidationReport(paper_id="collection", findings=findings)
+
+
+def _check_collection_assertion(
+    assertion: SummaryAssertion,
+    resolver: CollectionSummaryResolver,
+    *,
+    section: str,
+    index: int,
+) -> list[ValidationFinding]:
+    """Validate one summary assertion and its cross-paper references."""
+    label = f"{section} assertion {index}"
+    findings: list[ValidationFinding] = []
+    if not assertion.text.strip():
+        findings.append(_collection_finding("collection_summary", f"{label} has no text"))
+    if not assertion.paper_refs:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} has no paper references",
+            )
+        )
+    for duplicate in _duplicates(assertion.paper_refs):
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} repeats paper reference {duplicate}",
+            )
+        )
+    for paper_id in assertion.paper_refs:
+        if not resolver.has_paper(paper_id):
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} references unknown paper {paper_id}",
+                )
+            )
+
+    if assertion.inference:
+        if not _text(assertion.inference_reason):
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} is inference without an inference_reason",
+                )
+            )
+    elif not assertion.claim_refs:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} needs a claim reference or an inference flag",
+            )
+        )
+
+    claim_papers: set[str] = set()
+    for reference in assertion.claim_refs:
+        paper_id, separator, claim_id = reference.rpartition(":")
+        if not separator or not paper_id or not claim_id:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} has a malformed claim reference {reference!r}; expected paper:claim",
+                )
+            )
+            continue
+        if paper_id not in assertion.paper_refs:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} claim reference {reference} names a paper outside paper_refs",
+                )
+            )
+        claim = resolver.get_claim(paper_id, claim_id)
+        if claim is None:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} references unknown claim {reference}",
+                    claim_id=claim_id,
+                )
+            )
+            continue
+        claim_papers.add(paper_id)
+        if claim.span_id is not None and resolver.is_quarantined(paper_id, span_id=claim.span_id):
+            findings.append(
+                _collection_finding(
+                    "quarantine",
+                    f"{label} cites a quarantined claim span",
+                    claim_id=claim_id,
+                    span_id=claim.span_id,
+                )
+            )
+        if claim.locator is not None and _collection_quarantined(resolver, paper_id, claim.locator):
+            findings.append(
+                _collection_finding(
+                    "quarantine",
+                    f"{label} cites a claim locator in quarantine",
+                    claim_id=claim_id,
+                )
+            )
+
+    locator_papers: set[str] = set()
+    if not assertion.inference and not assertion.locators:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} has no locator and is not marked as inference",
+            )
+        )
+    for locator in assertion.locators:
+        matched = False
+        for paper_id in assertion.paper_refs:
+            span = resolver.resolve_locator(paper_id, locator)
+            if span is None:
+                continue
+            matched = True
+            locator_papers.add(paper_id)
+            if not span.visible:
+                findings.append(
+                    _collection_finding(
+                        "locator_resolution",
+                        f"{label} locator resolves to a span that is not visible",
+                        span_id=span.span_id,
+                    )
+                )
+            if resolver.is_quarantined(paper_id, span_id=span.span_id):
+                findings.append(
+                    _collection_finding(
+                        "quarantine",
+                        f"{label} locator resolves to a quarantined span",
+                        span_id=span.span_id,
+                    )
+                )
+            if _collection_quarantined(resolver, paper_id, locator):
+                findings.append(
+                    _collection_finding(
+                        "quarantine",
+                        f"{label} locator points at quarantine",
+                    )
+                )
+        if not matched:
+            findings.append(
+                _collection_finding(
+                    "locator_resolution",
+                    f"{label} locator does not resolve in any referenced paper",
+                )
+            )
+
+    if not assertion.inference:
+        for paper_id in assertion.paper_refs:
+            if paper_id not in claim_papers:
+                findings.append(
+                    _collection_finding(
+                        "collection_summary",
+                        f"{label} has no claim reference for paper {paper_id}",
+                    )
+                )
+            if paper_id not in locator_papers:
+                findings.append(
+                    _collection_finding(
+                        "collection_summary",
+                        f"{label} has no locator for paper {paper_id}",
+                    )
+                )
+    return findings
+
+
+def _collection_quarantined(
+    resolver: CollectionSummaryResolver,
+    paper_id: str,
+    locator: Locator,
+) -> bool:
+    """Whether a locator intersects the quarantine manifest of one paper."""
+    if resolver.is_quarantined(paper_id, file=locator.file):
+        return True
+    page: int | None = None
+    if isinstance(
+        locator,
+        PageSpan | SectionSpan | TableCell | FigureCaption | ImageTranscription,
+    ):
+        page = locator.page
+    return bool(
+        page is not None and resolver.is_quarantined(paper_id, file=locator.file, page=page)
+    )
+
+
+def _collection_finding(
+    rule: str,
+    message: str,
+    *,
+    claim_id: str | None = None,
+    span_id: str | None = None,
+) -> ValidationFinding:
+    """Build a collection-level validation finding."""
+    return ValidationFinding(
+        rule=rule,
+        message=message,
+        severity="error",
+        paper_id="collection",
+        claim_id=claim_id,
+        span_id=span_id,
+    )
+
+
 ALL_RULES: tuple[RuleFunction, ...] = (
     check_schema,
     check_required_sections,
+    check_too_long,
     check_summary_word_count,
     check_locator_resolution,
     check_placeholder_resolution,
@@ -1480,7 +2402,10 @@ ALL_RULES: tuple[RuleFunction, ...] = (
     check_confidence,
     check_recommendation,
     check_basis_refs,
+    check_resource_evidence,
     check_quarantine,
+    check_check_results,
+    check_execution_consistency,
     check_policy_version,
     check_parse_quality,
 )

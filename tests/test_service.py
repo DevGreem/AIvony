@@ -23,6 +23,7 @@ from aivony.service import (
     format_error,
 )
 from aivony.service.review_service import (
+    CallRecorder,
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
 from aivony.store import Database, Repository
@@ -39,6 +40,7 @@ from aivony.types import (
     QuarantineRecord,
     Role,
     RoleConfig,
+    RunManifest,
     Span,
 )
 
@@ -81,6 +83,26 @@ class _InvalidRecommendationLLM:
             recommendation = payload.get("recommendation")
             if isinstance(recommendation, dict):
                 recommendation["decision"] = "Minor revision"
+        return response.model_copy(
+            update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
+        )
+
+
+class _MissingRecommendationLLM:
+    """Delegate to the fixture client but omit the reviewer recommendation."""
+
+    def __init__(self, delegate: LLMClient) -> None:
+        self._delegate: LLMClient = delegate
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Drop the recommendation key from the reviewer payload."""
+        response = self._delegate.complete(role, request)
+        if role is not Role.REVIEWER:
+            return response
+        payload: dict[str, Any] | None = copy.deepcopy(response.data)
+        if payload is None:
+            return response
+        payload.pop("recommendation", None)
         return response.model_copy(
             update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
         )
@@ -218,6 +240,16 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert Path(paper.dossier_paths["json"]).is_file()
     assert Path(paper.dossier_paths["markdown"]).is_file()
     assert not (out / "mini_paper" / "validation.json").exists()
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    for artifact_path in result.artifacts.values():
+        assert Path(artifact_path).is_file()
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "not_assessed" in summary
+    assert "fewer_than_two_dossiers" in summary
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["versions"]["policy_version"] == "1"
+    assert run_log["totals"]["papers"] == 1
+    assert run_log["totals"]["published"] == 1
 
     dossier: dict[str, Any] = json.loads(
         Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
@@ -262,6 +294,129 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
         assert event["excluded"]
     finally:
         db.close()
+
+
+def test_service_records_disabled_execution_consent(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(_config(tmp_path), out=out, llm=fixture_llm).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "disabled"
+    assert result.isolation_tier.value == "none"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        manifest = Repository(db).get_run("run")
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "disabled"
+
+
+def test_service_allow_exec_without_inspector_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "allowed"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        repository = Repository(db)
+        manifest = repository.get_run("run")
+        executions = repository.get_executions("run", "mini_paper")
+        rows = (
+            db.connect()
+            .execute(
+                "SELECT record_json FROM events WHERE run_id = ? AND kind = ?",
+                ("run", "execution_fallback"),
+            )
+            .fetchall()
+        )
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "allowed"
+    assert executions == []
+    assert len(rows) == 1
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "allowed"
+    assert dossier["data_code_check"]["execution_status"] == "not_run"
+    assert any("no_inspector_role" in outcome for outcome in dossier["data_code_check"]["outcomes"])
+
+
+def test_service_no_exec_records_refusal(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    result = ReviewService(
+        _config(tmp_path),
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="refused",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "refused"
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "refused"
+    assert dossier["data_code_check"]["execution_status"] == "execution_disabled"
+    assert any(
+        "Execution consent: refused." in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
+def test_service_inspector_without_tools_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    config = AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=False,
+            )
+        ],
+        roles={
+            Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model"),
+        },
+    )
+
+    result = ReviewService(
+        config,
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["inspection"]["reason"] == "provider_lacks_supports_tools"
+    assert any(
+        "provider_lacks_supports_tools" in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
 
 
 def test_service_isolates_a_failed_paper(tmp_path: Path, fixture_llm: LLMClient) -> None:
@@ -340,6 +495,34 @@ def test_service_lint_failure_writes_validation_and_exits_four(
         assert repository.get_verdicts("run", "good")
     finally:
         db.close()
+
+
+def test_service_derives_a_missing_reviewer_recommendation(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+    service = ReviewService(
+        _config(tmp_path),
+        out=out,
+        debug=True,
+        llm=_MissingRecommendationLLM(fixture_llm),
+    )
+
+    result = service.start(_FIXTURE)
+
+    assert result.exit_code == 0
+    paper = result.papers[0]
+    assert paper.validation_status == "ok"
+    dossier: dict[str, Any] = json.loads(
+        Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["status"] == PaperStatus.OK.value
+    assert dossier["metadata"]["recommendation_source"] == "policy_fallback"
+    assert dossier["recommendation"]["decision"] == "Major revision"
+    events = _read_debug_events(out / "debug.jsonl")
+    validation = next(event for event in events if event["event"] == "validation")
+    assert validation["data"]["findings"] == []
 
 
 def test_service_defaults_out_under_the_configured_out_root(
@@ -665,10 +848,12 @@ def test_service_mock_uses_make_client_without_a_key(
         mock: bool,
         responses_path: Path | None = None,
         call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
     ) -> LLMClient:
         captured["mock"] = mock
         captured["responses_path"] = responses_path
         captured["call_sink"] = call_sink
+        captured["use_cache"] = use_cache
         return fixture_llm
 
     monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
@@ -680,6 +865,47 @@ def test_service_mock_uses_make_client_without_a_key(
     assert captured["mock"] is True
     assert captured["responses_path"] == responses
     assert captured["call_sink"] is not None
+    assert captured["use_cache"] is True
+
+
+@pytest.mark.parametrize(
+    ("no_cache", "expected"),
+    [(False, True), (True, False)],
+)
+def test_service_forwards_the_cache_bypass_to_make_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+    no_cache: bool,
+    expected: bool,
+) -> None:
+    captured: dict[str, object] = {}
+    responses = tmp_path / "mock.json"
+    _ = responses.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(responses))
+
+    def fake_make_client(
+        config: AppConfig,
+        *,
+        mock: bool,
+        responses_path: Path | None = None,
+        call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
+    ) -> LLMClient:
+        captured["use_cache"] = use_cache
+        return fixture_llm
+
+    monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
+
+    result = ReviewService(
+        _config(tmp_path),
+        mock=True,
+        out=tmp_path / "run",
+        no_cache=no_cache,
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert captured["use_cache"] is expected
 
 
 def test_service_mock_missing_responses_fails_preflight(
@@ -849,3 +1075,74 @@ def test_run_resolver_scopes_span_and_derived_ids_by_paper(tmp_path: Path) -> No
         assert resolver_b.is_quarantined(file="paper.pdf", page=3) is True
     finally:
         fixture.close()
+
+
+def test_service_publishes_collection_artifacts_on_a_partial_run(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    collection = _collection(tmp_path, "good", "bad")
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=_FailingLLM(fixture_llm, frozenset({"bad"})),
+    ).start(collection)
+
+    assert result.exit_code == 3
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    index = (out / "index.md").read_text(encoding="utf-8")
+    assert "good" in index
+    assert "bad" in index
+    assert "model_unavailable" in index
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["totals"]["papers"] == 2
+    assert run_log["totals"]["published"] == 1
+    assert run_log["totals"]["failed"] == 1
+    by_id = {paper["paper_id"]: paper for paper in run_log["papers"]}
+    assert by_id["good"]["status"] == "ok"
+    assert by_id["bad"]["status"] == "failed"
+    assert by_id["bad"]["validation_status"] == "not_run"
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "**Status:** not_assessed" in summary
+
+
+def test_call_recorder_clears_paper_scope_for_run_level_calls(tmp_path: Path) -> None:
+    db = Database(tmp_path / "run.sqlite")
+    db.migrate()
+    try:
+        repository = Repository(db)
+        repository.insert_run(
+            RunManifest(
+                run_id="run",
+                schema_version="1",
+                pipeline_version="test",
+                policy_version="1",
+                prompt_version="1",
+                git_commit="unknown",
+                config_hash="0" * 64,
+                started_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        recorder = CallRecorder(repository, "run")
+        recorder.begin_paper("mini_paper")
+        recorder.begin_run_scope()
+        recorder(
+            LLMCall(
+                call_id="summary-call",
+                role=Role.SUMMARIZER,
+                provider_id="mock",
+                prompt_hash="hash",
+                created_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        row = (
+            db.connect()
+            .execute("SELECT paper_id FROM model_calls WHERE call_id = ?", ("summary-call",))
+            .fetchone()
+        )
+        assert row is not None
+        assert row["paper_id"] is None
+    finally:
+        db.close()

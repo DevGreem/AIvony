@@ -63,6 +63,40 @@ The gateway SHALL consult a local cache keyed by provider, model, prompt hash, s
 - **WHEN** the mock is in strict mode and a prompt has no recorded response
 - **THEN** the test fails with the prompt hash
 
+### Requirement: The response cache can be bypassed explicitly
+
+The system SHALL allow the response cache to be bypassed explicitly. `review --no-cache` SHALL build the real client with `use_cache=False`, and the UI New run form SHALL offer a `Use response cache` switch, on by default, that starts the run with the cache bypassed when it is off. A bypassed run MUST NOT create, read, or write the cache and MUST still enforce the rate limiter and budget. The CLI and the run page SHALL report the recorded cache hits.
+
+#### Scenario: CLI bypass
+
+- **WHEN** `review --no-cache` is given
+- **THEN** the service builds a client that ignores the cache and every request reaches the provider
+
+#### Scenario: UI bypass
+
+- **WHEN** the `Use response cache` switch is turned off in New run
+- **THEN** the run is started with the cache bypassed
+
+#### Scenario: No cache read or write
+
+- **WHEN** a run bypasses the cache
+- **THEN** no cache entry is created, read, or written for its requests
+
+#### Scenario: Cache is on by default
+
+- **WHEN** neither the CLI flag nor the UI switch disables the cache
+- **THEN** the cache is consulted and a repeated request is served as a hit with no provider call
+
+#### Scenario: Resume with the bypass
+
+- **WHEN** `--resume` and `--no-cache` are combined
+- **THEN** published papers are skipped and the pending papers are re-evaluated without reading the cache
+
+#### Scenario: Hits are visible
+
+- **WHEN** a completed run is shown in the CLI or the run page
+- **THEN** the recorded `cache hits` count is displayed and a hit is described as a replayed response with no model call
+
 ### Requirement: Resume continues without republishing
 
 `review --resume <run-dir>` SHALL reuse the existing run database and output directory, replay cached calls, skip papers already published as lint-clean, and continue missing or failed papers. It MUST take the run lock, MUST NOT reuse a different run ID, and MUST publish each paper at most once per run. It MUST refuse a directory whose database does not belong to the same run.

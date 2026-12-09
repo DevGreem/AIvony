@@ -33,14 +33,15 @@ from .rules import LabelResult, classify_file, classify_header
 
 @dataclass(frozen=True)
 class HeldRecord:
-    """A page kept out of the visible manifest pending an explicit release."""
+    """A page or span kept out of the manifest pending an explicit release."""
 
     held_id: str
     paper_id: str
     file: str
-    page: int
+    page: int | None
     reason: str
     redacted_header: str
+    span_id: str | None = None
 
 
 # Only spans that can carry a heading are scanned; a table or sheet cell with
@@ -79,12 +80,19 @@ class _QuarantineIds:
         return f"Q{self.value}"
 
 
-def classify_pages(parsed: ParsedDocument) -> PageManifests:
+def classify_pages(
+    parsed: ParsedDocument,
+    *,
+    released_pages: frozenset[tuple[str, int]] = frozenset(),
+    released_spans: frozenset[str] = frozenset(),
+) -> PageManifests:
     """Classify every page and span of one parsed paper.
 
     The rules can only narrow visibility: files already excluded by ingestion
     stay out, and every added exclusion is recorded in the quarantine manifest,
-    the held list, or the excluded-file list.
+    the held list, or the excluded-file list. A released page or span is the
+    one exception: when the rules still hold it, the override adds it to the
+    visible manifest. Prohibited labels always win over a release.
     """
     warnings: list[str] = list(parsed.warnings)
     quarantine: list[QuarantineRecord] = []
@@ -117,6 +125,9 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
             excluded.append(excluded_page(file, page.page, result))
             warnings.append(f"quarantined page {page.page} of {file}: {result.label}")
         elif result.held:
+            if key in released_pages:
+                warnings.append(f"released held page {page.page} of {file}: {result.reason}")
+                continue
             held_pages.add(key)
             held.append(
                 HeldRecord(
@@ -134,6 +145,7 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
     quarantined_spans: set[str] = set()
     held_spans: set[str] = set()
     span_denials: list[_SpanDecision] = []
+    span_results: dict[str, LabelResult] = {}
 
     for span in parsed.spans:
         if span.file not in visible_files:
@@ -151,13 +163,44 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
         result = classify_header(span_header_text(span))
         if result.prohibited:
             quarantined_spans.add(span.span_id)
+            span_results[span.span_id] = result
             span_denials.append(_SpanDecision(span=span, result=result))
             excluded.append(excluded_span(span.file, span.page, span.span_id, result))
             warnings.append(f"quarantined span {span.span_id} ({span.file}): {result.label}")
         elif result.held:
+            # Releasing a page also releases its page-level span: that span is
+            # the parsed representation of the page the user just released.
+            page_released = (
+                key is not None and key in released_pages and span.kind is LocatorKind.PAGE_SPAN
+            )
+            if span.span_id in released_spans or page_released:
+                warnings.append(f"released held span {span.span_id} ({span.file}): {result.reason}")
+                continue
             held_spans.add(span.span_id)
+            span_results[span.span_id] = result
+            held.append(
+                HeldRecord(
+                    held_id=f"H{len(held) + 1}",
+                    paper_id=parsed.paper_id,
+                    file=span.file,
+                    page=span.page,
+                    reason=result.reason,
+                    redacted_header=result.redacted_header or "",
+                    span_id=span.span_id,
+                )
+            )
             excluded.append(excluded_span(span.file, span.page, span.span_id, result))
             warnings.append(f"held span {span.span_id} ({span.file}): {result.reason}")
+
+    containing_page_spans = _containing_page_span_ids(
+        parsed,
+        visible_files=visible_files,
+        quarantined_spans=quarantined_spans,
+        held_spans=held_spans,
+        results=span_results,
+        excluded=excluded,
+        warnings=warnings,
+    )
 
     ids = _QuarantineIds()
     for record, result in file_denials:
@@ -209,7 +252,7 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
     visible_spans = intersect_visible(
         parsed,
         frozenset(quarantined_pages | held_pages),
-        frozenset(quarantined_spans | held_spans),
+        frozenset(quarantined_spans | held_spans | containing_page_spans),
     )
     for span in visible_spans:
         if span.instruction_like:
@@ -222,7 +265,88 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
         excluded_files=excluded,
         visible_hash=visible_manifest_hash(parsed.files, visible_pages, visible_spans),
         warnings=warnings,
+        visible_pages=[(file, page) for file, page, _ in visible_pages],
     )
+
+
+def _containing_page_span_ids(
+    parsed: ParsedDocument,
+    *,
+    visible_files: set[str],
+    quarantined_spans: set[str],
+    held_spans: set[str],
+    results: dict[str, LabelResult],
+    excluded: list[ExcludedFile],
+    warnings: list[str],
+) -> set[str]:
+    """Exclude page spans that still carry a quarantined or held child body.
+
+    A page span is the parent of every section span parsed from the same page,
+    so keeping it visible would hand the prohibited or held body to the reviewer
+    through the parent text. Only the page span is excluded: the page stays
+    visible and so do its other section spans. The decision is made from the
+    final span sets, so a child released by ``released_spans`` or
+    ``released_pages`` no longer hides its page span.
+    """
+    page_spans: dict[tuple[str, int], list[Span]] = {}
+    for span in parsed.spans:
+        if span.kind is LocatorKind.PAGE_SPAN and span.page is not None:
+            page_spans.setdefault((span.file, span.page), []).append(span)
+
+    children = [
+        span
+        for span in parsed.spans
+        if span.kind is LocatorKind.SECTION_SPAN
+        and span.page is not None
+        and (
+            (span.span_id in quarantined_spans or span.span_id in held_spans)
+            and span.span_id in results
+        )
+    ]
+    # A prohibited child wins over a held one when both sit on the same page.
+    children.sort(key=lambda item: item.span_id not in quarantined_spans)
+
+    excluded_ids: set[str] = set()
+    for span in children:
+        if span.page is None:
+            # The comprehension filtered None pages; re-narrow for the lookup.
+            continue
+        result = results[span.span_id]
+        child_text = span.text.strip()
+        if not child_text:
+            continue
+        quarantined = span.span_id in quarantined_spans
+        reason = (
+            "page_span_contains_quarantined_span" if quarantined else "page_span_contains_held_span"
+        )
+        for candidate in page_spans.get((span.file, span.page), []):
+            if (
+                candidate.span_id in excluded_ids
+                or candidate.span_id in quarantined_spans
+                or candidate.span_id in held_spans
+                or not candidate.visible
+                or candidate.file not in visible_files
+            ):
+                continue
+            if child_text not in candidate.text:
+                continue
+            excluded_ids.add(candidate.span_id)
+            excluded.append(
+                ExcludedFile(
+                    path=candidate.file,
+                    reason=reason,
+                    label=result.label,
+                    kind="span",
+                    page=candidate.page,
+                    span_id=candidate.span_id,
+                    redacted_header=result.redacted_header,
+                )
+            )
+            warnings.append(
+                f"excluded page span {candidate.span_id} ({candidate.file}): "
+                f"{reason} ({span.span_id})"
+            )
+    return excluded_ids
 
 
 def _classify_files(

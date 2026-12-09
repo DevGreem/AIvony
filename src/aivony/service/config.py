@@ -73,6 +73,12 @@ def load_app_config(path: str | Path | None = None) -> AppConfig:
     manifest_path = _optional_string(document, "manifest_path", config_path)
     execution_policy = _optional_string(document, "execution_policy", config_path) or "disabled"
     vision_enabled = _boolean(document, "vision_enabled", config_path)
+    too_long_threshold = _optional_float(
+        document,
+        "too_long_threshold",
+        config_path,
+        default=0.9,
+    )
 
     return AppConfig(
         providers=section.providers,
@@ -85,6 +91,7 @@ def load_app_config(path: str | Path | None = None) -> AppConfig:
         manifest_path=None if manifest_path is None else str(Path(manifest_path).expanduser()),
         execution_policy=execution_policy,
         vision_enabled=vision_enabled,
+        too_long_threshold=too_long_threshold,
     )
 
 
@@ -220,6 +227,33 @@ def _optional_string(document: dict[str, object], key: str, path: Path) -> str |
         )
     value = raw.strip()
     return value or None
+
+
+def _optional_float(
+    document: dict[str, object],
+    key: str,
+    path: Path,
+    *,
+    default: float,
+) -> float:
+    """Read an optional numeric field with a default."""
+    raw = document.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(
+            f"'{key}' in '{path}' must be a number",
+            cause=f"the {key} field has the wrong type",
+            fix=f"write {key} as a decimal number such as 0.9",
+        )
+    value = float(raw)
+    if not 0.0 < value <= 1.0:
+        raise ConfigError(
+            f"'{key}' in '{path}' must be greater than 0 and at most 1",
+            cause="the too-long threshold is outside its allowed interval",
+            fix="use a fraction such as 0.9 for 90% of the provider context",
+        )
+    return value
 
 
 def _boolean(document: dict[str, object], key: str, path: Path) -> bool:

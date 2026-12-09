@@ -459,3 +459,49 @@ def test_file_line_locator_round_trips(tmp_path: Path) -> None:
     assert isinstance(locator, FileLine)
     assert locator.line_start == 1
     assert locator.file == "DESCRIPTION"
+
+
+def test_code_files_produce_file_line_spans_without_running(tmp_path: Path) -> None:
+    python_text = "import os\n\ntouched = False\n"
+    r_text = "x <- 1\nprint(x)\n"
+    (tmp_path / "analysis.py").write_text(python_text, encoding="utf-8")
+    (tmp_path / "analysis.R").write_text(r_text, encoding="utf-8")
+
+    doc = parse_folder(
+        [_record("analysis.py"), _record("analysis.R")],
+        "code-paper",
+        tmp_path,
+    )
+
+    python_lines = [
+        span
+        for span in doc.spans
+        if span.file == "analysis.py" and span.kind is LocatorKind.FILE_LINE
+    ]
+    r_lines = [
+        span
+        for span in doc.spans
+        if span.file == "analysis.R" and span.kind is LocatorKind.FILE_LINE
+    ]
+    assert [(span.line_start, span.line_end, span.text) for span in python_lines] == [
+        (1, 1, "import os"),
+        (3, 3, "touched = False"),
+    ]
+    assert [(span.line_start, span.text) for span in r_lines] == [
+        (1, "x <- 1"),
+        (2, "print(x)"),
+    ]
+    assert all(
+        span.text_hash == hashlib.sha256(span.text.encode("utf-8")).hexdigest()
+        for span in [*python_lines, *r_lines]
+    )
+    assert not (tmp_path / "touched").exists()
+
+
+def test_undecodable_code_file_records_a_reason(tmp_path: Path) -> None:
+    (tmp_path / "broken.py").write_bytes(b"\xff\xfe\x81\x8d")
+
+    doc = parse_folder([_record("broken.py")], "code-paper", tmp_path)
+
+    assert not any(span.file == "broken.py" for span in doc.spans)
+    assert any("broken.py: unsupported_encoding" in warning for warning in doc.warnings)

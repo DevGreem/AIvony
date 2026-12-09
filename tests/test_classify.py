@@ -16,8 +16,9 @@ from aivony.classify import (
     classify_pages,
     is_instruction_like,
 )
-from aivony.ingest import ingest_files
+from aivony.ingest import ingest_files, persist_visible
 from aivony.parse import PageText, ParsedDocument, parse_folder, parse_pdf, text_hash
+from aivony.store import Database, Repository
 from aivony.types import EvidenceTier, FileRecord, LocatorKind, Span
 
 FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -88,6 +89,9 @@ def _visible_record(path: str, **updates: object) -> FileRecord:
         ("supplements/correction.pdf", "correction"),
         ("supplements/erratum.pdf", "erratum"),
         ("retraction.pdf", "retraction"),
+        ("correction2024.pdf", "correction"),
+        ("retraction2023.pdf", "retraction"),
+        ("erratum2024.pdf", "erratum"),
         ("commentary.pdf", "commentary"),
         ("peer_review.pdf", "peer review"),
         ("replication_study.pdf", "replication study"),
@@ -141,6 +145,98 @@ def test_classify_name_unknown_file_is_excluded() -> None:
     assert result.reason == "unrecognized_file"
 
 
+@pytest.mark.parametrize("path", ["analysis.py", "analysis.R", "scripts/Analysis.PY"])
+def test_classify_name_readable_code_is_visible_without_evidence(path: str) -> None:
+    result = classify_name(path)
+
+    assert result.label == "code"
+    assert result.visible
+    assert not result.prohibited
+    assert not result.held
+    assert result.tier is EvidenceTier.NONE
+    assert result.reason == "code_file"
+
+
+@pytest.mark.parametrize("path", ["analysis.do", "analysis.sas", "run.sh", "notebook.ipynb"])
+def test_classify_name_opaque_code_stays_excluded(path: str) -> None:
+    result = classify_name(path)
+
+    assert result.label == "code"
+    assert not result.visible
+    assert not result.prohibited
+    assert result.tier is EvidenceTier.NONE
+    assert result.reason == "code_not_parsed"
+
+
+def _classified_record(relative: str) -> FileRecord:
+    """Classify one provisional file record exactly as ingestion does."""
+    provisional = FileRecord(path=relative, name=Path(relative).name, sha256="0" * 64)
+    result = classify_file(provisional)
+    return provisional.model_copy(
+        update={
+            "label": result.label,
+            "tier": result.tier,
+            "visible": result.visible,
+            "reason": result.reason,
+        }
+    )
+
+
+def test_readable_code_spans_reach_the_visible_manifest_and_store(tmp_path: Path) -> None:
+    (tmp_path / "analysis.py").write_text("import os\nvalue = 1\n", encoding="utf-8")
+    (tmp_path / "analysis.R").write_text("x <- 1\nprint(x)\n", encoding="utf-8")
+    (tmp_path / "legacy.do").write_text("display 1\n", encoding="utf-8")
+    records = [
+        _classified_record("analysis.py"),
+        _classified_record("analysis.R"),
+        _classified_record("legacy.do"),
+    ]
+
+    assert records[0].visible and records[1].visible
+    assert records[0].tier is EvidenceTier.NONE and records[1].tier is EvidenceTier.NONE
+    assert records[0].reason == "code_file" and records[1].reason == "code_file"
+    assert not records[2].visible
+    assert records[2].reason == "code_not_parsed"
+
+    parsed = parse_folder(records, "code-paper", tmp_path)
+    manifests = classify_pages(parsed)
+
+    code_spans = [
+        span for span in manifests.visible_spans if span.file in {"analysis.py", "analysis.R"}
+    ]
+    assert code_spans
+    assert all(span.kind is LocatorKind.FILE_LINE for span in code_spans)
+    assert {(span.file, span.line_start) for span in code_spans} == {
+        ("analysis.py", 1),
+        ("analysis.py", 2),
+        ("analysis.R", 1),
+        ("analysis.R", 2),
+    }
+    assert all(span.file != "legacy.do" for span in manifests.visible_spans)
+    assert any(
+        item.path == "legacy.do" and item.reason == "code_not_parsed"
+        for item in manifests.excluded_files
+    )
+
+    database = Database(tmp_path / "run.sqlite")
+    database.migrate()
+    try:
+        repository = Repository(database)
+        persist_visible(parsed, manifests, repository, "run-1")
+        stored = repository.get_spans("run-1", "code-paper", visible_only=True)
+    finally:
+        database.close()
+
+    assert {span.span_id for span in stored} == {span.span_id for span in manifests.visible_spans}
+    stored_code = [span for span in stored if span.file in {"analysis.py", "analysis.R"}]
+    assert {(span.file, span.line_start) for span in stored_code} == {
+        ("analysis.py", 1),
+        ("analysis.py", 2),
+        ("analysis.R", 1),
+        ("analysis.R", 2),
+    }
+
+
 def test_corrected_banner_on_an_article_is_visible() -> None:
     header = "Corrected: this article has been corrected.\nSynthetic Cohort Study"
 
@@ -168,7 +264,17 @@ def test_correction_to_header_is_prohibited() -> None:
     [
         ("Erratum\nBody", "erratum"),
         ("Corrigendum to: table 2", "erratum"),
+        ("Author Correction\nBody", "correction"),
+        ("Publisher Correction: table 2", "correction"),
+        ("Editorial Correction\nBody", "correction"),
+        ("Correction Notice\nBody", "correction"),
         ("Retraction: the paper has been retracted", "retraction"),
+        ("Retraction Note\nBody", "retraction"),
+        ("The authors have retracted this article.", "retraction"),
+        ("The editors have retracted the paper.", "retraction"),
+        ("Retracted article: Synthetic Cohort Study", "retraction"),
+        ("Retracted paper on the synthetic cohort", "retraction"),
+        ("Retracted study of the synthetic cohort", "retraction"),
         ("Commentary on the synthetic cohort", "commentary"),
         ("Peer review report\nBody", "peer review"),
         ("Replication study of the cohort", "replication study"),
@@ -434,6 +540,41 @@ def test_classify_pages_quarantines_a_prohibited_span() -> None:
     assert any(item.kind == "span" and item.span_id == "S2" for item in manifests.excluded_files)
 
 
+def test_classify_pages_excludes_the_page_span_that_contains_a_prohibited_span() -> None:
+    child_text = "Replication of genome-wide association studies in type 2 diabetes."
+    filler = "Synthetic filler sentence. " * 30
+    page_text = f"Results\n{filler}\n{child_text}\nDiscussion\nThe synthetic cohort was small.\n"
+    other_text = "Discussion\nThe synthetic cohort was small."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, child_text),
+            _section_span("S3", file, 1, other_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed)
+
+    visible_ids = [span.span_id for span in manifests.visible_spans]
+    assert "S2" not in visible_ids
+    assert "S1" not in visible_ids
+    assert visible_ids == ["S3"]
+    assert manifests.visible_pages == [(file, 1)]
+    assert not any(record.span_id == "S1" for record in manifests.quarantine)
+    assert any(
+        item.kind == "span"
+        and item.span_id == "S1"
+        and item.page == 1
+        and item.label == "replication study"
+        and item.reason == "page_span_contains_quarantined_span"
+        for item in manifests.excluded_files
+    )
+    assert any(warning.startswith("excluded page span S1") for warning in manifests.warnings)
+
+
 def test_classify_pages_does_not_treat_a_data_cell_as_a_header() -> None:
     file = "data/table.csv"
     cell_text = "correction"
@@ -524,3 +665,126 @@ def test_visible_hash_is_stable_and_changes_for_a_clean_variant() -> None:
     changed = classify_pages(replace(parsed, pages=updated_pages, spans=updated_spans))
 
     assert changed.visible_hash != first.visible_hash
+
+
+def test_classify_pages_records_a_held_span_with_its_id() -> None:
+    page_text = "Abstract\nA visible page header.\n"
+    span_text = "Corrections\nThe following correction is ambiguous."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, span_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed)
+
+    assert [span.span_id for span in manifests.visible_spans] == ["S1"]
+    assert len(manifests.held) == 1
+    held = manifests.held[0]
+    assert held.held_id == "H1"
+    assert held.span_id == "S2"
+    assert held.page == 1
+    assert held.reason == "ambiguous_header"
+    assert any(
+        item.kind == "span" and item.span_id == "S2" and item.reason == "ambiguous_header"
+        for item in manifests.excluded_files
+    )
+
+
+def test_classify_pages_excludes_the_page_span_of_a_held_span_and_release_restores_it() -> None:
+    held_text = "Corrections\nThe following correction is ambiguous."
+    page_text = f"Abstract\nA visible page header.\n{held_text}\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, held_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+
+    assert [record.span_id for record in held.held] == ["S2"]
+    assert [span.span_id for span in held.visible_spans] == []
+    assert not any(record.span_id == "S1" for record in held.quarantine)
+    assert any(
+        item.kind == "span"
+        and item.span_id == "S1"
+        and item.page == 1
+        and item.reason == "page_span_contains_held_span"
+        for item in held.excluded_files
+    )
+
+    released = classify_pages(parsed, released_spans=frozenset({"S2"}))
+
+    assert [span.span_id for span in released.visible_spans] == ["S1", "S2"]
+    assert released.held == []
+    assert released.visible_pages == [(file, 1)]
+    assert not any(
+        item.reason == "page_span_contains_held_span" for item in released.excluded_files
+    )
+
+
+def test_release_override_makes_a_held_page_visible() -> None:
+    text = "Corrections\nThe following correction is ambiguous.\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=text)],
+        spans=[_page_span("S1", file, 1, text)],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+    released = classify_pages(parsed, released_pages=frozenset({(file, 1)}))
+
+    assert held.held[0].held_id == "H1"
+    assert held.visible_spans == []
+    assert [span.span_id for span in released.visible_spans] == ["S1"]
+    assert released.held == []
+    assert released.visible_pages == [(file, 1)]
+    assert not any(item.kind == "page" for item in released.excluded_files)
+    assert released.visible_hash != held.visible_hash
+
+
+def test_release_override_makes_a_held_span_visible() -> None:
+    page_text = "Abstract\nA visible page header.\n"
+    span_text = "Corrections\nThe following correction is ambiguous."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, span_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+    released = classify_pages(parsed, released_spans=frozenset({"S2"}))
+
+    assert [record.span_id for record in held.held] == ["S2"]
+    assert [span.span_id for span in released.visible_spans] == ["S1", "S2"]
+    assert released.held == []
+    assert released.visible_hash != held.visible_hash
+
+
+def test_release_override_cannot_override_a_prohibited_page() -> None:
+    text = "Correction to: Synthetic Cohort Study\nBody text.\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=text)],
+        spans=[_page_span("S1", file, 1, text)],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed, released_pages=frozenset({(file, 1)}))
+
+    assert manifests.visible_spans == []
+    assert manifests.held == []
+    assert any(record.label == "correction" and record.page == 1 for record in manifests.quarantine)

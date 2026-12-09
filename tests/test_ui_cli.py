@@ -7,6 +7,8 @@ construction, and startup errors.
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,8 @@ from typer.testing import CliRunner
 
 import aivony.cli.main as main_module
 from aivony.cli.main import app
-from aivony.service import ReviewService
+from aivony.service import DefaultRunHistory, ReviewService
+from aivony.types import AppConfig
 from aivony.ui import UiRunner, UiUnavailable
 
 
@@ -82,6 +85,8 @@ def test_runner_receives_host_port_and_open_flag(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         calls.append(
             {
@@ -117,6 +122,8 @@ def test_factory_builds_the_real_service(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del host, port, open_browser
         captured.append(
@@ -132,6 +139,239 @@ def test_factory_builds_the_real_service(
     assert isinstance(captured[0], ReviewService)
 
 
+def test_factory_forwards_execution_vision_and_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    captured: list[dict[str, Any]] = []
+
+    class RecordingService(ReviewService):
+        """Record the keyword arguments while building the real service."""
+
+        def __init__(self, config: AppConfig, **kwargs: Any) -> None:
+            super().__init__(config, **kwargs)
+            captured.append(kwargs)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del host, port, open_browser, config_store, history
+        _ = factory(
+            mock=False,
+            allow_in_repo=False,
+            manifest=None,
+            out=None,
+            debug=False,
+            no_cache=True,
+            execution_consent="allowed",
+            vision_enabled=True,
+            resolve_enabled=True,
+        )
+
+    monkeypatch.setattr(main_module, "ReviewService", RecordingService)
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+    assert captured[0]["execution_consent"] == "allowed"
+    assert captured[0]["vision_enabled"] is True
+    assert captured[0]["resolve_enabled"] is True
+    assert captured[0]["no_cache"] is True
+
+
+def test_factory_reloads_the_configuration_for_each_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    loads: list[AppConfig] = []
+    services: list[ReviewService] = []
+
+    def fake_load() -> AppConfig:
+        config = AppConfig()
+        loads.append(config)
+        return config
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del host, port, open_browser, config_store
+        for _ in range(2):
+            services.append(
+                factory(mock=True, allow_in_repo=False, manifest=None, out=None, debug=False)
+            )
+
+    monkeypatch.setattr(main_module, "load_app_config", fake_load)
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    # One validation load at startup, then one fresh load per factory call.
+    assert len(loads) == 3
+    assert len(services) == 2
+    assert services[0] is not services[1]
+
+
+def test_runner_receives_the_injected_config_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    module = types.ModuleType("aivony.service.config_io")
+    captured: list[Any] = []
+
+    class FakeStore:
+        """A structural ConfigStore stand-in."""
+
+        def path(self) -> str:
+            return str(tmp_path / "config.toml")
+
+        def load_text(self) -> str:
+            return ""
+
+        def example_text(self) -> str:
+            return ""
+
+        def save_text(self, text: str) -> None:
+            del text
+
+        def import_text(self, text: str) -> None:
+            del text
+
+        def export_text(self, text: str) -> str:
+            return text
+
+        def reset(self) -> str:
+            return ""
+
+    module.__dict__["DefaultConfigStore"] = FakeStore
+    monkeypatch.setitem(sys.modules, "aivony.service.config_io", module)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser
+        captured.append(config_store)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+    assert isinstance(captured[0], FakeStore)
+
+
+def test_missing_config_backend_passes_no_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    module = types.ModuleType("aivony.service.config_io")
+    captured: list[Any] = []
+
+    monkeypatch.setitem(sys.modules, "aivony.service.config_io", module)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser
+        captured.append(config_store)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert captured == [None]
+
+
+def test_runner_receives_the_injected_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    captured: list[Any] = []
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser, config_store
+        captured.append(history)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+    assert isinstance(captured[0], DefaultRunHistory)
+
+
+def test_missing_history_backend_passes_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    module = types.ModuleType("aivony.service.history")
+    captured: list[Any] = []
+
+    monkeypatch.setitem(sys.modules, "aivony.service.history", module)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser, config_store
+        captured.append(history)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert captured == [None]
+
+
 def test_browser_opens_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -145,6 +385,8 @@ def test_browser_opens_by_default(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port
         opened.append(open_browser)
@@ -170,6 +412,8 @@ def test_out_of_range_port_is_rejected_before_starting(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         nonlocal started
         del factory, host, port, open_browser
@@ -196,6 +440,8 @@ def test_empty_host_is_rejected(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
 
@@ -221,6 +467,8 @@ def test_bad_configuration_exits_two(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
 
@@ -244,6 +492,8 @@ def test_bind_error_exits_two_without_a_traceback(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         raise OSError("address already in use")
@@ -270,6 +520,8 @@ def test_keyboard_interrupt_exits_130(
         host: str,
         port: int,
         open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         raise KeyboardInterrupt
