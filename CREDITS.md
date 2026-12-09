@@ -36,6 +36,16 @@ BSD-3-Clause). `pandas`, `numpy`, and `xarray` come in through `rdata`. Check
 | `reportlab` | BSD-3-Clause | Deterministic synthetic fixture generator |
 | `xlwt` | BSD-3-Clause | Legacy `.xls` test fixtures |
 
+## Optional browser UI
+
+| Package | License | Role |
+| --- | --- | --- |
+| `nicegui` | MIT | Local browser UI, installed only with the optional `ui` extra |
+
+NiceGUI pulls in FastAPI/Starlette, Uvicorn, Markdown2, and python-socketio;
+their licenses are compatible and the resolved versions are in `uv.lock`. The
+core install does not include NiceGUI.
+
 ## Parsing stack and PyMuPDF
 
 The runtime parsing stack uses PDFium through `pypdfium2` (Apache-2.0 with a
@@ -56,15 +66,27 @@ the competition organizers and the original paper authors.
 
 AIvony calls OpenAI-compatible endpoints. The example configuration references:
 
-- **OpenRouter** (free tier example, `https://openrouter.ai/api/v1`) for the
-  classifier and extractor roles.
-- **OpenAI** (paid tier example, `https://api.openai.com/v1`) for the reviewer
-  role.
+- **OpenRouter** (`https://openrouter.ai/api/v1`, free tier in the example) for
+  the classifier, extractor, and reviewer roles.
+- **OpenAI** (`https://api.openai.com/v1`) as an optional paid-tier provider
+  entry in the example; no role uses it by default.
 
 No provider is bundled or required for the offline mock path. Every model,
 model version, and provider used in a run is recorded in the run manifest.
 Users supply their own keys through environment variables named by
 `api_key_env`; no key is stored in this repository.
+
+## Price data
+
+The rows in [`pricing.json`](pricing.json) were retrieved from OpenRouter's
+public model list (`https://openrouter.ai/api/v1/models`) and are reproduced
+only as provenance metadata: per-million-token prices, source URLs, and
+retrieval dates. The rows were re-verified against the live list on 2026-12-09.
+Prices belong to their providers, may change at any time, and are not a quote or
+a billing guarantee. `openrouter/auto` has no row because its price depends on
+the model the router selects. The test fixture
+`tests/fixtures/pricing_fixture.json` contains fictional prices and is not a
+source of real data.
 
 ## Reused code and data
 

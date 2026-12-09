@@ -9,10 +9,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import NoReturn, Protocol, cast
+from typing import Final, NoReturn, Protocol, cast
 from uuid import uuid4
 
 import httpx
@@ -29,6 +28,7 @@ from openai.types.completion_usage import CompletionUsage
 from openai.types.shared_params.response_format_json_object import ResponseFormatJSONObject
 
 from ..types import AppConfig, LLMCall, LLMMessage, LLMRequest, LLMResponse, Role
+from .pricing import PricingError, PricingTable, Tier, TokenUsage, attempt_cost
 from .providers import ResolvedProvider, resolve_provider, resolve_provider_config
 
 FAILURE_AUTH = "auth"
@@ -38,16 +38,7 @@ FAILURE_HTTP = "http_error"
 FAILURE_INVALID_RESPONSE = "invalid_response"
 FAILURE_QUARANTINED_TEXT = "quarantined_text"
 
-
-@dataclass(frozen=True)
-class _Usage:
-    """Token categories normalized from one provider response."""
-
-    prompt_tokens: int = 0
-    cached_tokens: int = 0
-    output_tokens: int = 0
-    reasoning_tokens: int = 0
-    image_tokens: int = 0
+_EMPTY_USAGE: Final[TokenUsage] = TokenUsage()
 
 
 class LLMError(Exception):
@@ -109,11 +100,21 @@ class OpenAICompatibleClient:
         call_sink: Callable[[LLMCall], None] | None = None,
         override: str | None = None,
         http_client: httpx.Client | None = None,
+        pricing_table: PricingTable | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._call_sink: Callable[[LLMCall], None] | None = call_sink
         self._override: str | None = override
         self._http_client: httpx.Client | None = http_client
+        # A missing or broken table must not block a run: every attempt then
+        # records cost unavailable, and ``plan``/``doctor`` report the problem.
+        if pricing_table is None:
+            try:
+                self._pricing: PricingTable = PricingTable.load()
+            except PricingError:
+                self._pricing = PricingTable()
+        else:
+            self._pricing = pricing_table
 
     def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
         """Complete one request, recording exactly one call per attempt."""
@@ -128,6 +129,7 @@ class OpenAICompatibleClient:
                 role=role,
                 request=request,
                 provider_id=provider.id,
+                tier=provider.tier,
                 model=model,
                 prompt_hash_value=hash_value,
                 latency_ms=0,
@@ -156,6 +158,7 @@ class OpenAICompatibleClient:
                 role=role,
                 request=request,
                 provider_id=resolved.provider.id,
+                tier=resolved.provider.tier,
                 model=model,
                 prompt_hash_value=hash_value,
                 latency_ms=latency_ms,
@@ -179,6 +182,7 @@ class OpenAICompatibleClient:
                 role=role,
                 request=request,
                 provider_id=resolved.provider.id,
+                tier=resolved.provider.tier,
                 model=model,
                 prompt_hash_value=hash_value,
                 latency_ms=latency_ms,
@@ -202,6 +206,7 @@ class OpenAICompatibleClient:
                     role=role,
                     request=request,
                     provider_id=resolved.provider.id,
+                    tier=resolved.provider.tier,
                     model=model,
                     prompt_hash_value=hash_value,
                     latency_ms=latency_ms,
@@ -216,6 +221,7 @@ class OpenAICompatibleClient:
                     role=role,
                     request=request,
                     provider_id=resolved.provider.id,
+                    tier=resolved.provider.tier,
                     model=model,
                     prompt_hash_value=hash_value,
                     latency_ms=latency_ms,
@@ -231,6 +237,7 @@ class OpenAICompatibleClient:
             role=role,
             request=request,
             provider_id=resolved.provider.id,
+            tier=resolved.provider.tier,
             model=model,
             prompt_hash_value=hash_value,
             latency_ms=latency_ms,
@@ -294,18 +301,20 @@ class OpenAICompatibleClient:
         role: Role,
         request: LLMRequest,
         provider_id: str,
+        tier: Tier,
         model: str,
         prompt_hash_value: str,
         latency_ms: int,
         message: str,
         provider_model_version: str | None = None,
-        usage: _Usage = _Usage(),
+        usage: TokenUsage = _EMPTY_USAGE,
         finish_reason: str | None = None,
     ) -> NoReturn:
         call = self._build_call(
             role=role,
             request=request,
             provider_id=provider_id,
+            tier=tier,
             model=model,
             prompt_hash_value=prompt_hash_value,
             latency_ms=latency_ms,
@@ -329,15 +338,26 @@ class OpenAICompatibleClient:
         role: Role,
         request: LLMRequest,
         provider_id: str,
+        tier: Tier,
         model: str,
         prompt_hash_value: str,
         latency_ms: int,
         error_class: str | None = None,
         http_status: int | None = None,
         provider_model_version: str | None = None,
-        usage: _Usage = _Usage(),
+        usage: TokenUsage = _EMPTY_USAGE,
         finish_reason: str | None = None,
+        cache_hit: bool = False,
     ) -> LLMCall:
+        cost_free_usd, cost_paid_usd = attempt_cost(
+            self._pricing,
+            provider_id=provider_id,
+            configured_model=model,
+            provider_model=provider_model_version,
+            tier=tier,
+            usage=usage,
+            cache_hit=cache_hit,
+        )
         return LLMCall(
             call_id=uuid4().hex,
             run_id=request.run_id,
@@ -357,8 +377,9 @@ class OpenAICompatibleClient:
             latency_ms=latency_ms,
             retry_count=0,
             http_status=http_status,
-            cost_free_usd=0.0,
-            cost_paid_usd=0.0,
+            cost_free_usd=cost_free_usd,
+            cost_paid_usd=cost_paid_usd,
+            cache_hit=cache_hit,
             created_at=datetime.now(UTC).isoformat(),
         )
 
@@ -375,9 +396,9 @@ def _message_param(message: LLMMessage) -> ChatCompletionMessageParam:
     return ChatCompletionUserMessageParam(role="user", content=message.content)
 
 
-def _usage_from_completion(usage: CompletionUsage | None) -> _Usage:
+def _usage_from_completion(usage: CompletionUsage | None) -> TokenUsage:
     if usage is None:
-        return _Usage()
+        return TokenUsage()
 
     cached_tokens = 0
     image_tokens = 0
@@ -389,7 +410,7 @@ def _usage_from_completion(usage: CompletionUsage | None) -> _Usage:
     if usage.completion_tokens_details is not None:
         reasoning_tokens = usage.completion_tokens_details.reasoning_tokens or 0
 
-    return _Usage(
+    return TokenUsage(
         prompt_tokens=usage.prompt_tokens or 0,
         cached_tokens=cached_tokens,
         output_tokens=usage.completion_tokens or 0,

@@ -12,7 +12,8 @@ import importlib
 import os
 import posixpath
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Final
 
@@ -22,11 +23,18 @@ from aivony.llm import (
     ENV_MOCK_RESPONSES,
     LLMError,
     LLMRequest,
+    PriceEntry,
+    PricingError,
+    PricingTable,
     ProviderConfigError,
     ProviderKeyError,
+    TokenUsage,
+    entry_cost,
     load_mock_responses,
+    load_pricing_table,
     make_client,
     resolve_provider,
+    resolve_provider_config,
     validate_capabilities,
 )
 from aivony.parse import parse_folder
@@ -50,7 +58,8 @@ PROBE_PROMPT: Final[str] = "Reply with the single word ok."
 PROBE_MAX_OUTPUT_TOKENS: Final[int] = 8
 ESTIMATED_CALLS_PER_PAPER: Final[int] = 3
 ESTIMATED_TOKEN_BASE: Final[int] = 2000
-COST_NOTE: Final[str] = "pricing deferred"
+ESTIMATED_OUTPUT_TOKENS_PER_CALL: Final[int] = 800
+COST_NOTE: Final[str] = "cost unavailable"
 
 _CODE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {
@@ -108,6 +117,8 @@ class PlanPaper:
     execution_available: bool
     estimated_calls: int
     estimated_tokens: int
+    pages_by_file: dict[str, int] = field(default_factory=dict[str, int])
+    estimated_cost_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +131,16 @@ class PlanReport:
     estimated_cost_usd: float | None = None
     cost_note: str = COST_NOTE
     warnings: list[str] = field(default_factory=list[str])
+
+
+@dataclass(frozen=True, slots=True)
+class _PricedRole:
+    """One required role resolved to a paid-equivalent price entry."""
+
+    role: Role
+    provider_id: str
+    model: str
+    entry: PriceEntry
 
 
 def mock_responses_path() -> Path | None:
@@ -137,11 +158,13 @@ def doctor(
     *,
     mock: bool = False,
     no_probe: bool = False,
+    pricing_path: str | Path | None = None,
 ) -> DoctorReport:
     """Check the environment before any spend.
 
     Exactly one provider probe runs unless ``mock`` or ``no_probe`` is set, and
-    the mock path never reads a provider key.
+    the mock path never reads a provider key. An unpriced role is a warning,
+    not a failure: a run can proceed and report cost unavailable.
     """
     output_root = Path(out_root).expanduser()
     checks: list[DoctorCheck] = [
@@ -149,6 +172,7 @@ def doctor(
         _imports_check(),
         _keys_check(config, mock=mock),
         _capabilities_check(config, mock=mock),
+        _pricing_check(config, mock=mock, pricing_path=pricing_path),
         _output_check(output_root),
     ]
     if mock:
@@ -162,8 +186,10 @@ def plan(
     folder: str | Path,
     manifest: str | Path | None,
     config: AppConfig,
+    *,
+    pricing_path: str | Path | None = None,
 ) -> PlanReport:
-    """Inventory every paper and estimate calls and tokens without a model.
+    """Inventory every paper and estimate calls, tokens, and cost without a model.
 
     Raises:
         PreflightError: if the folder is not a readable paper collection.
@@ -183,20 +209,37 @@ def plan(
         ) from None
 
     warnings: list[str] = list(ingested.warnings)
+    day = _utc_date()
+    priced_roles, pricing_issues, table = _pricing_context(config, pricing_path, day)
+    if table is not None:
+        warnings.extend(_stale_warnings(priced_roles, table, day))
+
     papers: list[PlanPaper] = []
     for paper in ingested.papers:
         entry, paper_warnings = _plan_paper(paper, ingested, config)
+        if table is not None and not pricing_issues:
+            entry = replace(
+                entry,
+                estimated_cost_usd=_estimate_paper_cost(entry.estimated_tokens, priced_roles),
+            )
         papers.append(entry)
         warnings.extend(paper_warnings)
 
     estimated_calls = sum(entry.estimated_calls for entry in papers)
     estimated_tokens = sum(entry.estimated_tokens for entry in papers)
+    if pricing_issues:
+        estimated_cost = None
+        cost_note = "cost unavailable: " + "; ".join(pricing_issues)
+    else:
+        estimated_cost = sum(entry.estimated_cost_usd or 0.0 for entry in papers)
+        cost_note = _priced_cost_note(len(papers), len(priced_roles))
+
     return PlanReport(
         papers=papers,
         estimated_calls=estimated_calls,
         estimated_tokens=estimated_tokens,
-        estimated_cost_usd=None,
-        cost_note=COST_NOTE,
+        estimated_cost_usd=estimated_cost,
+        cost_note=cost_note,
         warnings=warnings,
     )
 
@@ -227,6 +270,7 @@ def _plan_paper(
                 execution_available=execution_available,
                 estimated_calls=ESTIMATED_CALLS_PER_PAPER,
                 estimated_tokens=ESTIMATED_TOKEN_BASE,
+                pages_by_file={},
             ),
             [warning],
         )
@@ -243,6 +287,9 @@ def _plan_paper(
     preview_chars = sum(preview.preview_chars for preview in parsed.data_documents)
     page_chars = sum(len(page.text) for page in parsed.pages)
     estimated_tokens = (page_chars + preview_chars) // 4 + ESTIMATED_TOKEN_BASE
+    pages_by_file: dict[str, int] = {}
+    for quality in parsed.parse_quality:
+        pages_by_file[quality.file] = pages_by_file.get(quality.file, 0) + 1
 
     entry = PlanPaper(
         paper_id=paper.paper_id,
@@ -255,6 +302,7 @@ def _plan_paper(
         execution_available=execution_available,
         estimated_calls=ESTIMATED_CALLS_PER_PAPER,
         estimated_tokens=estimated_tokens,
+        pages_by_file=pages_by_file,
     )
     return entry, list(manifests.warnings)
 
@@ -287,6 +335,165 @@ def _is_code_file(relative_path: str) -> bool:
     if name in _CODE_FILENAMES:
         return True
     return Path(relative_path).suffix.lower() in _CODE_SUFFIXES
+
+
+def _pricing_context(
+    config: AppConfig,
+    pricing_path: str | Path | None,
+    day: date,
+) -> tuple[list[_PricedRole], list[str], PricingTable | None]:
+    """Resolve the price table and the required roles, without failing plan."""
+    try:
+        table = load_pricing_table(pricing_path)
+    except PricingError as error:
+        return [], [str(error)], None
+
+    priced_roles, issues = _priced_roles(config, table, day)
+    return priced_roles, issues, table
+
+
+def _priced_roles(
+    config: AppConfig,
+    table: PricingTable,
+    day: date,
+) -> tuple[list[_PricedRole], list[str]]:
+    """Resolve every required role to a paid-equivalent price entry."""
+    priced_roles: list[_PricedRole] = []
+    issues: list[str] = []
+
+    for role in REQUIRED_ROLES:
+        try:
+            provider, model = resolve_provider_config(config, role)
+        except ProviderConfigError as error:
+            issues.append(f"role '{role.value}': {error}")
+            continue
+        if not model.strip():
+            issues.append(f"role '{role.value}' has no model for provider '{provider.id}'")
+            continue
+        entry = table.entry_for(provider.id, (model,), "paid", day)
+        if entry is None:
+            issues.append(
+                f"role '{role.value}' ({provider.id}/{model}) has no paid price in pricing.json"
+            )
+            continue
+        priced_roles.append(
+            _PricedRole(
+                role=role,
+                provider_id=provider.id,
+                model=model,
+                entry=entry,
+            )
+        )
+
+    return priced_roles, issues
+
+
+def _estimate_paper_cost(input_tokens: int, priced_roles: list[_PricedRole]) -> float:
+    """Estimate one paper's paid-equivalent cost from its token estimate.
+
+    Assumption: the per-paper input tokens are split evenly across the required
+    roles, each call produces ``ESTIMATED_OUTPUT_TOKENS_PER_CALL`` tokens, and
+    cached, reasoning, and image tokens are zero.
+    """
+    if not priced_roles:
+        return 0.0
+
+    base, extra = divmod(max(input_tokens, 0), len(priced_roles))
+    total = 0.0
+    for index, priced in enumerate(priced_roles):
+        prompt_tokens = base + (1 if index < extra else 0)
+        usage = TokenUsage(
+            prompt_tokens=prompt_tokens,
+            output_tokens=ESTIMATED_OUTPUT_TOKENS_PER_CALL,
+        )
+        total += entry_cost(priced.entry, usage)
+    return total
+
+
+def _priced_cost_note(papers: int, roles: int) -> str:
+    """State the assumptions behind a priced plan estimate."""
+    return (
+        f"paid-equivalent estimate from pricing.json for {roles} priced role(s) "
+        f"over {papers} paper(s); assumes {ESTIMATED_CALLS_PER_PAPER} calls/paper, "
+        "input tokens split across roles, "
+        f"{ESTIMATED_OUTPUT_TOKENS_PER_CALL} output tokens/call, "
+        "0 cached/reasoning/image tokens"
+    )
+
+
+def _stale_warnings(
+    priced_roles: list[_PricedRole],
+    table: PricingTable,
+    day: date,
+) -> list[str]:
+    """Return one warning per stale price entry."""
+    seen: set[tuple[str, str, date]] = set()
+    warnings: list[str] = []
+    for priced in priced_roles:
+        key = (priced.provider_id, priced.model, priced.entry.effective_from)
+        if key in seen or not table.is_stale(priced.entry, day):
+            continue
+        seen.add(key)
+        warnings.append(
+            f"pricing for role '{priced.role.value}' "
+            f"({priced.provider_id}/{priced.model}) is stale: effective "
+            f"{priced.entry.effective_from.isoformat()} is older than "
+            f"{table.freshness_days} days"
+        )
+    return warnings
+
+
+def _pricing_check(
+    config: AppConfig,
+    *,
+    mock: bool,
+    pricing_path: str | Path | None,
+) -> DoctorCheck:
+    """Report unpriced or stale roles as a warning that never fails doctor."""
+    if mock:
+        return DoctorCheck(
+            "pricing",
+            True,
+            "mock mode: calls are recorded at measured zero cost",
+        )
+
+    day = _utc_date()
+    try:
+        table = load_pricing_table(pricing_path)
+    except PricingError as error:
+        return DoctorCheck(
+            "pricing",
+            True,
+            f"pricing table unavailable: {error}",
+            "fix pricing.json; cost will be reported unavailable",
+        )
+
+    priced_roles, issues = _priced_roles(config, table, day)
+    stale = _stale_warnings(priced_roles, table, day)
+    if issues:
+        return DoctorCheck(
+            "pricing",
+            True,
+            "unpriced role(s): " + "; ".join(issues) + "; cost will be reported unavailable",
+            "add a pricing.json entry for each named provider and model",
+        )
+    if stale:
+        return DoctorCheck(
+            "pricing",
+            True,
+            "; ".join(stale) + "; refresh the table to keep the estimate current",
+            "add current price rows to pricing.json and update retrieved_at",
+        )
+    return DoctorCheck(
+        "pricing",
+        True,
+        f"{len(priced_roles)} required roles have a paid-equivalent price",
+    )
+
+
+def _utc_date() -> date:
+    """Return today's UTC date for deterministic price lookups."""
+    return datetime.now(UTC).date()
 
 
 def _python_check() -> DoctorCheck:
@@ -422,6 +629,7 @@ def _probe_check(config: AppConfig) -> DoctorCheck:
 __all__ = [
     "COST_NOTE",
     "ESTIMATED_CALLS_PER_PAPER",
+    "ESTIMATED_OUTPUT_TOKENS_PER_CALL",
     "REQUIRED_ROLES",
     "RUNTIME_MODULES",
     "DoctorCheck",

@@ -331,6 +331,7 @@ def test_parse_folder_builds_page_table_figure_and_section_spans() -> None:
     assert not any(span.file == "README.md" for span in doc.spans)
 
     assert [quality.skipped_reason for quality in doc.parse_quality] == [None, None, None]
+    assert {quality.file for quality in doc.parse_quality} == {"paper.pdf"}
     assert doc.parse_quality[0].tables == 1
     assert doc.parse_quality[1].figures == 1
     assert doc.parse_quality[1].figures_with_caption == 1
@@ -343,6 +344,7 @@ def test_parse_folder_reports_unparsable_page(tmp_path: Path) -> None:
     doc = parse_folder([_record("scan.pdf")], "scan", tmp_path)
 
     assert [quality.skipped_reason for quality in doc.parse_quality] == [None, "no_text_layer"]
+    assert [quality.file for quality in doc.parse_quality] == ["scan.pdf", "scan.pdf"]
     assert len([span for span in doc.spans if span.kind is LocatorKind.PAGE_SPAN]) == 1
 
 

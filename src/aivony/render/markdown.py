@@ -286,14 +286,20 @@ def _parse_quality_section(record: DossierRecord) -> list[str]:
     lines = ["## Parse quality", ""]
     if not record.parse_quality:
         return [*lines, "_None recorded._", ""]
-    lines.extend(
-        [
-            "| Page | Chars | Tables | Figures | Figures with caption | Skipped |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-    )
-    for page in record.parse_quality:
-        cells = [
+    pages = sorted(record.parse_quality, key=lambda page: (page.file, page.page))
+    multi_file = len({page.file for page in pages}) > 1
+    headers = (["File"] if multi_file else []) + [
+        "Page",
+        "Chars",
+        "Tables",
+        "Figures",
+        "Figures with caption",
+        "Skipped",
+    ]
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join("---" for _ in headers) + " |")
+    for page in pages:
+        cells = ([page.file] if multi_file else []) + [
             str(page.page),
             str(page.chars),
             str(page.tables),

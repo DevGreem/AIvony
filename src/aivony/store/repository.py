@@ -402,18 +402,19 @@ class Repository:
     # Parse quality --------------------------------------------------------
 
     def insert_parse_quality(self, run_id: str, paper_id: str, page: PageQuality) -> None:
-        """Insert or replace the parse quality of one page."""
+        """Insert or replace the parse quality of one file page."""
         with self.db.transaction() as conn:
             _ = conn.execute(
                 """
                 INSERT OR REPLACE INTO parse_quality (
-                    run_id, paper_id, page, chars, tables, figures,
+                    run_id, paper_id, file, page, chars, tables, figures,
                     figures_with_caption, skipped_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     paper_id,
+                    page.file,
                     page.page,
                     page.chars,
                     page.tables,
@@ -424,14 +425,14 @@ class Repository:
             )
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
-        """Read the parse quality of a paper, ordered by page."""
+        """Read the parse quality of a paper, ordered by file and page."""
         rows = (
             self.db.connect()
             .execute(
                 """
                 SELECT * FROM parse_quality
                 WHERE run_id = ? AND paper_id = ?
-                ORDER BY page
+                ORDER BY file, page
                 """,
                 (run_id, paper_id),
             )
@@ -439,6 +440,7 @@ class Repository:
         )
         return [
             PageQuality(
+                file=str(row["file"]),
                 page=int(row["page"]),
                 chars=int(row["chars"]),
                 tables=int(row["tables"]),
@@ -661,8 +663,8 @@ class Repository:
                     prompt_tokens, cached_tokens, output_tokens,
                     reasoning_tokens, image_tokens, finish_reason,
                     error_class, latency_ms, retry_count, http_status,
-                    cost_free_usd, cost_paid_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_free_usd, cost_paid_usd, cache_hit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     call.call_id,
@@ -685,9 +687,40 @@ class Repository:
                     call.http_status,
                     call.cost_free_usd,
                     call.cost_paid_usd,
+                    int(call.cache_hit),
                     call.created_at,
                 ),
             )
+
+    def paper_cost_usd(self, run_id: str, paper_id: str) -> float | None:
+        """Return the paper's paid-equivalent cost, or ``None`` when partial.
+
+        A paper with no recorded calls is unknown (``None``). If any call has
+        an unavailable paid cost the total is not presented as complete, even
+        when the other calls are priced; the per-call rows keep the known
+        values for the run log.
+        """
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    SUM(CASE WHEN cost_paid_usd IS NULL THEN 1 ELSE 0 END) AS unknown,
+                    SUM(cost_paid_usd) AS total
+                FROM model_calls
+                WHERE run_id = ? AND paper_id = ?
+                """,
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        if row is None or int(row["calls"]) == 0:
+            return None
+        if int(row["unknown"] or 0) > 0:
+            return None
+        total = row["total"]
+        return None if total is None else float(total)
 
     # Quarantine -----------------------------------------------------------
 

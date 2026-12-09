@@ -14,7 +14,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -112,13 +112,14 @@ CREATE TABLE IF NOT EXISTS spans (
 CREATE TABLE IF NOT EXISTS parse_quality (
   run_id TEXT NOT NULL,
   paper_id TEXT NOT NULL,
+  file TEXT NOT NULL,
   page INTEGER NOT NULL,
   chars INTEGER NOT NULL,
   tables INTEGER NOT NULL,
   figures INTEGER NOT NULL,
   figures_with_caption INTEGER NOT NULL,
   skipped_reason TEXT,
-  PRIMARY KEY (run_id, paper_id, page)
+  PRIMARY KEY (run_id, paper_id, file, page)
 );
 
 CREATE TABLE IF NOT EXISTS claims (
@@ -197,8 +198,9 @@ CREATE TABLE IF NOT EXISTS model_calls (
   latency_ms INTEGER NOT NULL,
   retry_count INTEGER NOT NULL,
   http_status INTEGER,
-  cost_free_usd REAL NOT NULL,
-  cost_paid_usd REAL NOT NULL,
+  cost_free_usd REAL,
+  cost_paid_usd REAL,
+  cache_hit INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -229,6 +231,102 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_span ON quarantine (span_id);
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events (run_id, seq);
 """
 
+# Version 1 keyed parse quality by ``(run_id, paper_id, page)``, which collides
+# when a paper ships an article and a supplement with the same page number.
+# SQLite cannot change a primary key in place, so the migration rebuilds the
+# table and copies every legacy row into it.
+_NEW_PARSE_QUALITY: Final[str] = """
+CREATE TABLE parse_quality_new (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  file TEXT NOT NULL,
+  page INTEGER NOT NULL,
+  chars INTEGER NOT NULL,
+  tables INTEGER NOT NULL,
+  figures INTEGER NOT NULL,
+  figures_with_caption INTEGER NOT NULL,
+  skipped_reason TEXT,
+  PRIMARY KEY (run_id, paper_id, file, page)
+);
+"""
+
+_COPY_PARSE_QUALITY: Final[str] = """
+INSERT INTO parse_quality_new (
+  run_id, paper_id, file, page, chars, tables, figures,
+  figures_with_caption, skipped_reason
+)
+SELECT
+  old.run_id,
+  old.paper_id,
+  COALESCE(
+    (
+      SELECT CASE WHEN COUNT(*) = 1 THEN MIN(pdf.path) ELSE '' END
+      FROM files AS pdf
+      WHERE pdf.run_id = old.run_id
+        AND pdf.paper_id = old.paper_id
+        AND pdf.visible = 1
+        AND lower(pdf.path) LIKE '%.pdf'
+    ),
+    ''
+  ),
+  old.page,
+  old.chars,
+  old.tables,
+  old.figures,
+  old.figures_with_caption,
+  old.skipped_reason
+FROM parse_quality AS old
+"""
+
+# Version 1 declared model-call costs NOT NULL, but ``None`` is the cost
+# ledger's "price unavailable" value and ``cache_hit`` marks a response served
+# without a provider call. SQLite cannot relax NOT NULL in place, so the
+# migration rebuilds the table and copies every legacy row with ``cache_hit``
+# defaulting to 0.
+_NEW_MODEL_CALLS: Final[str] = """
+CREATE TABLE model_calls_new (
+  call_id TEXT PRIMARY KEY,
+  run_id TEXT,
+  paper_id TEXT,
+  role TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  configured_model TEXT,
+  provider_model_version TEXT,
+  prompt_hash TEXT NOT NULL,
+  prompt_tokens INTEGER NOT NULL,
+  cached_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  reasoning_tokens INTEGER NOT NULL,
+  image_tokens INTEGER NOT NULL,
+  finish_reason TEXT,
+  error_class TEXT,
+  latency_ms INTEGER NOT NULL,
+  retry_count INTEGER NOT NULL,
+  http_status INTEGER,
+  cost_free_usd REAL,
+  cost_paid_usd REAL,
+  cache_hit INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+"""
+
+_COPY_MODEL_CALLS: Final[str] = """
+INSERT INTO model_calls_new (
+  call_id, run_id, paper_id, role, provider_id, configured_model,
+  provider_model_version, prompt_hash, prompt_tokens, cached_tokens,
+  output_tokens, reasoning_tokens, image_tokens, finish_reason, error_class,
+  latency_ms, retry_count, http_status, cost_free_usd, cost_paid_usd,
+  cache_hit, created_at
+)
+SELECT
+  call_id, run_id, paper_id, role, provider_id, configured_model,
+  provider_model_version, prompt_hash, prompt_tokens, cached_tokens,
+  output_tokens, reasoning_tokens, image_tokens, finish_reason, error_class,
+  latency_ms, retry_count, http_status, cost_free_usd, cost_paid_usd,
+  {cache_hit}, created_at
+FROM model_calls
+"""
+
 
 def migrate(conn: sqlite3.Connection) -> None:
     """Create the slice tables and record the schema version.
@@ -237,7 +335,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     database written by a newer schema raises instead of being downgraded.
 
     Raises:
-        RuntimeError: if the database schema version is newer than this code.
+        RuntimeError: if the database schema version is newer than this code,
+            or if a reconstructing migration cannot preserve every row.
     """
     row = conn.execute("PRAGMA user_version").fetchone()
     current = int(row[0]) if row is not None else 0
@@ -245,6 +344,76 @@ def migrate(conn: sqlite3.Connection) -> None:
         raise RuntimeError(
             f"database schema version {current} is newer than supported {SCHEMA_VERSION}"
         )
+    _migrate_parse_quality(conn)
+    _migrate_model_calls(conn)
     conn.executescript(_SCHEMA)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _migrate_parse_quality(conn: sqlite3.Connection) -> None:
+    """Rebuild a version-1 ``parse_quality`` table in one transaction.
+
+    The single visible PDF path is copied into every legacy row. When the
+    paper has several visible PDFs the file is unknowable, so the row keeps an
+    empty string and is treated as legacy data; a new run writes complete rows.
+    """
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(parse_quality)")}
+    if not columns or "file" in columns:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_NEW_PARSE_QUALITY)
+        conn.execute(_COPY_PARSE_QUALITY)
+        old_count = _count(conn, "parse_quality")
+        new_count = _count(conn, "parse_quality_new")
+        if old_count != new_count:
+            raise RuntimeError(
+                "parse_quality migration would lose rows: "
+                f"{old_count} old rows, {new_count} copied rows"
+            )
+        conn.execute("DROP TABLE parse_quality")
+        conn.execute("ALTER TABLE parse_quality_new RENAME TO parse_quality")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _migrate_model_calls(conn: sqlite3.Connection) -> None:
+    """Rebuild a version-1 ``model_calls`` table with nullable costs.
+
+    A missing price is stored as ``NULL`` and a cached response as
+    ``cache_hit = 1``. Existing rows keep their costs and are marked as
+    non-cache hits, which is what version 1 could represent.
+    """
+    info = {str(row[1]): row for row in conn.execute("PRAGMA table_info(model_calls)")}
+    if not info:
+        return
+    costs_nullable = not bool(info["cost_free_usd"][3]) and not bool(info["cost_paid_usd"][3])
+    if "cache_hit" in info and costs_nullable:
+        return
+    cache_hit = "cache_hit" if "cache_hit" in info else "0"
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_NEW_MODEL_CALLS)
+        conn.execute(_COPY_MODEL_CALLS.replace("{cache_hit}", cache_hit))
+        old_count = _count(conn, "model_calls")
+        new_count = _count(conn, "model_calls_new")
+        if old_count != new_count:
+            raise RuntimeError(
+                "model_calls migration would lose rows: "
+                f"{old_count} old rows, {new_count} copied rows"
+            )
+        conn.execute("DROP TABLE model_calls")
+        conn.execute("ALTER TABLE model_calls_new RENAME TO model_calls")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _count(conn: sqlite3.Connection, table: str) -> int:
+    """Return the row count of a trusted internal table name."""
+    row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+    return 0 if row is None else int(row[0])

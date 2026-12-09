@@ -392,13 +392,199 @@ def test_paper_file_and_span_round_trip(repository: Repository) -> None:
 
 
 def test_parse_quality_round_trip(repository: Repository) -> None:
-    first = PageQuality(page=1, chars=1200, tables=1, figures=1, figures_with_caption=1)
-    second = PageQuality(page=2, chars=0, skipped_reason="no_text_layer")
-    repository.insert_parse_quality(RUN_ID, PAPER_ID, second)
-    repository.insert_parse_quality(RUN_ID, PAPER_ID, first)
+    article_page_one = PageQuality(
+        file="paper.pdf",
+        page=1,
+        chars=1200,
+        tables=1,
+        figures=1,
+        figures_with_caption=1,
+    )
+    article_page_two = PageQuality(
+        file="paper.pdf", page=2, chars=0, skipped_reason="no_text_layer"
+    )
+    supplement_page_one = PageQuality(
+        file="supplements/supplementary_information.pdf",
+        page=1,
+        chars=640,
+        tables=1,
+    )
+    repository.insert_parse_quality(RUN_ID, PAPER_ID, article_page_two)
+    repository.insert_parse_quality(RUN_ID, PAPER_ID, supplement_page_one)
+    repository.insert_parse_quality(RUN_ID, PAPER_ID, article_page_one)
 
-    assert repository.get_parse_quality(RUN_ID, PAPER_ID) == [first, second]
+    assert repository.get_parse_quality(RUN_ID, PAPER_ID) == [
+        article_page_one,
+        article_page_two,
+        supplement_page_one,
+    ]
     assert repository.get_parse_quality(RUN_ID, "missing") == []
+
+
+def test_parse_quality_keeps_duplicate_pages_across_files(repository: Repository) -> None:
+    article = PageQuality(file="paper.pdf", page=1, chars=1200)
+    supplement = PageQuality(
+        file="supplements/supplementary_information.pdf",
+        page=1,
+        chars=400,
+        tables=1,
+    )
+
+    repository.insert_parse_quality(RUN_ID, PAPER_ID, article)
+    repository.insert_parse_quality(RUN_ID, PAPER_ID, supplement)
+
+    assert repository.get_parse_quality(RUN_ID, PAPER_ID) == [article, supplement]
+
+
+def test_migration_rebuilds_parse_quality_and_copies_legacy_rows(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE files (
+              run_id TEXT NOT NULL,
+              paper_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              name TEXT NOT NULL,
+              sha256 TEXT NOT NULL,
+              material_type TEXT,
+              label TEXT NOT NULL,
+              tier TEXT NOT NULL,
+              visible INTEGER NOT NULL,
+              reason TEXT,
+              PRIMARY KEY (run_id, paper_id, path)
+            );
+            CREATE TABLE parse_quality (
+              run_id TEXT NOT NULL,
+              paper_id TEXT NOT NULL,
+              page INTEGER NOT NULL,
+              chars INTEGER NOT NULL,
+              tables INTEGER NOT NULL,
+              figures INTEGER NOT NULL,
+              figures_with_caption INTEGER NOT NULL,
+              skipped_reason TEXT,
+              PRIMARY KEY (run_id, paper_id, page)
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+        conn.executemany(
+            "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    RUN_ID,
+                    "single",
+                    "paper.pdf",
+                    "paper.pdf",
+                    "h1",
+                    "Article PDF",
+                    "paper",
+                    "paper_table",
+                    1,
+                    None,
+                ),
+                (
+                    RUN_ID,
+                    "multi",
+                    "paper.pdf",
+                    "paper.pdf",
+                    "h2",
+                    "Article PDF",
+                    "paper",
+                    "paper_table",
+                    1,
+                    None,
+                ),
+                (
+                    RUN_ID,
+                    "multi",
+                    "supplements/supplementary_information.pdf",
+                    "supplementary_information.pdf",
+                    "h3",
+                    "Supplement PDF",
+                    "supplement",
+                    "paper_table",
+                    1,
+                    None,
+                ),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO parse_quality VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (RUN_ID, "single", 1, 1000, 1, 0, 0, None),
+                (RUN_ID, "single", 2, 800, 0, 1, 1, None),
+                (RUN_ID, "multi", 1, 900, 0, 0, 0, None),
+            ],
+        )
+    finally:
+        conn.close()
+
+    database = Database(path)
+    database.migrate()
+    try:
+        repository = Repository(database)
+        assert _scalar_int(database.connect(), "PRAGMA user_version") == SCHEMA_VERSION
+        single = repository.get_parse_quality(RUN_ID, "single")
+        assert [(page.file, page.page) for page in single] == [
+            ("paper.pdf", 1),
+            ("paper.pdf", 2),
+        ]
+        # A legacy paper with several visible PDFs cannot know the source file.
+        assert repository.get_parse_quality(RUN_ID, "multi") == [
+            PageQuality(file="", page=1, chars=900)
+        ]
+        repository.insert_parse_quality(
+            RUN_ID,
+            "multi",
+            PageQuality(file="supplements/supplementary_information.pdf", page=1, chars=300),
+        )
+        assert [
+            (page.file, page.page) for page in repository.get_parse_quality(RUN_ID, "multi")
+        ] == [
+            ("", 1),
+            ("supplements/supplementary_information.pdf", 1),
+        ]
+    finally:
+        database.close()
+
+
+def test_failed_parse_quality_migration_keeps_the_old_table(tmp_path: Path) -> None:
+    path = tmp_path / "broken.sqlite"
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE parse_quality (
+              run_id TEXT NOT NULL,
+              paper_id TEXT NOT NULL,
+              page INTEGER NOT NULL,
+              chars INTEGER NOT NULL,
+              tables INTEGER NOT NULL,
+              figures INTEGER NOT NULL,
+              figures_with_caption INTEGER NOT NULL,
+              skipped_reason TEXT,
+              PRIMARY KEY (run_id, paper_id, page)
+            );
+            INSERT INTO parse_quality VALUES ('run-1', 'paper-a', 1, 10, 0, 0, 0, NULL);
+            PRAGMA user_version = 1;
+            """
+        )
+    finally:
+        conn.close()
+
+    database = Database(path)
+    with pytest.raises(sqlite3.OperationalError, match="files"):
+        database.migrate()
+
+    columns = {
+        str(row[1]) for row in database.connect().execute("PRAGMA table_info(parse_quality)")
+    }
+    assert "file" not in columns
+    assert _scalar_int(database.connect(), "SELECT COUNT(*) FROM parse_quality") == 1
+    assert _scalar_int(database.connect(), "PRAGMA user_version") == 1
+    database.close()
 
 
 def test_claim_decision_and_verdict_round_trip(repository: Repository, db: Database) -> None:

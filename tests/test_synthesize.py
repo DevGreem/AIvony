@@ -66,7 +66,7 @@ class _Resolver:
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         del run_id, paper_id
-        return [PageQuality(page=1, chars=1200)]
+        return [PageQuality(file="paper.pdf", page=1, chars=1200)]
 
 
 def _hash(text: str) -> str:
@@ -181,7 +181,7 @@ def _record(
         reporting_gaps=list(gaps or []),
         recommendation=recommendation
         or _recommendation(RecommendationDecision.ACCEPT, Confidence.HIGH),
-        parse_quality=[PageQuality(page=1, chars=1200)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=1200)],
     )
 
 

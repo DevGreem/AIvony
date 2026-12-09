@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "description": "Committed model prices for AIvony. Values are USD per million tokens, read from OpenRouter's public model list (https://openrouter.ai/api/v1/models) on 2026-12-08 and re-verified on 2026-12-09. Routers with a dynamic price, such as openrouter/auto, are intentionally absent: their price is unknown before the call and the attempt is recorded as unavailable. Cached, reasoning, and image prices mirror input or output when the provider does not publish a separate price for that category (see each note). Add new rows by hand; code never embeds a price.",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "freshness_days": 180,
+  "entries": [
+    {
+      "provider_id": "openrouter",
+      "model": "qwen/qwen4-35b-a3b",
+      "tier": "paid",
+      "effective_from": "2026-12-08",
+      "input_usd_per_mtok": 0.024,
+      "cached_usd_per_mtok": 0.0012,
+      "output_usd_per_mtok": 0.144,
+      "reasoning_usd_per_mtok": 0.144,
+      "image_usd_per_mtok": 0.024,
+      "source_url": "https://openrouter.ai/qwen/qwen4-35b-a3b",
+      "retrieved_at": "2026-12-09",
+      "note": "OpenRouter model list; no separate reasoning price is published, so reasoning tokens use the output price. Image input is billed at the prompt price. Values re-verified against https://openrouter.ai/api/v1/models on 2026-12-09."
+    },
+    {
+      "provider_id": "openrouter",
+      "model": "minimax/minimax-m4",
+      "tier": "paid",
+      "effective_from": "2026-12-08",
+      "input_usd_per_mtok": 0.8,
+      "cached_usd_per_mtok": 0.05,
+      "output_usd_per_mtok": 3.1,
+      "reasoning_usd_per_mtok": 3.1,
+      "image_usd_per_mtok": 0.8,
+      "source_url": "https://openrouter.ai/minimax/minimax-m4",
+      "retrieved_at": "2026-12-08",
+      "note": "OpenRouter model list; no separate reasoning price is published, so reasoning tokens use the output price. Image input is billed at the prompt price."
+    },
+    {
+      "provider_id": "openrouter",
+      "model": "z-ai/glm-5.4",
+      "tier": "paid",
+      "effective_from": "2026-12-08",
+      "input_usd_per_mtok": 1.4,
+      "cached_usd_per_mtok": 0.26,
+      "output_usd_per_mtok": 4.4,
+      "reasoning_usd_per_mtok": 4.4,
+      "image_usd_per_mtok": 1.4,
+      "source_url": "https://openrouter.ai/z-ai/glm-5.4",
+      "retrieved_at": "2026-12-08",
+      "note": "OpenRouter model list; no separate reasoning price is published, so reasoning tokens use the output price. Vision input is billed at the prompt price."
+    },
+    {
+      "provider_id": "openrouter",
+      "model": "google/gemini-4-neon",
+      "tier": "paid",
+      "effective_from": "2026-12-08",
+      "input_usd_per_mtok": 3.0,
+      "cached_usd_per_mtok": 0.15,
+      "output_usd_per_mtok": 15.0,
+      "reasoning_usd_per_mtok": 15.0,
+      "image_usd_per_mtok": 3.0,
+      "source_url": "https://openrouter.ai/google/gemini-4-neon",
+      "retrieved_at": "2026-12-08",
+      "note": "OpenRouter model list; internal reasoning is priced as completion tokens and image input at the prompt price."
+    },
+    {
+      "provider_id": "openrouter",
+      "model": "meta/muse-ember-1.1:free",
+      "tier": "free",
+      "effective_from": "2026-12-08",
+      "input_usd_per_mtok": 0.0,
+      "cached_usd_per_mtok": 0.0,
+      "output_usd_per_mtok": 0.0,
+      "reasoning_usd_per_mtok": 0.0,
+      "image_usd_per_mtok": 0.0,
+      "source_url": "https://openrouter.ai/api/v1/models",
+      "retrieved_at": "2026-12-08",
+      "note": "Free OpenRouter variant; the model list reports zero prompt and completion prices. No paid-equivalent entry is committed for this model."
+    }
+  ],
+  "aliases": [
+    {
+      "provider_id": "openrouter",
+      "model": "qwen/qwen4-35b-a3b-20261203",
+      "alias_of": "qwen/qwen4-35b-a3b"
+    }
+  ]
+}
