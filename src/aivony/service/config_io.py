@@ -88,12 +88,7 @@ def parse_config_text(text: str) -> AppConfig:
         ConfigError: if the document is not valid TOML, has the wrong shape, or
             violates an application invariant.
     """
-    temp_path = _write_temporary_config(text)
-    try:
-        config = load_app_config(temp_path)
-    finally:
-        _unlink_quietly(temp_path)
-
+    config = _app_config_from_text(text)
     problems = validate_app_config(config)
     if problems:
         raise ConfigError(
@@ -102,6 +97,42 @@ def parse_config_text(text: str) -> AppConfig:
             fix="fix every listed entry and validate again",
         )
     return config
+
+
+def validate_document(document: Mapping[str, Any]) -> list[str]:
+    """Return readable problems for a form document without writing anything.
+
+    The document is rendered with :func:`document_to_toml` and then goes
+    through the same temporary-file loader and invariant validator as
+    :func:`parse_config_text`, so the live check accepts exactly what the CLI
+    accepts. An invalid document yields messages instead of raising; only an
+    unexpected I/O failure while reading the temporary file can raise.
+    """
+    try:
+        text = document_to_toml(document)
+    except (TypeError, ValueError) as error:
+        return [f"the document cannot be rendered as TOML: {error}"]
+    try:
+        config = _app_config_from_text(text)
+    except ConfigError as error:
+        # The loader reports shape errors (wrong table type, bad value) as one
+        # problem; TOML syntax errors never occur for a serialized document.
+        return [error.problem]
+    return validate_app_config(config)
+
+
+def _app_config_from_text(text: str) -> AppConfig:
+    """Load one TOML text through a private temporary file.
+
+    Raises:
+        ConfigError: if the text is not valid TOML or a section has the wrong
+            shape or value.
+    """
+    temp_path = _write_temporary_config(text)
+    try:
+        return load_app_config(temp_path)
+    finally:
+        _unlink_quietly(temp_path)
 
 
 def config_to_toml(config: AppConfig) -> str:
@@ -286,6 +317,10 @@ class DefaultConfigStore:
     def load_document(self) -> dict[str, Any]:
         """Parse the current document (or the example) as a mapping."""
         return load_document()
+
+    def validate_document(self, document: dict[str, Any]) -> list[str]:
+        """Return the problems of a form document without writing it."""
+        return validate_document(document)
 
     def example_document(self) -> dict[str, Any]:
         """Parse the shipped example as a mapping."""

@@ -71,6 +71,7 @@ class FakeFactory:
         execution_consent: str = "disabled",
         vision_enabled: bool = False,
         resolve_enabled: bool = False,
+        too_long_policy: str = "stop",
     ) -> FakeService:
         self.calls.append(
             {
@@ -83,6 +84,7 @@ class FakeFactory:
                 "execution_consent": execution_consent,
                 "vision_enabled": vision_enabled,
                 "resolve_enabled": resolve_enabled,
+                "too_long_policy": too_long_policy,
             }
         )
         return self.service
@@ -371,6 +373,73 @@ def test_new_run_execution_vision_and_resolution_switches_forward(
     assert factory.calls[1]["execution_consent"] == "allowed"
     assert factory.calls[1]["vision_enabled"] is True
     assert factory.calls[1]["resolve_enabled"] is True
+
+
+def test_new_run_too_long_policy_defaults_to_stop_and_forwards_both_choices(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            await user.should_see("If a paper exceeds the model context")
+            policy: Any = next(iter(user.find(marker="ui-too-long-policy").elements))
+            assert policy.value == "stop"
+            assert list(policy.options) == ["stop", "summarize"]
+            assert "ask" not in list(policy.options)
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+            await user.open("/new-run")
+            with user.client:
+                policy = next(iter(user.find(marker="ui-too-long-policy").elements))
+                policy.value = "summarize"
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+    asyncio.run(scenario())
+
+    assert [call["too_long_policy"] for call in factory.calls] == ["stop", "summarize"]
+
+
+def test_too_long_paper_is_rendered_with_its_unassessed_sections(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(
+        out,
+        "paper-05",
+        data={"sections_not_assessed": ["Methods", "Results"]},
+    )
+    result = _result(
+        out,
+        [_paper("paper-05", status="too_long", dossier_paths=dossier)],
+        exit_code=3,
+    )
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("too_long", retries=80)
+            await user.should_see("Sections not assessed: Methods, Results", retries=20)
+            await user.should_see("exit code 3", retries=20)
+
+    asyncio.run(scenario())
 
 
 def test_run_page_shows_the_recorded_cache_hits(

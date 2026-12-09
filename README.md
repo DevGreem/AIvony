@@ -328,6 +328,8 @@ including inside the native desktop window: the `.aivony-selectable` rule sets
 native window passes `text_select=True` to pywebview. A 14-column index or
 summary table scrolls horizontally inside its card through the
 `.aivony-scroll` rule (`overflow-x: auto`), so it never overflows the layout.
+The **AIvony** title in the header links back to `/` (Runs) with the same
+white, bold, no-underline style, so the title is always a way home.
 The dossier page also has a **Copy dossier** button that copies the full
 Markdown to the clipboard and reports `copied` or a copy error.
 
@@ -344,15 +346,39 @@ the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
 
 - **Form** (default): a structured editor with root paths and toggles
   (`default_provider`, `data_root`, `out_root`, `manifest_path`,
-  `execution_policy`, `vision_enabled`, `resolve_enabled` only when the
-  document already has that key, and `too_long_threshold`), provider cards with
-  **Add provider** / **Remove** (id, base URL, `api_key_env`, tier, context and
-  output limits, capability switches, and optional rate limits), one provider
-  combobox and optional model field per role, numeric caps, and optional
-  numeric budget fields. An empty optional number is omitted from the saved
-  document.
+  `vision_enabled`, `resolve_enabled` only when the document already has that
+  key, and `too_long_threshold`), provider cards with **Add provider** /
+  **Remove** (id, base URL, `api_key_env`, tier, context and output limits,
+  capability switches, and optional rate limits), **Required roles**
+  (`classifier`, `extractor`, `reviewer`) and **Optional roles**
+  (`summarizer`, `inspector`, `vision`) with one provider combobox and optional
+  model field each, every cap as an editable upper bound, and optional numeric
+  budget fields. An empty optional number is omitted from the saved document.
+  `execution_policy` is not in the form: it stays in Advanced TOML, only feeds
+  the plan display, and does not grant consent. The real consent is the New
+  run switch (`--allow-exec` / `--no-exec`).
 - **Advanced TOML**: the full document as text for fields the form does not
   expose. Saving there reloads the form; saving the form reloads the TOML view.
+
+The form validates as you edit. A live panel runs the same loader and validator
+as the CLI over the current widgets (debounced by 300 ms) and lists every
+problem without writing; warnings never block editing, and **Save** still
+refuses an invalid document. Changing a provider id, adding a provider, or
+removing one refreshes the options of every role and the default-provider
+combobox immediately. A role that still references a provider that no longer
+exists keeps its assignment instead of being cleared silently: the row shows
+`provider 'X' no longer exists; choose another`, the live panel reports the
+unknown provider, and Save rejects it until the role is reassigned. Removing a
+provider never deletes the role value behind your back.
+
+Roles are split the same way on purpose. The three required roles drive every
+run; the optional ones add a stage only when its flag is on, and the pipeline
+falls back honestly when they are absent: `summarizer` (collection summary
+prose; deterministic prose without it), `inspector` (tool loop with
+`--allow-exec`; needs `supports_tools`), and `vision` (figure transcription
+with `--vision`; needs `supports_vision`, JSON output, and enough context).
+Every cap stays editable and is a maximum, not a fixed count: the form labels
+them `These are maximums; the pipeline may use fewer.`
 
 The toolbar, left to right, is `Save` `Validate` `Export` `Load example`
 `Reset`, followed by an `Import a .toml configuration` upload. Provider cards
@@ -393,8 +419,22 @@ forwarded to `ReviewService`:
   sends `execution_consent="allowed"`; leaving it off keeps `disabled`. The
   warning is visible under the switch.
 - **Enable vision (requires a vision-capable provider)** sends
-  `vision_enabled=True`.
+  `vision_enabled=True`. Enabling it checks the saved configuration and shows an
+  immediate warning when there is no usable `vision` role/provider (provider
+  with `supports_vision`, JSON output, and `max_context >= 4096`): “Vision is
+  enabled but no vision role/provider is configured; configure it in Settings
+  or disable vision.” The switch is not blocked; the real preflight still
+  decides.
 - **Resolve cited resources (network; allowlisted)** sends `resolve_enabled=True`.
+
+The **If a paper exceeds the model context** select forwards `too_long_policy`
+to the same factory as the CLI. It offers only **Stop (default)** and
+**Deterministic summary**; the interactive `ask` policy is deliberately absent
+because the browser has no terminal to answer its stdin prompt (the service
+would block while the page looked stuck). Stop publishes the honest too-long
+record and the run exits with code 3; deterministic summary uses the no-model
+fallback. The run page renders the paper with its `too_long` status and, when
+the dossier records them, the `sections_not_assessed` list.
 
 The choices are stored in `RunOptions` and passed through the CLI service
 factory, so the browser form and the CLI construct the same service.
