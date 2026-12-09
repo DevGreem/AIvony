@@ -330,23 +330,41 @@ available”. Per-paper progress is coarse by design: the result appears when
 
 ### Settings
 
-The header links to `/settings`, which edits the effective TOML configuration
-used by the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
-`~/.aivony/config.toml`), an editable TOML document, and a read-only preview of
-providers, roles, caps, budget, roots, and toggles. It never displays a key
-value: a provider exposes only its `api_key_env` environment-variable name.
+The header links to `/settings`, which edits the effective configuration used by
+the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
+`~/.aivony/config.toml`) and offers two views over the same document:
 
-- **Save** validates with the same loader and validator as the CLI and writes
+- **Form** (default): a structured editor with root paths and toggles
+  (`default_provider`, `data_root`, `out_root`, `manifest_path`,
+  `execution_policy`, `vision_enabled`, `resolve_enabled` only when the
+  document already has that key, and `too_long_threshold`), provider cards with
+  **Add provider** / **Remove** (id, base URL, `api_key_env`, tier, context and
+  output limits, capability switches, and optional rate limits), one provider
+  combobox and optional model field per role, numeric caps, and optional
+  numeric budget fields. An empty optional number is omitted from the saved
+  document.
+- **Advanced TOML**: the full document as text for fields the form does not
+  expose. Saving there reloads the form; saving the form reloads the TOML view.
+
+The toolbar, left to right, is `Save` `Validate` `Export` `Load example`
+`Reset`, followed by an `Import a .toml configuration` upload. Provider cards
+add their own `Add provider` / `Remove` buttons. The form and the advanced view
+show the same saved document and never display a key value: a provider exposes
+only its `api_key_env` environment-variable name.
+
+- **Save** validates with the same loader and validator as the CLI, merges the
+  edited document over the current file (unknown keys survive), and writes
   atomically. An invalid document changes nothing and reports problem, cause,
   and fix.
 - **Validate** runs the same check without writing.
-- **Import** reads an uploaded `.toml`, validates it, saves it, and updates the
-  editor.
+- **Import** reads an uploaded `.toml`, validates it, saves it, and updates both
+  views.
 - **Export** downloads the canonical TOML as `config.toml`. It does not read the
   environment, so it cannot leak a key.
 - **Reset** asks for confirmation, copies the current file to
   `config.toml.bak-<UTC timestamp>`, and restores the shipped example.
-- **Load example** fills the editor with `config.example.toml` without writing.
+- **Load example** fills the form and the advanced editor with
+  `config.example.toml` without writing.
 
 The parent directory is created with mode `0700`; the file and any backup use
 `0600`. `aivony ui` reloads the configuration for each new run, so a save,
