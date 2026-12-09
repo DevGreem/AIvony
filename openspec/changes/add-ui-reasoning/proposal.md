@@ -10,9 +10,10 @@ more convincing. It is not evidence: the dossier, the verdicts, the confidence,
 and the recommendation must not consume it.
 
 Not every provider returns reasoning. The feature must degrade to an explicit
-"not available" state and must never invent a reasoning text. Live token
-streaming is out of scope: the current UI has coarse per-paper progress, and the
-reasoning is shown when the run view refreshes, not token by token.
+"not available" state and must never invent a reasoning text. Token streaming is
+out of scope: the gateway still returns one response per call, but the service
+emits a progress event after each completed call so the run page can show the
+reasoning while the run is still in progress.
 
 ## What Changes
 
@@ -30,6 +31,11 @@ reasoning is shown when the run view refreshes, not token by token.
   and a collection-reasoning panel on the run page. The text is escaped and
   rendered as plain text; a missing artifact shows an explicit not-available
   state.
+- Emit a `ReasoningProgress` event after each recorded model call and show a
+  live **Live model reasoning (not evidence)** panel on the run page while
+  `start()` is still running. The live panel is bounded and ephemeral; the
+  published artifacts remain the source of truth and replace it when the run
+  finishes.
 - Keep the UI service-only and artifact-based: it reads `.reasoning/*.json` from
   the published run directory and imports no store, service, or pipeline module.
 - Add offline tests for extraction, cache round-trip, service attribution and
@@ -60,8 +66,7 @@ dossier or evidence; sending reasoning anywhere.
 - `src/aivony/llm/reasoning.py` (new), `src/aivony/llm/gateway.py`,
   `src/aivony/llm/cache.py`, `src/aivony/llm/mock.py`, `src/aivony/llm/__init__.py`.
 - `src/aivony/service/reasoning.py` (new), `src/aivony/service/review_service.py`,
-  `src/aivony/service/__init__.py`.
-- `src/aivony/ui/state.py`, `src/aivony/ui/screens.py`.
+  `src/aivony/service/__init__.py`.- `src/aivony/ui/state.py`, `src/aivony/ui/screens.py`.
 - `tests/test_gateway.py`, `tests/test_cache.py`, `tests/test_mock.py`,
   `tests/test_reasoning.py` (new), `tests/test_ui_state.py`,
   `tests/test_ui_pages.py`.

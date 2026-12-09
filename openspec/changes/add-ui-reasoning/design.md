@@ -27,7 +27,8 @@ finished run.
 
 **Non-Goals:**
 
-- Live token streaming or a progress channel.
+- Token streaming or a per-token progress channel. Progress is per completed
+  model call.
 - A chain-of-thought parity claim: the provider may return a summary, a redacted
   trace, or nothing.
 - A new model provider, a provider capability flag, or a configuration toggle.
@@ -131,6 +132,26 @@ payload. Service tests use a fake client and a temporary out directory. UI tests
 use a fake service and write a synthetic `.reasoning/*.json`. No test writes paper
 text, a key, or a competition artifact, and no test calls a provider.
 
+### D9. Live progress is one event per completed call, not per token
+
+The UI runs `ReviewService.start` in a worker thread and only receives the
+`RunResult` when the run ends. To show reasoning during the run, the service
+accepts an optional `progress: ProgressSink` and invokes it with a
+`ReasoningProgress` after each reasoning call is written. The recorder owns the
+callback and swallows a sink failure, so live display never affects the run.
+The callback executes in the run thread; it must be thread-safe and fast.
+
+The UI pushes each event into a `SimpleQueue` on the `RunSession` from the
+worker thread. The existing 0.75 s run-page timer drains the queue into a
+bounded list and renders a "Live model reasoning (not evidence)" card while the
+final view is absent. The live text is escaped, capped for display, and
+ephemeral; the published `.reasoning/` artifacts remain the source of truth and
+replace the live panel when `start()` returns. A missing event is not an error:
+the page keeps the spinner and says it is waiting for the first model call.
+
+This is deliberately not token streaming: the gateway stays non-streaming, and
+the event carries a completed `ReasoningCall`.
+
 ## Risks / Trade-offs
 
 | Risk | Mitigation |
@@ -144,6 +165,9 @@ text, a key, or a competition artifact, and no test calls a provider.
 | The cache grows or an old entry looks corrupt. | Per-call cap; old entries deserialize with an empty reasoning value. |
 | The UI imports the service to parse the artifact. | The schema lives in `aivony.types`; the import-boundary test covers it. |
 | A cache hit shows different reasoning than the original call. | Cache key is the full request identity, so the replay is the same response. |
+| A slow or blocking progress sink stalls the run. | The callback runs in the run thread; the UI sink only enqueues and the docs require it to be fast and non-blocking. |
+| The live list grows without bound. | The UI keeps a bounded list and drains the queue on each timer tick; the final artifacts are authoritative. |
+| Live text and final artifact disagree. | The live event is built from the same `ReasoningCall` that is written to the artifact; the final view replaces the live panel. |
 
 ## Migration Plan
 

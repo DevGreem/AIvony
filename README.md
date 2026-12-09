@@ -341,15 +341,23 @@ available”. Per-paper progress is coarse by design: the result appears when
 Some providers return the model's reasoning text next to the answer, as
 `reasoning_content` first or `reasoning` second. Capture is optional and
 provider-dependent: a provider or model that does not return it leaves the UI at
-“not available”, and no text is invented. There is no token-by-token streaming;
-the reasoning appears with the rest of the per-paper results when a finished run
-is refreshed.
+“not available”, and no text is invented. There is no token-by-token streaming:
+reasoning appears per completed model call while the run is in progress, and
+with the rest of the per-paper results when a finished run is refreshed.
 
 The dossier page shows it in a collapsed **Model reasoning (not evidence)**
 panel with the role, model, reasoning tokens, a truncation marker, and the text
 in an escaped code block that can be selected and copied. The run page shows the
 summarizer's text in a **Collection summary reasoning** panel with the same
 treatment.
+
+While a run is in progress, the run page shows a **Live model reasoning (not
+evidence)** panel with the latest calls: paper or collection, role, model,
+reasoning tokens, and the escaped text. It updates at the UI polling rate; it is
+not token-by-token streaming, because each event carries a completed model call.
+The panel is ephemeral: when the run finishes it is replaced by the final
+dossier and collection reasoning panels, and the `.reasoning/` artifacts remain
+the source of truth.
 
 Reasoning is stored only when the text is non-empty:
 `.reasoning/papers/<paper_id>.json` per paper and `.reasoning/collection.json`

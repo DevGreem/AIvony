@@ -119,6 +119,48 @@ MUST NOT change the run outcome, the exit code, the dossier, or the errors.
 - **WHEN** an existing reasoning artifact cannot be parsed
 - **THEN** it is replaced by a fresh artifact and the run continues
 
+### Requirement: The service emits progress after each reasoning call
+
+`ReviewService.start` SHALL accept an optional progress sink and invoke it with a
+`ReasoningProgress` event after each reasoning call is recorded. A sink failure
+MUST NOT affect the model call, the artifact, the dossier, or the exit code.
+
+#### Scenario: A call returns reasoning while the run is in progress
+
+- **WHEN** a paper call returns reasoning and the run has not finished
+- **THEN** the sink receives an event with the run, paper, and completed call
+
+#### Scenario: Sink failure
+
+- **WHEN** the progress sink raises
+- **THEN** the call, the artifact, and the run continue unchanged
+
+### Requirement: The UI shows live reasoning while the run is in progress
+
+The browser UI SHALL pass a sink, drain it without blocking the event loop, and
+render a live **Live model reasoning (not evidence)** panel while the run has no
+final result. The panel MUST show the paper (or collection), role, model,
+reasoning token count, and escaped text for the latest events, MUST bound both
+the number of events and the displayed text, and MUST be replaced by the final
+per-paper and collection panels when the run finishes.
+
+#### Scenario: Live event
+
+- **WHEN** the UI receives a reasoning event before `start()` returns
+- **THEN** the run page shows it with the paper, role, model, tokens, and text
+
+#### Scenario: Final view
+
+- **WHEN** the run finishes
+- **THEN** the live panel is replaced by the final dossier and collection
+  reasoning panels
+
+#### Scenario: No event yet
+
+- **WHEN** the run has not recorded any reasoning
+- **THEN** the page keeps the running state and says it is waiting for the first
+  model call
+
 ### Requirement: The dossier page shows per-paper reasoning
 
 The dossier page SHALL show a collapsed **Model reasoning (not evidence)**
