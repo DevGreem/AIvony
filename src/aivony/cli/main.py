@@ -7,8 +7,9 @@ and 4 when a dossier failed validation.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
@@ -35,6 +36,9 @@ from aivony.ui import (
 )
 
 from .output import emit_json, print_error, progress
+
+if TYPE_CHECKING:
+    from aivony.ui.state import ConfigStore
 
 DEFAULT_OUT_ROOT: Path = Path.home() / ".aivony" / "out"
 
@@ -426,6 +430,27 @@ def release_held_command(
     raise typer.Exit(code=result.exit_code)
 
 
+def _load_config_store() -> ConfigStore | None:
+    """Import the real configuration store for the Settings page.
+
+    The backend lives in the service package, which the UI never imports. The
+    import is deliberately lazy: the core install and every command work while
+    that module is absent, and the Settings page then renders its unavailable
+    state instead of failing the server.
+    """
+    try:
+        module = importlib.import_module("aivony.service.config_io")
+    except ModuleNotFoundError as error:
+        if error.name != "aivony.service.config_io":
+            raise
+        return None
+    store_factory = getattr(module, "DefaultConfigStore", None)
+    if store_factory is None:
+        return None
+    store: ConfigStore = store_factory()
+    return store
+
+
 @app.command(name="ui")
 def ui_command(
     port: Annotated[
@@ -469,10 +494,12 @@ def ui_command(
         raise typer.Exit(code=2)
 
     try:
-        config = load_app_config()
+        load_app_config()
     except AivonyError as error:
         print_error(error)
         raise typer.Exit(code=error.exit_code) from None
+
+    config_store: ConfigStore | None = _load_config_store()
 
     def factory(
         *,
@@ -482,9 +509,13 @@ def ui_command(
         out: str | Path | None,
         debug: bool,
     ) -> ReviewService:
-        """Build the service with the same constructor arguments as the CLI."""
+        """Build the service from the configuration on disk for this run.
+
+        Reloading here makes a saved, imported, or reset configuration take
+        effect on the next run without restarting the server.
+        """
         return ReviewService(
-            config,
+            load_app_config(),
             mock=mock,
             allow_in_repo=allow_in_repo,
             manifest=manifest,
@@ -495,6 +526,7 @@ def ui_command(
     try:
         runner(
             factory=factory,
+            config_store=config_store,
             host=host.strip(),
             port=port,
             open_browser=not no_open,

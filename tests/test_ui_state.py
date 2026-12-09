@@ -16,6 +16,7 @@ from aivony.ui.state import (
     ErrorView,
     RunOptions,
     UiState,
+    build_config_summary,
     build_run_view,
     escape_markdown,
     read_artifact,
@@ -360,3 +361,86 @@ def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:
     assert len(view.debug_paths) == 2
     assert all("debug." in path for path in view.debug_paths)
     assert all("secret paper text" not in path for path in view.debug_paths)
+
+
+_CONFIG_TOML = """
+default_provider = "openrouter"
+data_root = "~/.aivony"
+out_root = "~/.aivony/out"
+execution_policy = "disabled"
+vision_enabled = false
+too_long_threshold = 0.9
+
+[[providers]]
+id = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "AIVONY_OPENROUTER_KEY"
+tier = "free"
+supports_json = true
+supports_json_schema = false
+supports_vision = false
+max_context = 128000
+# A stray secret-like field must never reach the preview.
+api_key = "sk-must-not-appear"
+
+[roles.reviewer]
+provider_id = "openrouter"
+model = "openrouter/auto"
+
+[caps]
+claims_per_paper = 12
+preview_rows = 5
+
+[budget]
+max_requests = 32
+budget_usd = 1.0
+"""
+
+
+def test_config_summary_reads_the_preview_groups() -> None:
+    summary = build_config_summary(_CONFIG_TOML)
+
+    assert summary is not None
+    assert [provider.provider_id for provider in summary.providers] == ["openrouter"]
+    provider = summary.providers[0]
+    assert provider.api_key_env == "AIVONY_OPENROUTER_KEY"
+    assert provider.base_url == "https://openrouter.ai/api/v1"
+    assert provider.tier == "free"
+    assert provider.supports == ("json",)
+    assert provider.max_context == "128000"
+    assert provider.max_output_tokens == "not set"
+    assert [role.role for role in summary.roles] == ["reviewer"]
+    assert summary.roles[0].provider_id == "openrouter"
+    assert summary.roles[0].model == "openrouter/auto"
+    caps = {item.label: item.value for item in summary.caps}
+    assert caps["claims_per_paper"] == "12"
+    assert caps["preview_rows"] == "5"
+    assert caps["preview_chars"] == "not set"
+    budget = {item.label: item.value for item in summary.budget}
+    assert budget["max_requests"] == "32"
+    assert budget["budget_usd"] == "1.0"
+    assert budget["deadline_seconds"] == "not set"
+    roots = {item.label: item.value for item in summary.roots}
+    assert roots["default_provider"] == "openrouter"
+    assert roots["data_root"] == "~/.aivony"
+    assert roots["out_root"] == "~/.aivony/out"
+    assert roots["manifest_path"] == "not set"
+    toggles = {item.label: item.value for item in summary.toggles}
+    assert toggles["execution_policy"] == "disabled"
+    assert toggles["vision_enabled"] == "false"
+    assert toggles["too_long_threshold"] == "0.9"
+    assert "sk-must-not-appear" not in repr(summary)
+
+
+def test_config_summary_rejects_invalid_toml() -> None:
+    assert build_config_summary("not toml [") is None
+    assert build_config_summary("[[providers]\n") is None
+
+
+def test_config_summary_tolerates_mistyped_tables() -> None:
+    summary = build_config_summary('providers = "nope"\nroles = 3\ncaps = []\n')
+
+    assert summary is not None
+    assert summary.providers == ()
+    assert summary.roles == ()
+    assert {item.value for item in summary.caps} == {"not set"}
