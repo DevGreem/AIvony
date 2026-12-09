@@ -59,6 +59,10 @@ class ValidationFailure(AivonyError):
     default_exit_code = 4
 
 
+class RunCancelled(BaseException):
+    """The user stopped the run at a safe point."""
+
+
 def format_error(error: BaseException) -> str:
     """Render an error as problem, cause, and fix without a traceback.
 
@@ -82,6 +86,7 @@ __all__ = [
     "ConfigError",
     "PaperFailure",
     "PreflightError",
+    "RunCancelled",
     "ValidationFailure",
     "format_error",
 ]

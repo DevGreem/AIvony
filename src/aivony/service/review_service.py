@@ -124,6 +124,7 @@ from aivony.types import (
     SCHEMA_VERSION,
     AppConfig,
     Budget,
+    CancelToken,
     CheckResult,
     CheckStatus,
     Claim,
@@ -161,7 +162,7 @@ from aivony.validate.rules import validate_collection_summary
 
 from .config import config_hash
 from .debug_log import DebugLog
-from .errors import PreflightError
+from .errors import PreflightError, RunCancelled
 from .executions import (
     EXECUTION_ARTIFACT_FILENAME,
     build_execution_artifact,
@@ -209,6 +210,7 @@ _DEFAULT_OUT_ROOT: Path = _DEFAULT_AIVONY_ROOT / "out"
 _RUN_ID_ATTEMPTS = 16
 _STOPPED_BY_BUDGET = "stopped_by_budget"
 _STOPPED_BY_DEADLINE = "stopped_by_deadline"
+_STOPPED_BY_USER = "stopped_by_user"
 # A short quarantine body (a single cell, a heading) would match ordinary prompt
 # text and make the guard reject legitimate requests, so only bodies this long
 # are registered.
@@ -276,6 +278,24 @@ class _BudgetedClient:
             raise
         self._budget.record(response.call)
         return response
+
+
+class _CancelableClient:
+    """Refuse to start a model call once the user asked to stop the run.
+
+    The token is checked before delegating, never after: a call already in
+    flight finishes and is recorded, and only the next call is refused.
+    """
+
+    def __init__(self, delegate: LLMClient, cancel: CancelToken | None) -> None:
+        self._delegate: LLMClient = delegate
+        self._cancel: CancelToken | None = cancel
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Raise ``RunCancelled`` before a new call when the token is set."""
+        if self._cancel is not None and self._cancel.is_set():
+            raise RunCancelled(_STOPPED_BY_USER)
+        return self._delegate.complete(role, request)
 
 
 class _QuarantineArmedClient:
@@ -546,6 +566,7 @@ class ReviewService:
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
         progress: ProgressSink | None = None,
+        cancel: CancelToken | None = None,
     ) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
@@ -556,7 +577,9 @@ class ReviewService:
         consent already stored in its manifest. ``vision_enabled`` overrides the
         constructor toggle for this call; ``None`` keeps it. ``progress``, when
         set, receives one event per recorded reasoning call as it happens; it
-        runs on the run's thread and must return quickly.
+        runs on the run's thread and must return quickly. ``cancel``, when set,
+        is polled before each paper and before each model call; a cancelled run
+        stops cleanly, publishes the partial results, and returns exit code 3.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -731,7 +754,7 @@ class ReviewService:
                 paths.run_id,
                 on_reasoning=progress,
             )
-            client = _BudgetedClient(reasoning, budget)
+            client = _CancelableClient(_BudgetedClient(reasoning, budget), cancel)
             dossiers: list[DossierRecord] = []
             processed: set[str] = set()
             stop_detail: str | None = None
@@ -750,6 +773,10 @@ class ReviewService:
                             dossiers.append(dossier)
                             processed.add(paper.paper_id)
                             continue
+                if cancel is not None and cancel.is_set():
+                    stop_reason = _STOPPED_BY_USER
+                    stop_detail = "the user stopped the run"
+                    break
                 reason = budget.stop_reason()
                 if reason is not None:
                     stop_reason = reason
@@ -768,6 +795,11 @@ class ReviewService:
                         debug_log,
                         replace_existing=resumed,
                     )
+                except RunCancelled:
+                    stop_reason = _STOPPED_BY_USER
+                    stop_detail = "the user stopped the run"
+                    errors.append(f"{paper.paper_id}: {_STOPPED_BY_USER}")
+                    break
                 except BudgetExceeded as stop:
                     stop_reason = stop.reason
                     stop_detail = stop.detail
@@ -818,6 +850,12 @@ class ReviewService:
                     paths.run_id,
                     "run_stopped",
                     {"reason": stop_reason, "detail": stop_detail},
+                )
+            if stop_reason == _STOPPED_BY_USER:
+                repository.insert_event(
+                    paths.run_id,
+                    "run_cancelled",
+                    {"detail": stop_detail},
                 )
             recorder.begin_run_scope()
             reasoning.begin_run_scope()
@@ -1405,6 +1443,8 @@ class ReviewService:
             if report.ok:
                 phase = "repair"
                 dossier = repair(dossier, resolver)
+        except RunCancelled:
+            raise
         except QuotaExceeded:
             raise
         except BudgetExceeded:
@@ -2017,6 +2057,10 @@ class ReviewService:
                 Role.SUMMARIZER,
                 build_summary_request(derivation.record, successful, run_id=paths.run_id),
             )
+        except RunCancelled:
+            # The papers are already published; a stopped run must still get
+            # its deterministic collection summary instead of losing artifacts.
+            return fallback(_STOPPED_BY_USER)
         except (LLMError, ProviderKeyError, ProviderConfigError) as error:
             return fallback(_summarizer_failure_reason(error))
         except Exception as error:  # noqa: BLE001 - the run must not fail for the summarizer
