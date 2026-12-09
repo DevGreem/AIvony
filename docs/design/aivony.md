@@ -367,7 +367,7 @@ Deny-overrides: the visible manifest is the intersection of deterministic rules 
 
 One `LLMClient` protocol over the OpenAI-compatible wire format, using the `openai` SDK with a configurable `base_url`. A provider is an endpoint plus a key reference; a role is a provider plus an optional model override. The registry holds `providers[]` (`id`, `base_url`, `api_key_env`, `tier`, capabilities) and `roles{}` (`provider_id`, `model`). The v1 roles are `classifier`, `extractor`, `reviewer`, `inspector`, `summarizer`, and `vision`; `writer` and `resource_describer` are removed because v1 does not call them. Precedence is CLI override, then role, then default provider, then environment. Keys come from environment variables, as rule 5d requires; the OS keychain is an optional desktop convenience, never the judge path.
 
-The gateway owns the token bucket for RPM, TPM, and RPD, retries with jitter and `Retry-After`, a hard retry cap, the response cache, the cost ledger, and the normalized `LLMCall` record. Each provider declares `supports_vision`, `supports_json`, `supports_tools`, and `max_context`; `doctor` validates them at preflight. `pricing.json` includes input, cached, output, reasoning, and image prices.
+The gateway owns the token bucket for RPM, TPM, and RPD, retries with jitter and `Retry-After`, a hard retry cap, the response cache, the cost ledger, and the normalized `LLMCall` record. Each provider declares `supports_vision`, `supports_json`, `supports_tools`, and `max_context`; `doctor` validates them at preflight. `pricing.json` includes input, cached, output, reasoning, and image prices. The gateway also normalizes the optional reasoning text (`reasoning_content` first, `reasoning` second), caps it, and keeps it in the response cache; it does not enter `LLMCall` or the prompt hash.
 
 ### 8. Linter
 
@@ -428,6 +428,8 @@ Exit codes: 0 complete, 2 configuration or key error, 3 partial run, 4 validatio
 ### 11. UI
 
 NiceGUI with a native window through pywebview and a browser fallback. The UI is M4, after the five-paper run and before the final documentation pass. Screens: runs, new run (folder path, role and provider assignment, vision and execution toggles, budget), progress, dossier viewer, index, run log, excluded files, settings. The UI calls `ReviewService`; it does not read the SQLite store or import the pipeline. If WebView2 or WebKit is missing, `--mode browser` serves on localhost and prints the URL. If the schedule slips, a single read-only page over `index.md` and a dossier is the fallback. The UI is not required for any CLI capability.
+
+Optional model reasoning is read from `reasoning/<paper_id>.json` and `reasoning/collection.json` in the published run directory and shown in a collapsed **Model reasoning (not evidence)** panel on the dossier page and a **Collection summary reasoning** panel on the run page. It is narration, not evidence: it does not enter the dossier, the JSON, the run log, validation, verdicts, confidence, or the recommendation. Runs without the artifact show “not available”, and nothing streams token by token.
 
 ### 12. Security and privacy
 

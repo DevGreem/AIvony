@@ -328,6 +328,34 @@ cost are read from the published files when present; a missing value stays “no
 available”. Per-paper progress is coarse by design: the result appears when
 `start()` returns. A separate index/failure screen is deferred.
 
+### Model reasoning
+
+Some providers return the model's reasoning text next to the answer, as
+`reasoning_content` first or `reasoning` second. Capture is optional and
+provider-dependent: a provider or model that does not return it leaves the UI at
+“not available”, and no text is invented. There is no token-by-token streaming;
+the reasoning appears with the rest of the per-paper results when a finished run
+is refreshed.
+
+The dossier page shows it in a collapsed **Model reasoning (not evidence)**
+panel with the role, model, reasoning tokens, a truncation marker, and the text
+in an escaped code block that can be selected and copied. The run page shows the
+summarizer's text in a **Collection summary reasoning** panel with the same
+treatment.
+
+Reasoning is stored only when the text is non-empty: `reasoning/<paper_id>.json`
+per paper and `reasoning/collection.json` for the collection summary, under the
+run directory. Resume keeps the files. Each call is capped at 64,000 characters
+and marked `[reasoning truncated]`; an artifact is capped at 1,000,000
+characters, after which no more calls are added and the artifact is marked
+truncated. Writes are atomic and best-effort, so a write failure does not fail
+the run.
+
+Reasoning is the model's narration, not evidence. It does not enter the dossier,
+the dossier JSON, the run log, validation, verdicts, confidence, or the
+recommendation, and the UI reads it only from the published run directory. The
+text is always escaped and rendered as plain text.
+
 ### Settings
 
 The header links to `/settings`, which edits the effective configuration used by
