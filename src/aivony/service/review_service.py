@@ -495,6 +495,7 @@ class ReviewService:
         vision_enabled: bool | None = None,
         resolve_enabled: bool | None = None,
         resource_resolver: Resolver | None = None,
+        no_cache: bool = False,
     ) -> None:
         self._config: AppConfig = config
         self._mock: bool = mock
@@ -525,6 +526,9 @@ class ReviewService:
         # ``None`` keeps a resumed run's recorded choice; a new run defaults off.
         self._resolve_requested: bool | None = resolve_enabled
         self._resource_resolver: Resolver | None = resource_resolver
+        # A bypass is only meaningful for the real gateway; the mock client
+        # never uses the cache, but the flag is still forwarded for symmetry.
+        self._no_cache: bool = no_cache
 
     def start(
         self,
@@ -1057,6 +1061,7 @@ class ReviewService:
             mock=self._mock,
             responses_path=self._mock_path if self._mock else None,
             call_sink=recorder,
+            use_cache=not self._no_cache,
         )
 
     def _review_paper(

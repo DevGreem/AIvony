@@ -67,6 +67,7 @@ class FakeFactory:
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        no_cache: bool = False,
     ) -> FakeService:
         self.calls.append(
             {
@@ -75,6 +76,7 @@ class FakeFactory:
                 "manifest": manifest,
                 "out": out,
                 "debug": debug,
+                "no_cache": no_cache,
             }
         )
         return self.service
@@ -198,6 +200,7 @@ def _result(
     *,
     exit_code: int = 0,
     errors: list[str] | None = None,
+    cache_hits: int = 0,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -206,6 +209,7 @@ def _result(
         papers=papers,
         exit_code=exit_code,
         errors=[] if errors is None else errors,
+        cache_hits=cache_hits,
     )
 
 
@@ -289,6 +293,104 @@ def test_new_run_flow_and_escaped_dossier(
     assert factory.calls
     assert factory.calls[0]["mock"] is True
     assert (out / "paper" / "dossier.md").read_text(encoding="utf-8") == before
+
+
+def test_new_run_cache_switch_defaults_on_and_forwards_the_bypass(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            await user.should_see("Use response cache")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open dossier", retries=80)
+
+            await user.open("/new-run")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-use-cache").click()
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open dossier", retries=80)
+
+    asyncio.run(scenario())
+
+    assert [call["no_cache"] for call in factory.calls] == [False, True]
+
+
+def test_run_page_shows_the_recorded_cache_hits(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    cached = _result(out, [_paper("paper", dossier_paths=dossier)], cache_hits=2)
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(cached))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("cache hits: 2")
+            await user.should_see("no model call")
+
+    asyncio.run(scenario())
+
+    second = state.create(
+        folder=str(tmp_path / "fresh"),
+        options=RunOptions(use_cache=False),
+        out_dir=str(out),
+    )
+    second.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+
+    async def fresh_scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{second.ui_id}")
+            await user.should_see("no cache hits")
+
+    asyncio.run(fresh_scenario())
+
+
+def test_history_run_reports_cache_hits_as_unknown(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "previous-run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)], cache_hits=2)
+    entry = _history_entry(out)
+    history = FakeHistory(entries=[entry], results={str(out): result})
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+    session = state.register_history(entry)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("cache hits: unknown (previous run)", retries=40)
+            await user.should_not_see("cache hits: 2")
+
+    asyncio.run(scenario())
 
 
 def test_empty_folder_shows_a_form_error(

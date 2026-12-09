@@ -692,6 +692,22 @@ model, prompt hash, schema version, and temperature; they never contain the
 prompt or a key. A corrupt entry is treated as a miss and replaced. Cache hits
 are recorded with `cache_hit=true`, zero provider cost, and no network request.
 
+A run can bypass that cache explicitly. `review --no-cache` builds the real
+client with the cache disabled, and the UI New run form offers a **Use response
+cache** switch, on by default, that does the same when turned off. A bypassed
+run does not create, read, or write `<data_root>/cache/responses/`: every
+request reaches the provider. The rate limiter, the budget, and the deadline
+still apply. `--resume --no-cache` keeps the resume semantics: papers already
+published as `ok` are skipped, and the pending papers are re-evaluated without
+reading the cache.
+
+The CLI prints `cache hits: N` after every run, and the run page shows the same
+count (or "no cache hits"; a previous run loaded from history shows
+`unknown` because its published files do not record the count). A hit replays a
+recorded response, makes no model call, and spends no tokens, so a run can
+finish in under a second and still be correct. Use `--no-cache` when a fresh
+provider call is needed.
+
 `--resume <run-dir>` reuses the existing `run.sqlite` and output directory. It
 validates the run ID, takes the lock, skips papers whose stored
 `validation_status` is `ok` and whose dossier still exists, retries failed
@@ -718,6 +734,9 @@ an exhausted quota before a run spends anything.
 ```bash
 # Too large for the configured reviewer: publish an honest partial record.
 uv run aivony review examples/mini_paper --on-too-long stop --out "$OUT"
+
+# Force a fresh provider call: no cache read, no cache write.
+uv run aivony review examples/mini_paper --no-cache --out "$OUT"
 
 # Stop after one request, then continue the same run later.
 uv run aivony review examples/mini_paper --out "$OUT" --max-requests 1

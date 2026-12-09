@@ -116,6 +116,83 @@ def test_cache_miss_then_hit_makes_one_provider_request(
     assert '"messages"' not in raw
 
 
+def test_no_cache_client_calls_the_provider_every_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    calls: list[object] = []
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            call_sink=lambda call: calls.append(call),
+            http_client=http_client,
+            use_cache=False,
+        )
+        first = client.complete(Role.REVIEWER, _request())
+        second = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 2
+    assert first.call.cache_hit is False
+    assert second.call.cache_hit is False
+    assert len(calls) == 2
+    # The bypass must not create the cache directory under the data root.
+    assert not (tmp_path / "cache").exists()
+
+
+def test_no_cache_client_ignores_an_injected_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    cache = ResponseCache(tmp_path / "cache")
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            http_client=http_client,
+            cache=cache,
+            use_cache=False,
+        )
+        _ = client.complete(Role.REVIEWER, _request())
+        _ = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 2
+    assert not cache.root.exists()
+
+
+def test_default_client_auto_creates_the_cache_under_the_data_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(_config(tmp_path), http_client=http_client)
+        _ = client.complete(Role.REVIEWER, _request())
+        second = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 1
+    assert second.call.cache_hit is True
+    assert len(list((tmp_path / "cache" / "responses").glob("*.json"))) == 1
+
+
 def test_corrupt_cache_entry_is_a_miss_and_is_replaced(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
