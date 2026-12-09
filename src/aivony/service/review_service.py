@@ -168,6 +168,7 @@ from .preflight import (
     summarizer_configured,
     vision_role_configured,
 )
+from .reasoning import ReasoningRecorder
 
 _EXECUTION_CONSENT_DISABLED = "disabled"
 _EXECUTION_CONSENT_ALLOWED = "allowed"
@@ -714,7 +715,8 @@ class ReviewService:
             assert paths is not None
             budget = _RunBudget(budget_config, self._config)
             recorder = CallRecorder(repository, paths.run_id, debug_log)
-            client = _BudgetedClient(self._client(recorder), budget)
+            reasoning = ReasoningRecorder(self._client(recorder), paths.out_dir, paths.run_id)
+            client = _BudgetedClient(reasoning, budget)
             dossiers: list[DossierRecord] = []
             processed: set[str] = set()
             stop_detail: str | None = None
@@ -739,6 +741,7 @@ class ReviewService:
                     stop_detail = budget.detail(reason)
                     break
                 recorder.begin_paper(paper.paper_id)
+                reasoning.begin_paper(paper.paper_id)
                 try:
                     result, error, dossier = self._review_paper(
                         repository,
@@ -802,6 +805,7 @@ class ReviewService:
                     {"reason": stop_reason, "detail": stop_detail},
                 )
             recorder.begin_run_scope()
+            reasoning.begin_run_scope()
             artifacts = self._publish_collection_artifacts(
                 repository,
                 paths,
