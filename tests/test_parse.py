@@ -274,6 +274,15 @@ def test_read_text_docs(tmp_path: Path) -> None:
     assert rd_result.text.startswith("\\name{toy}")
 
 
+def test_read_text_doc_normalizes_crlf(tmp_path: Path) -> None:
+    description = tmp_path / "DESCRIPTION"
+    description.write_bytes(b"Package: toy\r\nVersion: 0.1\r\n")
+
+    result = read_text_doc(description)
+
+    assert result.text == "Package: toy\nVersion: 0.1\n"
+
+
 def test_unsupported_file_returns_a_reason(tmp_path: Path) -> None:
     path = tmp_path / "archive.zip"
     path.write_bytes(b"not really a zip")

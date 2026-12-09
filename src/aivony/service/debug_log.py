@@ -42,7 +42,7 @@ class DebugLog:
             "data": payload,
         }
         self._events.append(record)
-        with self._path.open("a", encoding="utf-8") as handle:
+        with self._path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str))
             handle.write("\n")
             handle.flush()
@@ -55,7 +55,7 @@ class DebugLog:
             ensure_ascii=False,
             default=str,
         )
-        self._json_path.write_text(payload + "\n", encoding="utf-8")
+        self._json_path.write_text(payload + "\n", encoding="utf-8", newline="\n")
 
 
 __all__ = ["DebugLog"]
