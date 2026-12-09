@@ -19,6 +19,7 @@ from .preflight import (
     doctor,
     plan,
 )
+from .release_held import ReleaseHeldService, ReleaseResult
 from .review_service import PaperResult, ReviewService, RunResult
 
 __all__ = [
@@ -31,6 +32,8 @@ __all__ = [
     "PlanPaper",
     "PlanReport",
     "PreflightError",
+    "ReleaseHeldService",
+    "ReleaseResult",
     "ReviewService",
     "RunResult",
     "ValidationFailure",

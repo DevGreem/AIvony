@@ -617,3 +617,90 @@ def test_visible_hash_is_stable_and_changes_for_a_clean_variant() -> None:
     changed = classify_pages(replace(parsed, pages=updated_pages, spans=updated_spans))
 
     assert changed.visible_hash != first.visible_hash
+
+
+def test_classify_pages_records_a_held_span_with_its_id() -> None:
+    page_text = "Abstract\nA visible page header.\n"
+    span_text = "Corrections\nThe following correction is ambiguous."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, span_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed)
+
+    assert [span.span_id for span in manifests.visible_spans] == ["S1"]
+    assert len(manifests.held) == 1
+    held = manifests.held[0]
+    assert held.held_id == "H1"
+    assert held.span_id == "S2"
+    assert held.page == 1
+    assert held.reason == "ambiguous_header"
+    assert any(
+        item.kind == "span" and item.span_id == "S2" and item.reason == "ambiguous_header"
+        for item in manifests.excluded_files
+    )
+
+
+def test_release_override_makes_a_held_page_visible() -> None:
+    text = "Corrections\nThe following correction is ambiguous.\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=text)],
+        spans=[_page_span("S1", file, 1, text)],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+    released = classify_pages(parsed, released_pages=frozenset({(file, 1)}))
+
+    assert held.held[0].held_id == "H1"
+    assert held.visible_spans == []
+    assert [span.span_id for span in released.visible_spans] == ["S1"]
+    assert released.held == []
+    assert released.visible_pages == [(file, 1)]
+    assert not any(item.kind == "page" for item in released.excluded_files)
+    assert released.visible_hash != held.visible_hash
+
+
+def test_release_override_makes_a_held_span_visible() -> None:
+    page_text = "Abstract\nA visible page header.\n"
+    span_text = "Corrections\nThe following correction is ambiguous."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, span_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+    released = classify_pages(parsed, released_spans=frozenset({"S2"}))
+
+    assert [record.span_id for record in held.held] == ["S2"]
+    assert [span.span_id for span in released.visible_spans] == ["S1", "S2"]
+    assert released.held == []
+    assert released.visible_hash != held.visible_hash
+
+
+def test_release_override_cannot_override_a_prohibited_page() -> None:
+    text = "Correction to: Synthetic Cohort Study\nBody text.\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=text)],
+        spans=[_page_span("S1", file, 1, text)],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed, released_pages=frozenset({(file, 1)}))
+
+    assert manifests.visible_spans == []
+    assert manifests.held == []
+    assert any(record.label == "correction" and record.page == 1 for record in manifests.quarantine)

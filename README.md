@@ -342,6 +342,45 @@ summarizer is unavailable. The run-log schema is committed at
 [`schemas/run_log.schema.json`](schemas/run_log.schema.json) and checked for
 drift.
 
+### Quarantine and held releases
+
+Prohibited material (corrections, errata, retractions, commentaries, peer
+reviews, replications, and published re-analyses) is quarantined and never
+enters the visible manifest. An ambiguous page or span is **held** instead:
+it stays out of the manifest until a person records an explicit release
+decision. Held records keep a deterministic ID (`H1`, `H2`, ...) and, for a
+held span, the span ID:
+
+```bash
+# See the held IDs and hashes recorded in the run events.
+uv run aivony release-held --run ~/.aivony/out/mini_paper-20260102-030405-ab12 --held H1 \
+  --actor reviewer --reason "checked the ambiguous correction header manually"
+
+# A held span can be released directly.
+uv run aivony release-held --run <run-dir> --span S7 --json
+```
+
+A release re-parses the paper from the input root recorded by the run,
+re-classifies the source with the release override, and refuses any label the
+deny overrides still prohibit. A held record is an ambiguity, not a permission:
+a correction, retraction, or commentary is never released. On success the run
+stores a new immutable `manifest_versions` row (the previous version stays
+reconstructible), re-reviews **only** the affected paper, and atomically
+replaces its dossier. The dossier metadata records the release actor, the held
+or span ID, and the old and new manifest hashes. A failed or invalid re-review
+keeps the previous dossier and active manifest. The command exits `0` on
+success, `2` for an unknown or refused release, `3` when the re-review fails,
+and `4` when the new dossier fails validation; `--json` writes one document.
+Runs created before manifest versions existed are legacy and must be reviewed
+again before a release.
+
+The gateway's `quarantine_texts` guard is armed during every run: the pipeline
+keeps the exact quarantined page or span bodies in memory and attaches them to
+every extractor, classifier, and reviewer request. The gateway refuses a
+request that contains one before any network call and records only the failure
+class and prompt hash. The bodies are never written to an event, the database,
+the debug log, or a dossier.
+
 ### Resilience: context, cache, resume, and budgets
 
 A paper can be too large for the reviewer provider's context even when the PDF
@@ -540,9 +579,6 @@ uv run aivony review examples/mini_paper --mock --no-checks
   quality, page citations, and table/figure IDs are keyed per file, so a
   supplement page 1 and the article page 1 do not collide. Locators always
   name the file, so a citation can point into a supplement table.
-- The gateway's `quarantine_texts` guard is defense in depth and is not armed by
-  the pipeline in this slice. The effective exclusion guarantee is the visible
-  span manifest plus the linter.
 - Rendered quotes are capped at 25 words; bounding boxes stay in JSON only.
   Instruction-like spans and warnings are reported in the dossier metadata and
   in the `## Safety flags` section.
