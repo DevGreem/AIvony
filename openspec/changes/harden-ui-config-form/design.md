@@ -80,17 +80,23 @@ intended provider id in a `role_values` shadow mapping:
   `refresh_state` suppresses that update while the option refresh coerces the
   widget to `None`.
 
-### D4. Debounced live validation in a stable slot
+### D4. Debounced live validation with one persistent timer
 
 Every widget except the role selects is wired to `schedule_live_validation`,
-which cancels the previous timer and creates a one-shot 300 ms timer; role
-selects refresh their warnings immediately and then use the same debounce. The
-timer is created inside a hidden, stable holder outside `form_holder`, because
-handlers run in the sender's slot and a provider card can be deleted. The panel
-shows either `The current form is valid.` or `Fix these before saving:` plus the
-problem list. `collect_document()` errors (`_ConfigFormError`) are shown as
-problems too. Rendering a fresh form runs one immediate validation. Warnings
-never disable widgets; Save keeps its existing store validation.
+which marks a `pending` flag and activates the single debounce timer; role
+selects refresh their warnings immediately and then do the same. The page
+creates exactly one recurring `ui.timer(0.3, on_live_tick, active=False)` in a
+hidden, stable holder outside `form_holder`, because handlers run in the
+sender's slot and a provider card can be deleted. The tick validates only when
+the flag is set, updates the panel, and deactivates itself; `schedule` and
+`cancel` never create or delete timer elements. A one-shot timer was the first
+implementation, but NiceGUI removes it from its parent after the run, so a later
+`delete()` on the stored reference raised `ValueError: list.remove(x): x not in
+list` on the next edit. The panel shows either `The current form is valid.` or
+`Fix these before saving:` plus the problem list. `collect_document()` errors
+(`_ConfigFormError`) are shown as problems too. Rendering a fresh form runs one
+immediate validation. Warnings never disable widgets; Save keeps its existing
+store validation.
 
 ### D5. Caps are maximums; execution policy is not consent
 
@@ -152,7 +158,7 @@ the header link), the CLI factory, and the `RunOptions` defaults.
 | --- | --- |
 | Live validation writes a temporary file for every check | 300 ms debounce; the temp file is private, short-lived, and never the resolved config path |
 | A stale role value could be lost when options are refreshed | `role_values` keeps it and Save/live validation report the unknown provider; a test asserts the value survives a removal |
-| The timer could be created in a deleted card slot | One-shot timers live in a hidden holder outside the form; provider removal calls the handler before deleting its card |
+| The timer could be created in a deleted card slot | One recurring timer lives in a hidden holder outside the form; `schedule`/`cancel` only toggle its flag and active state, and provider removal calls the handler before deleting its card |
 | A UI run could still block on `ask` through another path | The select has no ask option, `_ui_too_long_policy` maps unknown values to stop, and the factory test asserts the forwarded values |
 | The vision warning could drift from preflight | The predicate mirrors `vision_available` and the constant is documented as a copy; preflight remains authoritative |
 | `PaperView` gains a field | It has a default empty tuple, so any direct construction keeps working |

@@ -738,7 +738,8 @@ def _settings_body(config_store: ConfigStore) -> None:
 
     role_warnings: dict[str, Any] = {}
     role_values: dict[str, str] = {}
-    validation_timer: dict[str, Any] = {}
+    live_pending: dict[str, bool] = {"pending": False}
+    live_timer: Any = None
     refresh_state: dict[str, bool] = {"active": False}
 
     def current_provider_ids() -> list[str]:
@@ -779,13 +780,22 @@ def _settings_body(config_store: ConfigStore) -> None:
         refresh_role_warnings()
 
     def cancel_live_validation() -> None:
-        """Cancel a pending debounced validation run, if any."""
-        timer = validation_timer.pop("timer", None)
-        if timer is not None:
-            timer.delete()
+        """Drop a pending check without deleting the shared timer.
+
+        NiceGUI removes a one-shot timer element by itself after it runs, so
+        calling ``delete()`` on a stored reference raises ``ValueError``. The
+        page keeps one recurring timer for its whole lifetime and only toggles
+        its active flag and pending marker.
+        """
+        live_pending["pending"] = False
+        if live_timer is not None:
+            live_timer.deactivate()
 
     def run_live_validation() -> None:
         """Validate the current form through the injected store, without writing."""
+        live_pending["pending"] = False
+        if live_timer is not None:
+            live_timer.deactivate()
         live_issues.clear()
         try:
             problems = config_store.validate_document(collect_document())
@@ -803,13 +813,21 @@ def _settings_body(config_store: ConfigStore) -> None:
             for problem in problems:
                 ui.label(problem).classes("text-sm text-negative whitespace-pre-wrap")
 
+    def on_live_tick() -> None:
+        """Run one scheduled validation, or idle until the next edit."""
+        if live_pending["pending"]:
+            run_live_validation()
+        elif live_timer is not None:
+            live_timer.deactivate()
+
     def schedule_live_validation() -> None:
-        """Validate shortly after the last edit, so typing does not spawn a check per key."""
-        cancel_live_validation()
-        # The timer must live outside the form: it is created from handlers of
-        # widgets that a re-render or a provider removal can delete.
-        with timer_holder:
-            validation_timer["timer"] = ui.timer(0.3, run_live_validation, once=True)
+        """Mark the form dirty and let the shared timer validate after a pause."""
+        live_pending["pending"] = True
+        if live_timer is not None:
+            # Reactivate the persistent timer; never create or delete one per
+            # keystroke, because NiceGUI manages timer element lifetimes.
+            live_timer.deactivate()
+            live_timer.activate()
 
     def on_provider_change() -> None:
         """Refresh the dependent role options before scheduling the live check."""
@@ -1253,6 +1271,11 @@ def _settings_body(config_store: ConfigStore) -> None:
         auto_upload=True,
     ).props("accept=.toml").classes("w-full").mark("ui-config-import")
 
+    # One recurring timer per Settings page. It lives in the stable holder and
+    # is only activated or deactivated; NiceGUI owns its element lifetime, so
+    # no handler ever deletes it.
+    with timer_holder:
+        live_timer = ui.timer(0.3, on_live_tick, active=False)
     render_form()
 
 
