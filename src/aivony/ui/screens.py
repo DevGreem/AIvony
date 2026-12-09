@@ -13,12 +13,17 @@ from typing import TYPE_CHECKING, Any
 
 from .state import (
     Artifact,
+    ConfigField,
+    ConfigProviderView,
+    ConfigRoleView,
+    ConfigStore,
     ErrorView,
     PaperView,
     RunOptions,
     RunSession,
     RunView,
     UiState,
+    build_config_summary,
     build_run_view,
     escape_markdown,
 )
@@ -47,11 +52,18 @@ _STATUS_COLORS: dict[str, str] = {
 }
 
 
-def build_pages(*, factory: ServiceFactory, state: UiState) -> None:
+def build_pages(
+    *,
+    factory: ServiceFactory,
+    state: UiState,
+    config_store: ConfigStore | None = None,
+) -> None:
     """Register every page on the global NiceGUI app.
 
     Called once before the server starts. Page functions close over ``factory``
-    and ``state``; no page reads the service store.
+    and ``state``; no page reads the service store. ``config_store`` is the
+    injected Settings backend; when it is ``None`` the Settings page renders an
+    unavailable state and every other page keeps working.
     """
 
     @ui.page("/")
@@ -224,6 +236,29 @@ def build_pages(*, factory: ServiceFactory, state: UiState) -> None:
                     ui.label(f"Path: {paper.validation.path}").classes("text-xs break-all")
                     ui.code(paper.validation.text or "", language="json").classes("w-full")
 
+    @ui.page("/settings")
+    def settings_page() -> None:
+        """Edit, validate, save, import, export, and reset the configuration."""
+        _header()
+        with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
+            ui.label("Settings").classes("text-2xl font-bold")
+            ui.label(
+                "Edit the effective TOML configuration. Provider keys are environment "
+                "variables: this screen shows the api_key_env name only, never a value."
+            ).classes("text-sm text-grey-7 whitespace-pre-wrap")
+            if config_store is None:
+                with ui.card().classes("w-full"):
+                    ui.label("settings backend not available").classes(
+                        "text-lg font-semibold"
+                    ).mark("ui-config-unavailable")
+                    ui.label(
+                        "The server was started without a configuration store. The other "
+                        "screens keep working; restart it with the service backend to edit "
+                        "the configuration."
+                    ).classes("text-sm text-grey-7 whitespace-pre-wrap")
+                return
+            _settings_body(config_store)
+
 
 async def _execute_run(
     *,
@@ -241,6 +276,224 @@ async def _execute_run(
     session.finish(view)
 
 
+def _settings_body(config_store: ConfigStore) -> None:
+    """Render the editable configuration document and its safe preview."""
+    load_error: ErrorView | None = None
+    try:
+        initial_text = config_store.load_text()
+    except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
+        initial_text = ""
+        load_error = ErrorView.from_exception(error)
+
+    with ui.card().classes("w-full"):
+        ui.label("Configuration file").classes("text-lg font-semibold")
+        ui.label(config_store.path()).classes("text-xs break-all").mark("ui-config-path")
+        ui.label(
+            "Resolved by the CLI: AIVONY_CONFIG, then ~/.aivony/config.toml. The parent "
+            "directory is created with mode 0700; the file and backups use 0600."
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+    if load_error is not None:
+        _error_card(load_error, title="Configuration not loaded")
+
+    with ui.card().classes("w-full"):
+        ui.label("Document (TOML)").classes("text-lg font-semibold")
+        editor = (
+            ui.textarea("Configuration", value=initial_text)
+            .classes("w-full font-mono")
+            .props("rows=20")
+        )
+        editor.mark("ui-config-editor")
+        ui.label(
+            "Save validates with the same loader as the CLI. Invalid input changes "
+            "nothing; a reset copies the current file to a timestamped backup first."
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+
+    with ui.card().classes("w-full"):
+        ui.label("Preview (read-only)").classes("text-lg font-semibold")
+        ui.label(
+            "Values are read from the document above. Missing values are shown as not "
+            "set and fall back to the service defaults; the provider key is only the "
+            "environment variable name."
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+        preview = ui.column().classes("w-full gap-1").mark("ui-config-preview")
+
+    status = ui.label("").classes("text-sm whitespace-pre-wrap").mark("ui-config-status")
+    error_box = ui.column().classes("w-full").mark("ui-config-error")
+
+    def refresh_preview() -> None:
+        """Re-render the summary from the current editor text."""
+        _render_config_preview(preview, editor.value or "")
+
+    editor.on_value_change(refresh_preview)
+
+    def clear_messages() -> None:
+        """Clear the previous success or error before a new action."""
+        status.set_text("")
+        error_box.clear()
+
+    def show_error(error: BaseException) -> None:
+        """Render problem, cause, and fix without a traceback or a key."""
+        error_box.clear()
+        with error_box:
+            _error_card(ErrorView.from_exception(error), title="Configuration error")
+
+    def save() -> None:
+        """Validate and write the editor text through the injected store."""
+        clear_messages()
+        try:
+            config_store.save_text(editor.value or "")
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        refresh_preview()
+        status.set_text("saved; the next run uses this configuration")
+
+    def validate() -> None:
+        """Validate the text without writing anything."""
+        clear_messages()
+        try:
+            config_store.export_text(editor.value or "")
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        refresh_preview()
+        status.set_text("valid")
+
+    def export() -> None:
+        """Download the canonical TOML for the current editor text."""
+        clear_messages()
+        try:
+            canonical = config_store.export_text(editor.value or "")
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        ui.download(
+            canonical.encode("utf-8"),
+            filename="config.toml",
+            media_type="text/plain",
+        )
+        status.set_text("exported; the downloaded document contains no key values")
+
+    def load_example() -> None:
+        """Fill the editor with the shipped example without writing it."""
+        clear_messages()
+        try:
+            example = config_store.example_text()
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        editor.set_value(example)
+        refresh_preview()
+        status.set_text("example loaded into the editor; nothing was written")
+
+    def confirm_reset() -> None:
+        """Back up and replace the file after confirmation, then refresh the editor."""
+        reset_dialog.close()
+        clear_messages()
+        try:
+            new_text = config_store.reset()
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        editor.set_value(new_text)
+        refresh_preview()
+        status.set_text(
+            "reset; the previous file was backed up as a timestamped sibling and the "
+            "example is now active"
+        )
+
+    async def import_upload(event: Any) -> None:
+        """Validate and save the uploaded TOML, then show it in the editor."""
+        clear_messages()
+        try:
+            text = await event.file.text()
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        try:
+            config_store.import_text(text)
+        except Exception as error:  # noqa: BLE001 - render problem/cause/fix
+            show_error(error)
+            return
+        editor.set_value(text)
+        refresh_preview()
+        status.set_text("imported; the next run uses this configuration")
+
+    with ui.dialog() as reset_dialog, ui.card():
+        ui.label("Reset the configuration?").classes("text-lg font-semibold")
+        ui.label(
+            "The current file is copied to a timestamped backup next to it "
+            "(config.toml.bak-<UTC timestamp>), then the shipped example is restored."
+        ).classes("text-sm whitespace-pre-wrap")
+        with ui.row().classes("items-center gap-2"):
+            ui.button("Cancel", on_click=reset_dialog.close)
+            ui.button("Reset configuration", on_click=confirm_reset).mark("ui-config-reset-confirm")
+
+    with ui.row().classes("items-center gap-2 flex-wrap"):
+        ui.button("Save", on_click=save).mark("ui-config-save")
+        ui.button("Validate", on_click=validate).mark("ui-config-validate")
+        ui.button("Export", on_click=export).mark("ui-config-export")
+        ui.button("Load example", on_click=load_example).mark("ui-config-example")
+        ui.button("Reset", on_click=reset_dialog.open).mark("ui-config-reset")
+    ui.upload(
+        label="Import a .toml configuration",
+        on_upload=import_upload,
+        auto_upload=True,
+    ).props("accept=.toml").classes("w-full").mark("ui-config-import")
+
+    refresh_preview()
+
+
+def _render_config_preview(container: Any, text: str) -> None:
+    """Render the parsed document, or an explicit unavailable state."""
+    container.clear()
+    summary = build_config_summary(text)
+    with container:
+        if summary is None:
+            ui.label("preview unavailable: the document is not valid TOML").classes("text-orange-8")
+            return
+        ui.label("Providers").classes("font-semibold")
+        if not summary.providers:
+            ui.label("none configured").classes("text-xs text-grey-7")
+        for provider in summary.providers:
+            _preview_provider(provider)
+        ui.label("Roles").classes("font-semibold mt-2")
+        if not summary.roles:
+            ui.label("none configured").classes("text-xs text-grey-7")
+        for role in summary.roles:
+            _preview_role(role)
+        _preview_fields("Caps", summary.caps)
+        _preview_fields("Budget", summary.budget)
+        _preview_fields("Roots", summary.roots)
+        _preview_fields("Toggles", summary.toggles)
+
+
+def _preview_provider(provider: ConfigProviderView) -> None:
+    """Render one provider without any key value."""
+    with ui.card().classes("w-full"):
+        ui.label(f"{provider.provider_id} ({provider.tier})").classes("font-semibold break-all")
+        ui.label(f"base_url: {provider.base_url}").classes("text-xs break-all")
+        ui.label(f"api_key_env: {provider.api_key_env}").classes("text-xs break-all")
+        if provider.supports:
+            ui.label(f"supports: {', '.join(provider.supports)}").classes("text-xs")
+        ui.label(f"max_context: {provider.max_context}").classes("text-xs")
+        if provider.max_output_tokens != "not set":
+            ui.label(f"max_output_tokens: {provider.max_output_tokens}").classes("text-xs")
+
+
+def _preview_role(role: ConfigRoleView) -> None:
+    """Render one role assignment."""
+    model = role.model or "provider default model"
+    ui.label(f"{role.role}: {role.provider_id} / {model}").classes("text-sm break-all")
+
+
+def _preview_fields(title: str, fields: tuple[ConfigField, ...]) -> None:
+    """Render one labeled group from the parsed document."""
+    ui.label(title).classes("font-semibold mt-2")
+    for item in fields:
+        ui.label(f"{item.label}: {item.value}").classes("text-sm break-all")
+
+
 def _header() -> None:
     """Render the shared header; each page renders its own content column."""
     with ui.header(elevated=True).classes(
@@ -252,6 +505,9 @@ def _header() -> None:
         with ui.row().classes("items-center gap-4"):
             ui.link("Runs", "/").classes("text-white no-underline")
             ui.link("New run", "/new-run").classes("text-white no-underline")
+            ui.link("Settings", "/settings").classes("text-white no-underline").mark(
+                "ui-settings-link"
+            )
 
 
 def _run_row(session: RunSession) -> None:
@@ -402,10 +658,10 @@ def _markdown_artifact(title: str, artifact: Artifact) -> None:
         ui.label(artifact.note).classes("text-xs text-grey-7")
 
 
-def _error_card(error: ErrorView) -> None:
+def _error_card(error: ErrorView, *, title: str = "Run failed") -> None:
     """Render problem, cause, and fix without a traceback or paper text."""
     with ui.card().classes("w-full border-l-4 border-red"):
-        ui.label("Run failed").classes("text-lg font-semibold")
+        ui.label(title).classes("text-lg font-semibold")
         ui.label(f"Problem: {error.problem}").classes("whitespace-pre-wrap")
         if error.cause:
             ui.label(f"Cause: {error.cause}").classes("whitespace-pre-wrap")

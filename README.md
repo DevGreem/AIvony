@@ -239,8 +239,34 @@ the raw `dossier.json` is collapsible and read-only. The UI calls
 Features the UI does not read yet are shown as “not available” instead of a
 fabricated value: the collection index and summary, `run_log.json`, checks,
 per-run cost, and vision. Per-paper progress is coarse by design: the result
-appears when `start()` returns. A separate index/failure/settings screen is
-deferred.
+appears when `start()` returns. A separate index/failure screen is deferred.
+
+### Settings
+
+The header links to `/settings`, which edits the effective TOML configuration
+used by the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
+`~/.aivony/config.toml`), an editable TOML document, and a read-only preview of
+providers, roles, caps, budget, roots, and toggles. It never displays a key
+value: a provider exposes only its `api_key_env` environment-variable name.
+
+- **Save** validates with the same loader and validator as the CLI and writes
+  atomically. An invalid document changes nothing and reports problem, cause,
+  and fix.
+- **Validate** runs the same check without writing.
+- **Import** reads an uploaded `.toml`, validates it, saves it, and updates the
+  editor.
+- **Export** downloads the canonical TOML as `config.toml`. It does not read the
+  environment, so it cannot leak a key.
+- **Reset** asks for confirmation, copies the current file to
+  `config.toml.bak-<UTC timestamp>`, and restores the shipped example.
+- **Load example** fills the editor with `config.example.toml` without writing.
+
+The parent directory is created with mode `0700`; the file and any backup use
+`0600`. `aivony ui` reloads the configuration for each new run, so a save,
+import, or reset takes effect on the next run without restarting the server.
+The Settings page is served under the same localhost token and `Host` checks as
+every other page. When the configuration backend is not injected, the page
+shows “settings backend not available” and the other screens keep working.
 
 The core install and every CLI command work without the extra; `aivony ui`
 exits with code 2 and an install hint when NiceGUI is missing. To try the
@@ -730,8 +756,8 @@ uv run aivony review examples/mini_paper --mock --no-checks
 
 - No `inspect` command. The optional browser UI (`aivony ui`) is local-only and
   read-mostly; the optional `aivony desktop` command wraps that same UI in a
-  native window instead of implementing a second one. A separate
-  index/failure/settings screen is not implemented yet.
+  native window instead of implementing a second one. A separate index/failure
+  screen is not implemented yet.
 - No inspector/resolver loop and no vision by default: figures are cited by
   caption only unless the run passes `--vision`; figure-body claims otherwise
   become `Cannot be assessed` with `vision_disabled`.
