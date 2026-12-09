@@ -965,6 +965,82 @@ def test_lint_accepts_failed_system_record() -> None:
     assert report.ok
 
 
+def test_lint_accepts_a_too_long_stop_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results", "Discussion"],
+        metadata={"too_long": {"policy": "stop"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_lint_accepts_a_summarized_too_long_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results"],
+        summary=(
+            "The paper exceeded the provider context limit; only the deterministic "
+            "extract was reviewed."
+        ),
+        recommendation=Recommendation(
+            decision=RecommendationDecision.MAJOR_REVISION,
+            confidence=Confidence.MEDIUM,
+            rationale="The review covers only the deterministic extract.",
+            basis_refs=[],
+        ),
+        metadata={"too_long": {"policy": "summarize"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_lint_rejects_a_too_long_record_without_missing_sections() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        metadata={"too_long": {"policy": "stop"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert any(finding.rule == "too_long" for finding in report.findings)
+
+
+def test_lint_rejects_high_confidence_on_a_too_long_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results"],
+        summary="Only the deterministic extract was reviewed.",
+        recommendation=Recommendation(
+            decision=RecommendationDecision.MAJOR_REVISION,
+            confidence=Confidence.HIGH,
+            rationale="The extract supports the decision.",
+            basis_refs=[],
+        ),
+        metadata={"too_long": {"policy": "summarize"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert any(finding.rule == "too_long" for finding in report.findings)
+
+
 def test_write_validation_creates_json(tmp_path: Path) -> None:
     record = _clean_record().model_copy(update={"schema_version": "2"})
     report = lint(record, _clean_resolver(), RUN_ID)

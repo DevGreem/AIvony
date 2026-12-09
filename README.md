@@ -54,12 +54,14 @@ uv run aivony review examples/mini_paper --mock
   `~/.aivony/out/mini_paper-20261208-153012-a1b2/`). `out_root` comes from the
   configuration, then `AIVONY_OUT`, then `~/.aivony/out`.
 
-> The output directory must be **new or empty**; this slice has no `--resume`.
-> Remove a previous run directory before repeating the command. A path inside
-> the git root is refused unless `--allow-in-repo` is passed, including the
-> default when `out_root` points inside the repo: pass an `--out` outside it or
-> use `--allow-in-repo`. The service also refuses to reuse a run ID whose
-> database already exists under the data root.
+> A **new** run needs an output directory that is new or empty. To continue an
+> interrupted, partial, or budget-stopped run, pass `--resume <run-dir>`; the
+> service reopens the existing database, takes the lock, skips papers already
+> published lint-clean, retries failed papers, and continues missing ones.
+> A path inside the git root is refused unless `--allow-in-repo` is passed,
+> including the default when `out_root` points inside the repo: pass an `--out`
+> outside it or use `--allow-in-repo`. Without `--resume`, the service also
+> refuses to reuse a run ID whose database already exists under the data root.
 
 The committed result of the mock run is
 [`examples/expected_out/mini_paper/dossier.md`](examples/expected_out/mini_paper/dossier.md)
@@ -234,8 +236,10 @@ Each attempt records two independent numbers:
 - `null` means unavailable, never zero. A measured `0.0` is reserved for a free
   tier, a cache hit, or usage that consumed no billable tokens.
 - A cached response records zero provider cost and sets `cache_hit` in the call
-  record. This slice does not ship a local response cache yet, so the column is
-  ready for it but no run currently hits it.
+  record. The real client caches one JSON entry per provider, model, prompt
+  hash, schema version, and temperature under
+  `<data_root>/cache/responses/`; a hit makes no provider request. The mock
+  client never uses the cache.
 
 `plan` estimates paid-equivalent cost from the same table. It assumes three
 calls per paper, splits the parsed-token estimate across the required roles,
@@ -283,6 +287,8 @@ Names only; see [`.env.example`](.env.example).
 
 ```text
 <data-root>/runs/<run_id>/run.sqlite     # run manifest, spans, claims, calls, events
+<data-root>/cache/responses/*.json       # content-addressed provider responses
+<data-root>/rate_limits/*.json           # persisted daily request/token counters
 <run-dir>/
   <paper_id>/
     dossier.md
@@ -335,6 +341,65 @@ service publishes deterministic prose and records
 summarizer is unavailable. The run-log schema is committed at
 [`schemas/run_log.schema.json`](schemas/run_log.schema.json) and checked for
 drift.
+
+### Resilience: context, cache, resume, and budgets
+
+A paper can be too large for the reviewer provider's context even when the PDF
+is small. Before the reviewer call, the service estimates the assembled request
+plus an output reserve against `provider.max_context` and
+`too_long_threshold` (90% by default). When the request exceeds that threshold,
+`--on-too-long` selects the behavior:
+
+- `ask` (the default only on an interactive stdin) prompts once per paper;
+  without a TTY the effective default is `stop`.
+- `stop` publishes a valid `too_long` system record. It lists
+  `sections_not_assessed` and carries no claims, verdicts, or recommendation for
+  the sections it did not read; the other papers continue and the run exits `3`.
+- `summarize` sends only a deterministic extract (abstract, headings, table
+  captions, and figure captions) to the reviewer. The record still has
+  `status=too_long`, keeps the missing sections explicit, and caps the
+  recommendation confidence at `medium`. It also exits `3`.
+
+The effective too-long policy is recorded in the run manifest and in the CLI
+output.
+
+Every successful real-provider response is cached under
+`<data_root>/cache/responses/`. Entries are atomic JSON files keyed by provider,
+model, prompt hash, schema version, and temperature; they never contain the
+prompt or a key. A corrupt entry is treated as a miss and replaced. Cache hits
+are recorded with `cache_hit=true`, zero provider cost, and no network request.
+
+`--resume <run-dir>` reuses the existing `run.sqlite` and output directory. It
+validates the run ID, takes the lock, skips papers whose stored
+`validation_status` is `ok` and whose dossier still exists, retries failed
+papers, and continues missing ones. It publishes each paper at most once, and
+regenerates `index.md`, `collection_summary.md`, and `run_log.json` at the end.
+Without `--resume`, a non-empty output directory or an existing run database is
+still refused.
+
+`--max-requests`, `--budget-usd`, and `[budget].deadline_seconds` stop the run
+before starting work that would exceed them. A stop writes the completed
+results, records `stopped_by_budget` or `stopped_by_deadline` in the run store
+and result, prints the resume command to **stderr** (stdout stays one JSON
+document with `--json`), and exits `3`. A paid call whose price is unknown is
+not assumed to cost zero: with a configured budget the run stops and reports the
+uncertainty instead of starting it.
+
+Provider limits are optional per `[[providers]]` entry: `rpm`, `tpm`, and `rpd`.
+The gateway uses a token bucket for RPM/TPM, persists the daily RPD counter under
+`<data_root>/rate_limits/`, honors `Retry-After`, adds jitter, and caps retries.
+Without configured limits the gateway makes the same calls as before. `plan`
+warns when its estimate does not fit the remaining quota, and `doctor` reports
+an exhausted quota before a run spends anything.
+
+```bash
+# Too large for the configured reviewer: publish an honest partial record.
+uv run aivony review examples/mini_paper --on-too-long stop --out "$OUT"
+
+# Stop after one request, then continue the same run later.
+uv run aivony review examples/mini_paper --out "$OUT" --max-requests 1
+uv run aivony review examples/mini_paper --resume "$OUT"
+```
 
 ### Debug
 
@@ -447,8 +512,8 @@ uv run aivony review examples/mini_paper --mock --no-checks
 | Code | Meaning |
 | --- | --- |
 | `0` | Every paper produced a lint-clean dossier |
-| `2` | Configuration, key, preflight, or output-directory error |
-| `3` | At least one paper failed the pipeline or has no dossier |
+| `2` | Configuration, key, preflight, resume, or output-directory error |
+| `3` | A paper failed, is too long, or the run stopped on budget/deadline |
 | `4` | A dossier failed validation |
 
 ## Limitations of this slice
@@ -465,7 +530,8 @@ uv run aivony review examples/mini_paper --mock --no-checks
   Deterministic checks run on visible CSV/workbook data without executing
   anything; a claim that can only be checked by running a script records
   `execution_disabled`, never a fabricated check.
-- Each paper is reviewed independently; a run directory is not resumable.
+- Each paper is reviewed independently. A partial run can be continued with
+  `--resume <run-dir>`; the run database is the only checkpoint.
 - The mock path needs no key. Reviewing a paper from the local collection, kept
   outside the repository, requires a configured provider and its key; without
   it the run reports the missing variable and does not fabricate a dossier.

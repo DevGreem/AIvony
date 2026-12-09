@@ -22,6 +22,7 @@ from aivony.types import AppConfig, LLMRequest, LLMResponse, Role
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _KEY_VAR = "AIVONY_CLI_TEST_KEY"
+_REAL_REVIEW_SERVICE = main_module.ReviewService
 
 
 class _FailingLLM:
@@ -63,7 +64,12 @@ class _InvalidRecommendationLLM:
         )
 
 
-def _write_config(tmp_path: Path, *, with_provider: bool = False) -> Path:
+def _write_config(
+    tmp_path: Path,
+    *,
+    with_provider: bool = False,
+    max_context: int = 8192,
+) -> Path:
     """Write an isolated configuration and return its path."""
     data_root = (tmp_path / "data").as_posix()
     out_root = (tmp_path / "out").as_posix()
@@ -76,7 +82,7 @@ def _write_config(tmp_path: Path, *, with_provider: bool = False) -> Path:
                 'base_url = "http://127.0.0.1:9/v1"',
                 f'api_key_env = "{_KEY_VAR}"',
                 "supports_json = true",
-                "max_context = 8192",
+                f"max_context = {max_context}",
                 "",
                 "[roles.extractor]",
                 'provider_id = "local"',
@@ -103,7 +109,7 @@ def _invoke(args: list[str]) -> Any:
 
 def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
     """Inject the fixture client into the real service used by the CLI."""
-    real_service = main_module.ReviewService
+    real_service = _REAL_REVIEW_SERVICE
 
     def factory(
         config: AppConfig,
@@ -113,6 +119,10 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        resume: str | Path | None = None,
+        too_long_policy: str | None = None,
+        max_requests: int | None = None,
+        budget_usd: float | None = None,
     ) -> ReviewService:
         return real_service(
             config,
@@ -122,6 +132,10 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             out=out,
             debug=debug,
             llm=llm,
+            resume=resume,
+            too_long_policy=too_long_policy,
+            max_requests=max_requests,
+            budget_usd=budget_usd,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)
@@ -421,3 +435,95 @@ def test_review_text_names_the_collection_artifacts(
     assert (out / "index.md").is_file()
     assert (out / "collection_summary.md").is_file()
     assert (out / "run_log.json").is_file()
+
+
+def test_review_on_too_long_stop_records_the_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv(
+        "AIVONY_CONFIG",
+        str(_write_config(tmp_path, with_provider=True, max_context=1000)),
+    )
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(
+        ["review", str(_FIXTURE), "--out", str(out), "--on-too-long", "stop", "--json"]
+    )
+
+    assert result.exit_code == 3
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["too_long_policy"] == "stop"
+    assert payload["exit_code"] == 3
+    assert payload["papers"][0]["status"] == "too_long"
+    assert payload["papers"][0]["validation_status"] == "ok"
+
+
+def test_review_budget_stop_prints_resume_to_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--max-requests", "1", "--json"])
+
+    assert result.exit_code == 3
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["stop_reason"] == "stopped_by_budget"
+    assert payload["resume_command"] is not None
+    assert "--resume" in payload["resume_command"]
+    assert "resume:" in result.stderr
+    assert payload["papers"][0]["status"] == "not_reviewed"
+
+
+def test_review_resume_continues_without_a_new_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    out = tmp_path / "run"
+    _patch_service(monkeypatch, _FailingLLM(fixture_llm))
+    first = _invoke(["review", str(_FIXTURE), "--out", str(out), "--json"])
+    assert first.exit_code == 3
+
+    _patch_service(monkeypatch, fixture_llm)
+    second = _invoke(["review", "--resume", str(out), "--json"])
+
+    assert second.exit_code == 0
+    payload: dict[str, Any] = json.loads(second.stdout)
+    assert payload["run_id"] == "run"
+    assert payload["papers"][0]["status"] == "ok"
+    assert payload["exit_code"] == 0
+
+
+def test_review_resume_rejects_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+    _ = _invoke(["review", str(_FIXTURE), "--out", str(out), "--json"])
+
+    result = _invoke(
+        [
+            "review",
+            str(_FIXTURE),
+            "--resume",
+            str(out),
+            "--out",
+            str(tmp_path / "other"),
+            "--json",
+        ]
+    )
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert "cannot be combined" in payload["error"]["problem"]

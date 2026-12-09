@@ -11,7 +11,12 @@ from __future__ import annotations
 
 import os
 import secrets
+import shlex
+import sqlite3
 import subprocess
+import sys
+import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,11 +30,19 @@ from aivony.inspect import apply_checks, not_run_checks, run_checks
 from aivony.llm import (
     LLMClient,
     LLMError,
+    PriceEntry,
+    PricingError,
+    PricingTable,
     ProviderConfigError,
     ProviderKeyError,
+    QuotaExceeded,
+    TokenUsage,
+    entry_cost,
     load_mock_responses,
+    load_pricing_table,
     make_client,
     resolve_provider,
+    resolve_provider_config,
     validate_capabilities,
 )
 from aivony.parse import ParsedDocument, parse_folder
@@ -46,7 +59,15 @@ from aivony.render import (
 )
 from aivony.review import (
     PROMPT_VERSION,
+    TOO_LONG_REASON,
+    TooLongEstimate,
+    TooLongReviewError,
+    build_extract,
+    build_stop_dossier,
+    build_summarize_dossier,
     classify_types,
+    estimate_request_tokens,
+    estimate_review,
     extract_claims,
     failure_dossier,
     review_paper,
@@ -70,6 +91,7 @@ from aivony.store import (
     RunPaths,
     UnsafePathError,
     compute_file_hashes,
+    prepare_resume,
     prepare_run,
     publish_dossier,
     release_lock,
@@ -78,6 +100,7 @@ from aivony.store import (
 from aivony.types import (
     SCHEMA_VERSION,
     AppConfig,
+    Budget,
     CheckResult,
     Claim,
     DerivedValue,
@@ -86,6 +109,8 @@ from aivony.types import (
     ExcludedFile,
     FigureCaption,
     LLMCall,
+    LLMRequest,
+    LLMResponse,
     Locator,
     PageQuality,
     PageSpan,
@@ -109,8 +134,9 @@ from .errors import PreflightError
 from .preflight import REQUIRED_ROLES, mock_responses_path, summarizer_configured
 
 _EXECUTION_CONSENT = "disabled"
-_TOO_LONG_POLICY = "stop"
+_DEFAULT_TOO_LONG_POLICY = "stop"
 _VALIDATION_FAILED = "validation_failed"
+_TOO_LONG_POLICIES = frozenset({"ask", "stop", "summarize"})
 _CHECKS_DISABLED_NOTE = (
     "Deterministic data checks were disabled with --no-checks; every recorded check "
     "is not_run with reason user_disabled."
@@ -118,6 +144,8 @@ _CHECKS_DISABLED_NOTE = (
 _DEFAULT_AIVONY_ROOT: Path = Path.home() / ".aivony"
 _DEFAULT_OUT_ROOT: Path = _DEFAULT_AIVONY_ROOT / "out"
 _RUN_ID_ATTEMPTS = 16
+_STOPPED_BY_BUDGET = "stopped_by_budget"
+_STOPPED_BY_DEADLINE = "stopped_by_deadline"
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +170,182 @@ class RunResult:
     errors: list[str]
     checks_enabled: bool = True
     artifacts: dict[str, str] = field(default_factory=dict[str, str])
+    too_long_policy: str = _DEFAULT_TOO_LONG_POLICY
+    cache_hits: int = 0
+    stop_reason: str | None = None
+    resume_command: str | None = None
+
+
+class BudgetExceeded(RuntimeError):
+    """A run-level budget or deadline forbids starting more work."""
+
+    reason: str
+    detail: str
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail or reason
+        super().__init__(self.detail)
+
+
+class _BudgetedClient:
+    """Check the run budget before each call and record its measured cost."""
+
+    def __init__(self, delegate: LLMClient, budget: _RunBudget) -> None:
+        self._delegate: LLMClient = delegate
+        self._budget: _RunBudget = budget
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Reserve budget, call the delegate, and record the measured cost."""
+        self._budget.ensure_call(role, request)
+        try:
+            response = self._delegate.complete(role, request)
+        except BaseException:
+            self._budget.record_failure()
+            raise
+        self._budget.record(response.call)
+        return response
+
+
+class _RunBudget:
+    """The effective request, cost, and deadline budget of one run.
+
+    The budget stops the run; it never invents a zero cost for an unpriced
+    provider. A paid call whose price is unknown cannot be proven to fit, so a
+    configured budget stops before it instead of assuming it costs nothing.
+    """
+
+    def __init__(self, budget: Budget, config: AppConfig) -> None:
+        self._max_requests: int | None = budget.max_requests
+        self._budget_usd: float | None = budget.budget_usd
+        self._deadline_seconds: int | None = budget.deadline_seconds
+        self._config: AppConfig = config
+        self._started: float = time.monotonic()
+        self._requests: int = 0
+        self._spent_usd: float = 0.0
+        self._spent_unknown: bool = False
+        self._pricing: PricingTable | None
+        try:
+            self._pricing = load_pricing_table()
+        except PricingError:
+            self._pricing = None
+
+    @property
+    def requests(self) -> int:
+        """Paid provider requests started so far."""
+        return self._requests
+
+    @property
+    def spent_usd(self) -> float:
+        """Paid-equivalent cost of the completed calls."""
+        return self._spent_usd
+
+    @property
+    def spent_unknown(self) -> bool:
+        """Whether at least one completed call has no known price."""
+        return self._spent_unknown
+
+    def stop_reason(self) -> str | None:
+        """Return the stop reason before new work, or ``None`` to continue."""
+        if self._deadline_seconds is not None and (
+            time.monotonic() - self._started >= self._deadline_seconds
+        ):
+            return _STOPPED_BY_DEADLINE
+        if self._max_requests is not None and self._requests >= self._max_requests:
+            return _STOPPED_BY_BUDGET
+        if self._budget_usd is not None:
+            if self._spent_unknown:
+                return _STOPPED_BY_BUDGET
+            if self._spent_usd >= self._budget_usd:
+                return _STOPPED_BY_BUDGET
+        return None
+
+    def detail(self, reason: str) -> str:
+        """Explain a stop reason with the limits that were reached."""
+        if reason == _STOPPED_BY_DEADLINE:
+            return f"deadline_seconds={self._deadline_seconds} reached"
+        if self._max_requests is not None and self._requests >= self._max_requests:
+            return f"max_requests={self._max_requests} reached"
+        if self._spent_unknown:
+            return "a completed call has no known cost and budget_usd is configured"
+        if self._budget_usd is not None:
+            return f"budget_usd={self._budget_usd:.6f} reached"
+        return reason
+
+    def ensure_call(self, role: Role, request: LLMRequest) -> None:
+        """Raise when the next call cannot start inside the remaining budget."""
+        reason = self.stop_reason()
+        if reason is not None:
+            raise BudgetExceeded(reason, self.detail(reason))
+        if self._budget_usd is None:
+            return
+        if self._spent_unknown:
+            raise BudgetExceeded(
+                _STOPPED_BY_BUDGET,
+                "a previous call has no known cost; budget_usd cannot be verified",
+            )
+        estimate = self._estimate_call_cost(role, request)
+        if estimate is None:
+            raise BudgetExceeded(
+                _STOPPED_BY_BUDGET,
+                "the next call has no known price and budget_usd is configured",
+            )
+        if self._spent_usd + estimate > self._budget_usd:
+            raise BudgetExceeded(
+                _STOPPED_BY_BUDGET,
+                (
+                    f"the next call needs about ${estimate:.6f}, but only "
+                    f"${max(0.0, self._budget_usd - self._spent_usd):.6f} remains"
+                ),
+            )
+
+    def record_failure(self) -> None:
+        """Count a provider attempt that raised before returning a record."""
+        self._requests += 1
+
+    def record(self, call: LLMCall) -> None:
+        """Record one completed call without double-counting cache hits."""
+        if call.cache_hit:
+            return
+        self._requests += 1
+        if call.cost_paid_usd is not None:
+            self._spent_usd += call.cost_paid_usd
+            return
+        provider = next(
+            (item for item in self._config.providers if item.id == call.provider_id),
+            None,
+        )
+        if provider is not None and provider.tier == "free" and call.cost_free_usd is not None:
+            self._spent_usd += call.cost_free_usd
+            return
+        self._spent_unknown = True
+
+    def _estimate_call_cost(self, role: Role, request: LLMRequest) -> float | None:
+        """Estimate the paid cost of one call, or ``None`` when it is unknown."""
+        if self._pricing is None:
+            return None
+        try:
+            provider, model = resolve_provider_config(self._config, role)
+        except ProviderConfigError:
+            return None
+        if provider.tier == "free":
+            return 0.0
+        entry = self._paid_entry(provider.id, model)
+        if entry is None:
+            return None
+        total = estimate_request_tokens(request)
+        reserve = request.max_output_tokens or 4096
+        prompt_tokens = max(0, total - reserve)
+        return entry_cost(
+            entry,
+            TokenUsage(prompt_tokens=prompt_tokens, output_tokens=reserve),
+        )
+
+    def _paid_entry(self, provider_id: str, model: str) -> PriceEntry | None:
+        """Return the paid price row for a provider/model, if one exists."""
+        if self._pricing is None:
+            return None
+        return self._pricing.entry_for(provider_id, (model,), "paid", datetime.now(UTC).date())
 
 
 class _CallRecorder:
@@ -198,6 +402,10 @@ class ReviewService:
         out: str | Path | None = None,
         debug: bool = False,
         llm: LLMClient | None = None,
+        resume: str | Path | None = None,
+        too_long_policy: str | None = None,
+        max_requests: int | None = None,
+        budget_usd: float | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._mock: bool = mock
@@ -209,13 +417,20 @@ class ReviewService:
         self._out: Path | None = (
             None if out is None or str(out) in {"", "."} else Path(out).expanduser()
         )
+        self._resume: Path | None = (
+            None if resume is None or str(resume) in {"", "."} else Path(resume).expanduser()
+        )
         self._debug: bool = debug
         self._checks_enabled: bool = True
         self._llm: LLMClient | None = llm
         self._mock_path: Path | None = None
         self._resolved_out: Path | None = None
+        self._too_long_requested: str = too_long_policy or ""
+        self._too_long_policy: str = ""
+        self._max_requests: int | None = max_requests
+        self._budget_usd: float | None = budget_usd
 
-    def start(self, folder: str | Path, *, checks_enabled: bool = True) -> RunResult:
+    def start(self, folder: str | Path | None, *, checks_enabled: bool = True) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
         ``checks_enabled`` controls the deterministic data-check stage; the
@@ -223,82 +438,202 @@ class ReviewService:
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
-                folder, or output directory cannot start a run. All of these
-                are raised before the first model call.
+                folder, resume directory, or output directory cannot start a
+                run. All of these are raised before the first model call.
         """
         self._checks_enabled = checks_enabled
-        self._preflight()
-        folder_path = Path(folder).expanduser()
-        try:
-            ingested = ingest_files(folder_path, self._manifest)
-        except (NotADirectoryError, ValueError) as error:
+        if self._resume is not None and self._out is not None:
             raise PreflightError(
-                str(error),
-                cause="the input folder is not a collection root or a single paper folder",
-                fix=(
-                    "pass a folder that contains paper.pdf or whose immediate "
-                    "subdirectories contain paper.pdf"
-                ),
-            ) from None
+                "--resume and --out cannot be combined",
+                cause="a resumed run keeps the output directory recorded in its run database",
+                fix="pass --resume <run-dir> without --out",
+            )
+        self._preflight()
+        budget_config = self._effective_budget()
+        requested_policy = self._validated_policy(self._too_long_requested)
+        folder_path: Path | None = None if folder is None else Path(folder).expanduser()
 
-        paths = _prepare(
-            out=self.resolve_out(folder_path),
-            config=self._config,
-            allow_in_repo=self._allow_in_repo,
-        )
-        debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
-        db = Database(paths.run_db)
+        resumed = self._resume is not None
+        paths: RunPaths | None = None
+        db: Database | None = None
+        debug_log: DebugLog | None = None
         results: list[PaperResult] = []
         errors: list[str] = []
+        artifacts: dict[str, str] = {}
+        stop_reason: str | None = None
+        exit_code = 3
+        cache_hits = 0
+        resume_command: str | None = None
         try:
-            db.migrate()
-            repository = Repository(db)
-            started_at = _now()
-            manifest = RunManifest(
-                run_id=paths.run_id,
-                schema_version=SCHEMA_VERSION,
-                pipeline_version=__version__,
-                policy_version=POLICY_VERSION,
-                prompt_version=PROMPT_VERSION,
-                git_commit=_git_commit(ingested.collection_root),
-                config_hash=config_hash(self._config),
-                manifest_path=None
-                if ingested.manifest_path is None
-                else str(ingested.manifest_path),
-                providers=list(self._config.providers),
-                roles=dict(self._config.roles),
-                execution_consent=_EXECUTION_CONSENT,
-                vision_enabled=False,
-                allow_in_repo=self._allow_in_repo,
-                too_long_policy=_TOO_LONG_POLICY,
-                budget=self._config.budget,
-                input_hashes=compute_file_hashes(ingested.collection_root),
-                started_at=started_at,
-            )
-            repository.insert_run(manifest)
-            repository.insert_event(
-                paths.run_id,
-                "run_started",
-                {"papers": [paper.paper_id for paper in ingested.papers], "mock": self._mock},
-            )
-            recorder = _CallRecorder(repository, paths.run_id, debug_log)
-            client = self._client(recorder)
-            dossiers: list[DossierRecord] = []
-            for paper in ingested.papers:
-                recorder.begin_paper(paper.paper_id)
-                result, error, dossier = self._review_paper(
-                    repository,
-                    paths,
-                    manifest,
-                    client,
-                    paper,
-                    ingested.warnings,
-                    debug_log,
+            if resumed:
+                assert self._resume is not None
+                paths = _prepare_resume(
+                    self._resume,
+                    self._config,
+                    self._allow_in_repo,
                 )
+                db = Database(paths.run_db)
+                repository = _open_resumed_database(db, paths)
+                manifest = repository.get_run(paths.run_id)
+                if manifest is None:
+                    raise PreflightError(
+                        f"run database at {paths.run_db} does not contain run {paths.run_id!r}",
+                        cause="the database belongs to a different run or is incomplete",
+                        fix=(
+                            "pass the run directory that owns this database, or start a "
+                            "new review without --resume"
+                        ),
+                    )
+                if folder_path is None:
+                    folder_path = _recorded_input_root(repository, paths.run_id)
+                    if folder_path is None:
+                        raise PreflightError(
+                            "the run does not record its input folder",
+                            cause="the run was created before input roots were recorded",
+                            fix="pass the input folder explicitly: aivony review FOLDER --resume RUN_DIR",
+                        )
+                ingested = _ingest(folder_path, self._manifest)
+                self._too_long_policy = self._resolve_policy(
+                    requested_policy or manifest.too_long_policy
+                )
+                if manifest.too_long_policy != self._too_long_policy:
+                    repository.set_too_long_policy(paths.run_id, self._too_long_policy)
+                    manifest = manifest.model_copy(
+                        update={"too_long_policy": self._too_long_policy}
+                    )
+                debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
+                repository.insert_event(
+                    paths.run_id,
+                    "run_resumed",
+                    {
+                        "papers": [paper.paper_id for paper in ingested.papers],
+                        "mock": self._mock,
+                        "too_long_policy": self._too_long_policy,
+                        "budget": budget_config.model_dump(mode="json"),
+                    },
+                )
+            else:
+                if folder_path is None:
+                    raise PreflightError(
+                        "no input folder was given",
+                        cause="a new review needs the collection root or paper folder",
+                        fix="pass the folder: aivony review FOLDER",
+                    )
+                ingested = _ingest(folder_path, self._manifest)
+                self._too_long_policy = self._resolve_policy(requested_policy)
+                paths = _prepare(
+                    out=self.resolve_out(folder_path),
+                    config=self._config,
+                    allow_in_repo=self._allow_in_repo,
+                )
+                debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
+                db = Database(paths.run_db)
+                db.migrate()
+                repository = Repository(db)
+                manifest = RunManifest(
+                    run_id=paths.run_id,
+                    schema_version=SCHEMA_VERSION,
+                    pipeline_version=__version__,
+                    policy_version=POLICY_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    git_commit=_git_commit(ingested.collection_root),
+                    config_hash=config_hash(self._config),
+                    manifest_path=None
+                    if ingested.manifest_path is None
+                    else str(ingested.manifest_path),
+                    providers=list(self._config.providers),
+                    roles=dict(self._config.roles),
+                    execution_consent=_EXECUTION_CONSENT,
+                    vision_enabled=False,
+                    allow_in_repo=self._allow_in_repo,
+                    too_long_policy=self._too_long_policy,
+                    budget=budget_config,
+                    input_hashes=compute_file_hashes(ingested.collection_root),
+                    started_at=_now(),
+                )
+                repository.insert_run(manifest)
+                repository.insert_event(
+                    paths.run_id,
+                    "run_started",
+                    {
+                        "papers": [paper.paper_id for paper in ingested.papers],
+                        "mock": self._mock,
+                        "too_long_policy": self._too_long_policy,
+                        "input_root": str(ingested.collection_root.resolve()),
+                    },
+                )
+
+            assert paths is not None
+            budget = _RunBudget(budget_config, self._config)
+            recorder = _CallRecorder(repository, paths.run_id, debug_log)
+            client = _BudgetedClient(self._client(recorder), budget)
+            dossiers: list[DossierRecord] = []
+            processed: set[str] = set()
+            stop_detail: str | None = None
+            for paper in ingested.papers:
+                if resumed:
+                    stored = repository.get_paper(paths.run_id, paper.paper_id)
+                    published = paths.out_dir / paper.paper_id / "dossier.json"
+                    if (
+                        stored is not None
+                        and stored.validation_status == "ok"
+                        and published.is_file()
+                    ):
+                        dossier = _load_dossier(published)
+                        if dossier is not None:
+                            results.append(_stored_paper_result(stored, paths))
+                            dossiers.append(dossier)
+                            processed.add(paper.paper_id)
+                            continue
+                reason = budget.stop_reason()
+                if reason is not None:
+                    stop_reason = reason
+                    stop_detail = budget.detail(reason)
+                    break
+                recorder.begin_paper(paper.paper_id)
+                try:
+                    result, error, dossier = self._review_paper(
+                        repository,
+                        paths,
+                        manifest,
+                        client,
+                        paper,
+                        ingested.warnings,
+                        debug_log,
+                        replace_existing=resumed,
+                    )
+                except BudgetExceeded as stop:
+                    stop_reason = stop.reason
+                    stop_detail = stop.detail
+                    errors.append(f"{paper.paper_id}: {stop.reason}: {stop.detail}")
+                    break
+                except QuotaExceeded as stop:
+                    stop_reason = _STOPPED_BY_BUDGET
+                    stop_detail = (
+                        f"provider quota: {stop.scope.upper()} limit for "
+                        f"'{stop.provider_id}/{stop.model}'"
+                    )
+                    errors.append(f"{paper.paper_id}: quota stop: {stop.message}")
+                    break
                 results.append(result)
                 dossiers.append(dossier)
+                processed.add(paper.paper_id)
                 if error is not None:
                     errors.append(error)
+
+            for paper in ingested.papers:
+                if paper.paper_id in processed:
+                    continue
+                results.append(
+                    PaperResult(
+                        paper_id=paper.paper_id,
+                        status="not_reviewed",
+                        validation_status="not_run",
+                        dossier_paths={},
+                    )
+                )
+            if stop_reason is not None and stop_detail is not None:
+                errors.append(f"run stopped: {stop_reason}: {stop_detail}")
 
             exit_code = _exit_code(results)
             status = _run_status(results)
@@ -306,8 +641,18 @@ class ReviewService:
             repository.insert_event(
                 paths.run_id,
                 "run_finished",
-                {"status": status.value, "exit_code": exit_code},
+                {
+                    "status": status.value,
+                    "exit_code": exit_code,
+                    "stop_reason": stop_reason,
+                },
             )
+            if stop_reason is not None:
+                repository.insert_event(
+                    paths.run_id,
+                    "run_stopped",
+                    {"reason": stop_reason, "detail": stop_detail},
+                )
             recorder.begin_run_scope()
             artifacts = self._publish_collection_artifacts(
                 repository,
@@ -318,12 +663,26 @@ class ReviewService:
                 client,
                 errors,
             )
+            cache_hits = repository.count_cache_hits(paths.run_id)
+            resume_command = (
+                _resume_command(
+                    folder_path.resolve(),
+                    paths.out_dir,
+                    mock=self._mock,
+                    checks_enabled=self._checks_enabled,
+                )
+                if exit_code == 3 and any(paper.validation_status != "ok" for paper in results)
+                else None
+            )
         finally:
-            db.close()
-            release_lock(paths.lock_path)
+            if db is not None:
+                db.close()
+            if paths is not None:
+                release_lock(paths.lock_path)
             if debug_log is not None:
                 debug_log.close()
 
+        assert paths is not None
         return RunResult(
             run_id=paths.run_id,
             out_dir=str(paths.out_dir),
@@ -332,20 +691,89 @@ class ReviewService:
             errors=errors,
             checks_enabled=self._checks_enabled,
             artifacts=artifacts,
+            too_long_policy=self._too_long_policy,
+            cache_hits=cache_hits,
+            stop_reason=stop_reason,
+            resume_command=resume_command,
         )
 
-    def resolve_out(self, folder: str | Path) -> Path:
+    def resolve_out(self, folder: str | Path | None) -> Path:
         """Return the absolute output directory for ``folder``, without side effects.
 
         The result is cached, so a caller can print it and then run
         :meth:`start` and be sure both use the same directory (a default path
         carries a timestamp and a random suffix, so it must be computed once).
-        This never creates directories or calls a model.
+        This never creates directories or calls a model. A resumed run resolves
+        to its existing directory.
         """
         if self._resolved_out is None:
-            folder_path = Path(folder).expanduser()
-            self._resolved_out = self._resolve_out(folder_path).resolve()
+            if self._resume is not None:
+                self._resolved_out = self._resume.resolve()
+            else:
+                if folder is None:
+                    raise PreflightError(
+                        "no input folder was given",
+                        cause="the output directory depends on the input folder name",
+                        fix="pass the collection root or paper folder",
+                    )
+                folder_path = Path(folder).expanduser()
+                self._resolved_out = self._resolve_out(folder_path).resolve()
         return self._resolved_out
+
+    def _validated_policy(self, value: str) -> str:
+        """Normalize and validate a requested too-long policy."""
+        normalized = value.strip().lower()
+        if not normalized:
+            return ""
+        if normalized not in _TOO_LONG_POLICIES:
+            raise PreflightError(
+                f"unknown too-long policy: {value!r}",
+                cause="--on-too-long accepts ask, stop, or summarize",
+                fix="pass --on-too-long stop, --on-too-long summarize, or --on-too-long ask",
+            )
+        return normalized
+
+    def _resolve_policy(self, value: str) -> str:
+        """Resolve ``ask`` (or the default) against the interactive terminal."""
+        normalized = value.strip().lower()
+        if normalized in {"", "ask"}:
+            return "ask" if sys.stdin.isatty() else "stop"
+        return normalized
+
+    def _effective_budget(self) -> Budget:
+        """Merge the CLI overrides with the configured budget."""
+        max_requests = (
+            self._max_requests
+            if self._max_requests is not None
+            else self._config.budget.max_requests
+        )
+        budget_usd = (
+            self._budget_usd if self._budget_usd is not None else self._config.budget.budget_usd
+        )
+        deadline_seconds = self._config.budget.deadline_seconds
+        if max_requests is not None and max_requests <= 0:
+            raise PreflightError(
+                "--max-requests must be greater than zero",
+                cause=f"received {max_requests}",
+                fix="pass a positive request cap or omit the flag",
+            )
+        if budget_usd is not None and budget_usd < 0:
+            raise PreflightError(
+                "--budget-usd must not be negative",
+                cause=f"received {budget_usd}",
+                fix="pass a non-negative budget or omit the flag",
+            )
+        if deadline_seconds is not None and deadline_seconds < 0:
+            raise PreflightError(
+                "budget.deadline_seconds must not be negative",
+                cause=f"received {deadline_seconds}",
+                fix="set a non-negative deadline in [budget]",
+            )
+        return Budget(
+            max_requests=max_requests,
+            budget_usd=budget_usd,
+            deadline_seconds=deadline_seconds,
+        )
 
     def _resolve_out(self, folder: Path) -> Path:
         """Return the explicit output directory or a fresh default one.
@@ -437,6 +865,8 @@ class ReviewService:
         paper: PaperFolder,
         ingest_warnings: list[str],
         debug_log: DebugLog | None = None,
+        *,
+        replace_existing: bool = False,
     ) -> tuple[PaperResult, str | None, DossierRecord]:
         """Run one paper end to end, publishing either a dossier or a failure.
 
@@ -530,6 +960,23 @@ class ReviewService:
                 "claims_typed",
                 {"claims": [claim.model_dump(mode="json") for claim in typed_claims]},
             )
+            too_long = self._too_long_estimate(parsed, manifests, typed_claims)
+            if too_long is not None and too_long.over_threshold:
+                phase = "too_long"
+                return self._publish_too_long(
+                    repository,
+                    paths,
+                    paper,
+                    parsed,
+                    manifests,
+                    typed_claims,
+                    too_long,
+                    ingest_warnings,
+                    client,
+                    debug_log,
+                    log_event,
+                    replace_existing=replace_existing,
+                )
             candidates: list[tuple[str, EvidenceCandidate]] = []
             derived_values: list[DerivedValue] = []
 
@@ -616,6 +1063,10 @@ class ReviewService:
             if report.ok:
                 phase = "repair"
                 dossier = repair(dossier, resolver)
+        except QuotaExceeded:
+            raise
+        except BudgetExceeded:
+            raise
         except Exception as error:  # noqa: BLE001 - one paper must not block the others
             log_event(
                 "error",
@@ -642,6 +1093,7 @@ class ReviewService:
                 repository
                 if manifests is None
                 else _RunResolver(repository, manifests, paper.paper_id),
+                replace_existing=replace_existing,
             )
             self._record_paper(
                 repository,
@@ -687,7 +1139,13 @@ class ReviewService:
                 )
             for value in derived_values:
                 repository.insert_derived_value(paths.run_id, paper.paper_id, value)
-            published = _publish(paths, paper.paper_id, dossier, resolver)
+            published = _publish(
+                paths,
+                paper.paper_id,
+                dossier,
+                resolver,
+                replace_existing=replace_existing,
+            )
             self._record_paper(
                 repository,
                 paths.run_id,
@@ -720,7 +1178,13 @@ class ReviewService:
         ).model_copy(
             update={"metadata": {"warnings": _merged_warnings(ingest_warnings, manifests)}}
         )
-        published = _publish(paths, paper.paper_id, failed, resolver)
+        published = _publish(
+            paths,
+            paper.paper_id,
+            failed,
+            resolver,
+            replace_existing=replace_existing,
+        )
         validation_path = write_validation(paths, paper.paper_id, report)
         published["validation"] = str(validation_path)
         self._record_paper(
@@ -750,6 +1214,210 @@ class ReviewService:
             f"{paper.paper_id}: {_VALIDATION_FAILED}",
             failed,
         )
+
+    def _too_long_estimate(
+        self,
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        claims: list[Claim],
+    ) -> TooLongEstimate | None:
+        """Estimate the full review request against the reviewer provider."""
+        try:
+            provider, _model = resolve_provider_config(self._config, Role.REVIEWER)
+        except ProviderConfigError:
+            return None
+        if provider.max_context <= 0:
+            return None
+        return estimate_review(
+            parsed,
+            manifests.visible_spans,
+            claims,
+            policy_module,
+            max_context=provider.max_context,
+            threshold=self._config.too_long_threshold,
+            max_output_tokens=provider.max_output_tokens,
+        )
+
+    def _publish_too_long(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        paper: PaperFolder,
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        claims: list[Claim],
+        estimate: TooLongEstimate,
+        ingest_warnings: list[str],
+        client: LLMClient,
+        debug_log: DebugLog | None,
+        log_event: Callable[[str, dict[str, Any]], None],
+        *,
+        replace_existing: bool,
+    ) -> tuple[PaperResult, str | None, DossierRecord]:
+        """Apply the effective too-long policy and publish an honest record."""
+        del claims
+        policy = self._too_long_policy
+        if policy == "ask":
+            policy = self._ask_too_long_policy(paper.paper_id)
+        extract = build_extract(parsed, manifests.visible_spans)
+        warnings = _merged_warnings(ingest_warnings, manifests)
+        fallback_reason: str | None = None
+        if policy == "summarize":
+            try:
+                record = build_summarize_dossier(
+                    parsed=parsed,
+                    visible_spans=manifests.visible_spans,
+                    client=client,
+                    policy=policy_module,
+                    policy_version=POLICY_VERSION,
+                    estimate=estimate,
+                    extract=extract,
+                    parse_quality=_parse_quality(parsed),
+                    excluded_files=_excluded_files(manifests),
+                    warnings=warnings,
+                )
+            except TooLongReviewError as error:
+                fallback_reason = error.reason
+                warnings = sorted(
+                    dict.fromkeys(
+                        [
+                            *warnings,
+                            f"too-long summarize fell back to stop: {error.reason}",
+                        ]
+                    )
+                )
+                record = build_stop_dossier(
+                    paper_id=paper.paper_id,
+                    policy_version=POLICY_VERSION,
+                    estimate=estimate,
+                    extract=extract,
+                    parse_quality=_parse_quality(parsed),
+                    excluded_files=_excluded_files(manifests),
+                    warnings=warnings,
+                )
+                policy = "stop"
+        else:
+            record = build_stop_dossier(
+                paper_id=paper.paper_id,
+                policy_version=POLICY_VERSION,
+                estimate=estimate,
+                extract=extract,
+                parse_quality=_parse_quality(parsed),
+                excluded_files=_excluded_files(manifests),
+                warnings=warnings,
+            )
+
+        resolver = _RunResolver(repository, manifests, paper.paper_id)
+        report = lint(record, resolver, paths.run_id)
+        log_event(
+            "too_long",
+            {
+                "policy": policy,
+                "fallback_reason": fallback_reason,
+                "estimate": estimate.as_metadata(),
+                "sections_not_assessed": extract.sections_not_assessed,
+                "validation": report.model_dump(mode="json"),
+            },
+        )
+        if not report.ok:
+            failed = failure_dossier(
+                paper.paper_id,
+                "too_long_invalid",
+                POLICY_VERSION,
+                parse_quality=_parse_quality(parsed),
+                excluded_files=_excluded_files(manifests),
+            ).model_copy(update={"metadata": {"warnings": warnings}})
+            published = _publish(
+                paths,
+                paper.paper_id,
+                failed,
+                resolver,
+                replace_existing=replace_existing,
+            )
+            validation_path = write_validation(paths, paper.paper_id, report)
+            published["validation"] = str(validation_path)
+            self._record_paper(
+                repository,
+                paths.run_id,
+                failed,
+                _now(),
+                validation_status=_VALIDATION_FAILED,
+            )
+            repository.insert_event(
+                paths.run_id,
+                "paper_failed",
+                {
+                    "paper_id": paper.paper_id,
+                    "reason": "too_long_invalid",
+                    "findings": len(report.findings),
+                },
+            )
+            return (
+                PaperResult(
+                    paper_id=paper.paper_id,
+                    status=failed.status.value,
+                    validation_status=_VALIDATION_FAILED,
+                    dossier_paths=published,
+                    error="too_long_invalid",
+                ),
+                f"{paper.paper_id}: too_long_invalid",
+                failed,
+            )
+
+        record = repair(record, resolver)
+        published = _publish(
+            paths,
+            paper.paper_id,
+            record,
+            resolver,
+            replace_existing=replace_existing,
+        )
+        self._record_paper(
+            repository,
+            paths.run_id,
+            record,
+            _now(),
+            validation_status="ok",
+        )
+        repository.insert_event(
+            paths.run_id,
+            "paper_too_long",
+            {
+                "paper_id": paper.paper_id,
+                "policy": policy,
+                "sections_not_assessed": list(record.sections_not_assessed),
+                "estimate": estimate.as_metadata(),
+            },
+        )
+        return (
+            PaperResult(
+                paper_id=paper.paper_id,
+                status=PaperStatus.TOO_LONG.value,
+                validation_status="ok",
+                dossier_paths=published,
+                error=TOO_LONG_REASON,
+            ),
+            None,
+            record,
+        )
+
+    @staticmethod
+    def _ask_too_long_policy(paper_id: str) -> str:
+        """Ask the user on a TTY; default to ``stop`` on any unusable answer."""
+        if not sys.stdin.isatty():
+            return "stop"
+        sys.stderr.write(
+            f"paper {paper_id} exceeds the reviewer context; "
+            "[s]top or use the deterministic [u]summary? [s] "
+        )
+        sys.stderr.flush()
+        try:
+            answer = input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "stop"
+        if answer in {"u", "summarize", "summary"}:
+            return "summarize"
+        return "stop"
 
     def _publish_collection_artifacts(
         self,
@@ -1236,11 +1904,14 @@ def _prepare(out: Path, config: AppConfig, allow_in_repo: bool) -> RunPaths:
         message = str(error)
         if "existing run database" in message:
             fix = (
-                "use a new --out name or delete <data_root>/runs/<run_id>/ if you do not "
-                "need it; --resume is not supported"
+                "use a new --out name, delete <data_root>/runs/<run_id>/ if you do not "
+                "need it, or continue the existing run with --resume <run-dir>"
             )
         elif "not empty" in message:
-            fix = "choose a new or empty --out directory; --resume is not supported"
+            fix = (
+                "choose a new or empty --out directory, or continue the existing run "
+                "with --resume <run-dir>"
+            )
         else:
             fix = "choose an --out directory outside the git root or pass --allow-in-repo"
         raise PreflightError(
@@ -1254,6 +1925,107 @@ def _prepare(out: Path, config: AppConfig, allow_in_repo: bool) -> RunPaths:
             cause="another process already owns this run directory",
             fix="wait for the other run to finish or choose another --out directory",
         ) from None
+
+
+def _prepare_resume(resume: Path, config: AppConfig, allow_in_repo: bool) -> RunPaths:
+    """Open an existing run and take its lock, translating storage errors."""
+    try:
+        return prepare_resume(resume, config.data_root, allow_in_repo)
+    except UnsafePathError as error:
+        message = str(error)
+        if "does not exist" in message:
+            fix = "pass the run directory printed by the previous review"
+        elif "no run database" in message:
+            fix = (
+                "check the --resume path and AIVONY_DATA_ROOT; a resume needs the run "
+                "created under the same data root"
+            )
+        else:
+            fix = "choose a run directory outside the git root or pass --allow-in-repo"
+        raise PreflightError(
+            message,
+            cause="the resume directory is not a usable run",
+            fix=fix,
+        ) from None
+    except LockError as error:
+        raise PreflightError(
+            str(error),
+            cause="another process already owns this run directory",
+            fix="wait for the other run to finish before resuming",
+        ) from None
+
+
+def _open_resumed_database(db: Database, paths: RunPaths) -> Repository:
+    """Open and migrate an existing run database, reporting corrupt files."""
+    try:
+        db.migrate()
+    except sqlite3.DatabaseError as error:
+        raise PreflightError(
+            f"cannot open the run database at {paths.run_db}",
+            cause=f"the file is not a valid SQLite run database ({type(error).__name__})",
+            fix=(
+                "pass the run.sqlite directory created by aivony, or start a new "
+                "review without --resume"
+            ),
+        ) from None
+    return Repository(db)
+
+
+def _recorded_input_root(repository: Repository, run_id: str) -> Path | None:
+    """Return the input root recorded by ``run_started``, when present."""
+    record = repository.get_event_record(run_id, "run_started")
+    if record is None:
+        return None
+    value = record.get("input_root")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return Path(value).expanduser()
+
+
+def _ingest(folder: Path, manifest: Path | None) -> FileManifest:
+    """Ingest a folder, translating the expected input errors."""
+    try:
+        return ingest_files(folder, manifest)
+    except (NotADirectoryError, ValueError) as error:
+        raise PreflightError(
+            str(error),
+            cause="the input folder is not a collection root or a single paper folder",
+            fix=(
+                "pass a folder that contains paper.pdf or whose immediate "
+                "subdirectories contain paper.pdf"
+            ),
+        ) from None
+
+
+def _stored_paper_result(record: PaperRecord, paths: RunPaths) -> PaperResult:
+    """Build the result of an already published paper on resume."""
+    paper_dir = paths.out_dir / record.paper_id
+    return PaperResult(
+        paper_id=record.paper_id,
+        status=record.status.value,
+        validation_status=record.validation_status or "not_run",
+        dossier_paths={
+            "json": str(paper_dir / "dossier.json"),
+            "markdown": str(paper_dir / "dossier.md"),
+        },
+        error=record.failure_reason,
+    )
+
+
+def _resume_command(
+    folder: Path,
+    out_dir: Path,
+    *,
+    mock: bool,
+    checks_enabled: bool,
+) -> str:
+    """Build the command that continues a stopped run."""
+    parts = ["aivony", "review", str(folder), "--resume", str(out_dir)]
+    if mock:
+        parts.append("--mock")
+    if not checks_enabled:
+        parts.append("--no-checks")
+    return shlex.join(parts)
 
 
 def _validated_mock_path() -> Path:
@@ -1341,6 +2113,8 @@ def _publish(
     paper_id: str,
     record: DossierRecord,
     resolver: PlaceholderResolver,
+    *,
+    replace_existing: bool = False,
 ) -> dict[str, str]:
     """Publish the canonical JSON and its Markdown view for one paper."""
     publish_dossier(
@@ -1350,6 +2124,7 @@ def _publish(
             "dossier.json": dossier_json(record),
             "dossier.md": render_dossier(record, resolver),
         },
+        replace_existing=replace_existing,
     )
     paper_dir = paths.out_dir / paper_id
     return {

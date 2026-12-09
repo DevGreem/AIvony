@@ -201,6 +201,14 @@ class Repository:
             if cursor.rowcount == 0:
                 raise KeyError(f"unknown run: {run_id}")
 
+    def set_too_long_policy(self, run_id: str, policy: str) -> None:
+        """Record the effective too-long policy of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET too_long_policy = ? WHERE run_id = ?",
+                (policy, run_id),
+            )
+
     # Papers ---------------------------------------------------------------
 
     def upsert_paper(self, record: PaperRecord) -> None:
@@ -796,6 +804,18 @@ class Repository:
         total = row["total"]
         return None if total is None else float(total)
 
+    def count_cache_hits(self, run_id: str) -> int:
+        """Return the number of cache hits recorded for the run."""
+        row = (
+            self.db.connect()
+            .execute(
+                "SELECT COUNT(*) AS hits FROM model_calls WHERE run_id = ? AND cache_hit = 1",
+                (run_id,),
+            )
+            .fetchone()
+        )
+        return 0 if row is None else int(row["hits"])
+
     # Quarantine -----------------------------------------------------------
 
     def insert_quarantine(self, record: QuarantineRecord) -> None:
@@ -856,6 +876,27 @@ class Repository:
         return row is not None
 
     # Events ---------------------------------------------------------------
+
+    def get_event_record(self, run_id: str, kind: str) -> dict[str, Any] | None:
+        """Return the latest stored payload of ``kind``, if any."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT record_json FROM events
+                WHERE run_id = ? AND kind = ?
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (run_id, kind),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        try:
+            return _loads_object(str(row["record_json"]))
+        except (TypeError, ValueError):
+            return None
 
     def insert_event(self, run_id: str, kind: str, record: dict[str, Any]) -> None:
         """Append one ordered event to the run log."""
