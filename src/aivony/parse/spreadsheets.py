@@ -442,9 +442,10 @@ def _read_text(path: Path) -> tuple[str, str | None]:
         return "", f"read_failed:{type(error).__name__}"
     for encoding in ("utf-8-sig", "cp1252"):
         try:
-            return data.decode(encoding), None
+            text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
+        return text.replace("\r\n", "\n").replace("\r", "\n"), None
     return "", "unsupported_encoding"
 
 
