@@ -41,6 +41,9 @@ class CacheEntry:
     cached_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    # Captured reasoning text. The field defaults to empty so a cache entry
+    # written before this feature stays a valid, non-corrupt hit.
+    reasoning: str = ""
     created_at: str = ""
 
     def to_json(self) -> dict[str, Any]:
@@ -54,6 +57,7 @@ class CacheEntry:
             "cached_tokens": self.cached_tokens,
             "output_tokens": self.output_tokens,
             "reasoning_tokens": self.reasoning_tokens,
+            "reasoning": self.reasoning,
             "created_at": self.created_at or datetime.now(UTC).isoformat(),
         }
 
@@ -82,6 +86,7 @@ class CacheEntry:
             cached_tokens=_int(item.get("cached_tokens")),
             output_tokens=_int(item.get("output_tokens")),
             reasoning_tokens=_int(item.get("reasoning_tokens")),
+            reasoning=_str(item.get("reasoning")),
             created_at=_str(item.get("created_at")),
         )
 
