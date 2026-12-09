@@ -21,6 +21,7 @@ import aivony.policy as policy_module
 from aivony import __version__
 from aivony.classify import PageManifests, classify_pages
 from aivony.ingest import PaperFolder, ingest_files, persist_visible
+from aivony.inspect import apply_checks, not_run_checks, run_checks
 from aivony.llm import (
     LLMClient,
     ProviderConfigError,
@@ -56,6 +57,8 @@ from aivony.store import (
 from aivony.types import (
     SCHEMA_VERSION,
     AppConfig,
+    CheckResult,
+    Claim,
     DerivedValue,
     DossierRecord,
     EvidenceCandidate,
@@ -78,6 +81,10 @@ from .preflight import REQUIRED_ROLES, mock_responses_path
 _EXECUTION_CONSENT = "disabled"
 _TOO_LONG_POLICY = "stop"
 _VALIDATION_FAILED = "validation_failed"
+_CHECKS_DISABLED_NOTE = (
+    "Deterministic data checks were disabled with --no-checks; every recorded check "
+    "is not_run with reason user_disabled."
+)
 _DEFAULT_AIVONY_ROOT: Path = Path.home() / ".aivony"
 _DEFAULT_OUT_ROOT: Path = _DEFAULT_AIVONY_ROOT / "out"
 _RUN_ID_ATTEMPTS = 16
@@ -103,6 +110,7 @@ class RunResult:
     papers: list[PaperResult]
     exit_code: int
     errors: list[str]
+    checks_enabled: bool = True
 
 
 class _CallRecorder:
@@ -167,18 +175,23 @@ class ReviewService:
             None if out is None or str(out) in {"", "."} else Path(out).expanduser()
         )
         self._debug: bool = debug
+        self._checks_enabled: bool = True
         self._llm: LLMClient | None = llm
         self._mock_path: Path | None = None
         self._resolved_out: Path | None = None
 
-    def start(self, folder: str | Path) -> RunResult:
+    def start(self, folder: str | Path, *, checks_enabled: bool = True) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
+
+        ``checks_enabled`` controls the deterministic data-check stage; the
+        default is on, and the CLI turns it off with ``--no-checks``.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
                 folder, or output directory cannot start a run. All of these
                 are raised before the first model call.
         """
+        self._checks_enabled = checks_enabled
         self._preflight()
         folder_path = Path(folder).expanduser()
         try:
@@ -270,6 +283,7 @@ class ReviewService:
             papers=results,
             exit_code=exit_code,
             errors=errors,
+            checks_enabled=self._checks_enabled,
         )
 
     def resolve_out(self, folder: str | Path) -> Path:
@@ -500,6 +514,44 @@ class ReviewService:
                     },
                 }
             )
+            phase = "checks"
+            checks = self._checks(parsed, typed_claims, paper)
+            spans_by_id = {span.span_id: span for span in manifests.visible_spans}
+            dossier = apply_checks(dossier, checks, spans_by_id)
+            log_event(
+                "checks",
+                {
+                    "enabled": self._checks_enabled,
+                    "results": [check.model_dump(mode="json") for check in checks],
+                },
+            )
+            if checks:
+                repository.insert_event(
+                    paths.run_id,
+                    "checks_recorded",
+                    {
+                        "paper_id": paper.paper_id,
+                        "checks": [
+                            {
+                                "check_id": check.check_id,
+                                "claim_id": check.claim_id,
+                                "template_id": check.template_id,
+                                "status": check.status.value,
+                            }
+                            for check in dossier.data_code_check.checks
+                        ],
+                    },
+                )
+            for change in _check_changes(dossier):
+                repository.insert_event(
+                    paths.run_id,
+                    "check_verdict_changed",
+                    {"paper_id": paper.paper_id, **change},
+                )
+            if not self._checks_enabled:
+                dossier = _record_checks_disabled(dossier)
+            for check in dossier.data_code_check.checks:
+                repository.insert_check_result(paths.run_id, paper.paper_id, check)
             log_event("dossier_review", dossier.model_dump(mode="json"))
             dossier = synthesize(dossier, policy_module)
             log_event("synthesis", _synthesis_debug(dossier))
@@ -642,6 +694,17 @@ class ReviewService:
             ),
             f"{paper.paper_id}: {_VALIDATION_FAILED}",
         )
+
+    def _checks(
+        self,
+        parsed: ParsedDocument,
+        claims: list[Claim],
+        paper: PaperFolder,
+    ) -> list[CheckResult]:
+        """Run the deterministic checks, or record them disabled by the user."""
+        if not self._checks_enabled:
+            return not_run_checks(claims, self._config.caps)
+        return run_checks(parsed, claims, paper.files, self._config.caps)
 
     def _record_paper(
         self,
@@ -793,6 +856,33 @@ def _validated_mock_path() -> Path:
             fix="re-record the responses as a JSON object keyed by prompt hash",
         ) from None
     return path
+
+
+def _check_changes(record: DossierRecord) -> list[dict[str, Any]]:
+    """Return the prior/new verdict changes recorded by ``apply_checks``."""
+    metadata = record.metadata.get("checks")
+    if not isinstance(metadata, dict):
+        return []
+    changes = cast(dict[str, Any], metadata).get("verdict_changes")
+    if not isinstance(changes, list):
+        return []
+    return [
+        cast(dict[str, Any], item) for item in cast(list[object], changes) if isinstance(item, dict)
+    ]
+
+
+def _record_checks_disabled(record: DossierRecord) -> DossierRecord:
+    """Append the explicit ``--no-checks`` reason to the data/code section."""
+    section = record.data_code_check
+    if _CHECKS_DISABLED_NOTE in section.outcomes:
+        return record
+    return record.model_copy(
+        update={
+            "data_code_check": section.model_copy(
+                update={"outcomes": [*section.outcomes, _CHECKS_DISABLED_NOTE]}
+            )
+        }
+    )
 
 
 def _merged_warnings(ingest_warnings: list[str], manifests: PageManifests | None) -> list[str]:

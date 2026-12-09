@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from aivony.types import Claim, DossierRecord, EvidenceRef, locator_human
+from aivony.types import CheckStatus, Claim, DossierRecord, EvidenceRef, locator_human
 
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
@@ -157,18 +157,25 @@ def _data_code_section(record: DossierRecord) -> list[str]:
         lines.extend(
             [
                 "",
-                "| ID | Claim | Template | Status | Output | Locator |",
-                "| --- | --- | --- | --- | --- | --- |",
+                "| ID | Claim | Template | Status | Reported | Output | Reason | Locator |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for check in section.checks:
             locator = locator_human(check.locator) if check.locator is not None else "-"
+            reason = "-"
+            if check.status is not CheckStatus.OK:
+                value = check.inputs.get("reason")
+                if isinstance(value, str) and value.strip():
+                    reason = value
             cells = [
                 check.check_id,
                 check.claim_id,
                 check.template_id,
                 check.status.value,
+                check.reported_value or "-",
                 check.output or "-",
+                reason,
                 locator,
             ]
             lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")

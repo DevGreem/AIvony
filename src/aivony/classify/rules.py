@@ -44,7 +44,10 @@ _DATA_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 _DOCUMENT_SUFFIXES: Final[frozenset[str]] = frozenset({".md", ".txt", ".rd"})
 _DOCUMENT_NAMES: Final[frozenset[str]] = frozenset({"description", "license"})
-_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".r", ".py", ".do", ".sas", ".sh", ".ipynb"})
+# The parser reads Python and R files as inert text so their lines can be cited.
+# Other code formats are recognized but not read in this slice.
+_READABLE_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".r", ".py"})
+_OPAQUE_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".do", ".sas", ".sh", ".ipynb"})
 
 # Deny-overrides on the relative path, matched against normalized separators.
 _DENY_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
@@ -159,7 +162,17 @@ def classify_name(name: str) -> LabelResult:
             reason="documentation_metadata",
         )
 
-    if suffix in _CODE_SUFFIXES:
+    if suffix in _READABLE_CODE_SUFFIXES:
+        return LabelResult(
+            label="code",
+            tier=EvidenceTier.NONE,
+            visible=True,
+            prohibited=False,
+            held=False,
+            reason="code_file",
+        )
+
+    if suffix in _OPAQUE_CODE_SUFFIXES:
         return LabelResult(
             label="code",
             tier=EvidenceTier.NONE,

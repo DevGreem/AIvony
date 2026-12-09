@@ -14,11 +14,14 @@ from dataclasses import dataclass
 from typing import Final, Literal, Protocol
 
 from aivony import policy
+from aivony.inspect import NO_TEMPLATE_ID, TEMPLATE_IDS
 from aivony.policy import POLICY_VERSION
 from aivony.render.placeholders import PlaceholderError, compute_derived, expand_text
 from aivony.types import (
     SCHEMA_VERSION,
     BasisCode,
+    CheckResult,
+    CheckStatus,
     Claim,
     ClaimStatus,
     ClaimType,
@@ -983,6 +986,226 @@ def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
     return findings
 
 
+def check_check_results(context: RuleContext) -> list[ValidationFinding]:
+    """Validate structured check results, their statuses, and their evidence.
+
+    An ``ok`` result must name a known template, carry a non-empty output and
+    reported value, and resolve to a stored evidence ref whose tier, source kind,
+    and match flag agree with the result. A non-ok result must carry an explicit
+    reason and must not present a locator or evidence ref, so an invented or
+    unrun check cannot pass as support.
+    """
+    record = context.record
+    findings: list[ValidationFinding] = []
+    claim_ids = {claim.id for claim in record.main_claims}
+    checks = record.data_code_check.checks
+    for duplicate in _duplicates([check.check_id for check in checks]):
+        findings.append(_finding("check_results", f"duplicate check id {duplicate}", context))
+    for check in checks:
+        findings.extend(_check_one_check(check, claim_ids, context))
+    return findings
+
+
+def _check_one_check(
+    check: CheckResult,
+    claim_ids: set[str],
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate one structured check result."""
+    findings: list[ValidationFinding] = []
+    if not check.check_id.strip():
+        findings.append(_finding("check_results", "check id is empty", context))
+    if check.claim_id not in claim_ids:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} references unknown claim {check.claim_id}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.status is CheckStatus.OK:
+        findings.extend(_check_ok_result(check, context))
+    else:
+        findings.extend(_check_non_ok_result(check, context))
+    if check.locator is not None and _is_quarantined(None, check.locator, context):
+        findings.append(
+            _finding(
+                "quarantine",
+                f"check {check.check_id} locator references quarantine",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    return findings
+
+
+def _check_ok_result(check: CheckResult, context: RuleContext) -> list[ValidationFinding]:
+    """Validate the invariants of a completed check result."""
+    findings: list[ValidationFinding] = []
+    if check.template_id not in TEMPLATE_IDS:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} claims ok with unknown template {check.template_id!r}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not _text(check.output):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without an output",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not _text(check.reported_value):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without a reported value",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.locator is None:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without a locator",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.tier is EvidenceTier.NONE:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} is ok without an evidence tier",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    reference = check.evidence_ref
+    if reference is None:
+        findings.append(
+            _finding(
+                "invented_check_result",
+                f"check {check.check_id} claims ok without a stored evidence reference",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+        return findings
+    if reference.tier is not check.tier:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} evidence tier does not match the result",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if reference.source_kind is not check.source_kind:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} source kind does not match the result",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    expected_match = check.inputs.get("match")
+    if not isinstance(expected_match, bool):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has no boolean match flag",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    elif reference.matches_claim is not expected_match:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} match flag disagrees with its evidence reference",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if check.locator is not None and locator_stable_str(check.locator) != locator_stable_str(
+        reference.locator
+    ):
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} locator disagrees with its evidence reference",
+                context,
+                claim_id=check.claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    return findings
+
+
+def _check_non_ok_result(check: CheckResult, context: RuleContext) -> list[ValidationFinding]:
+    """Validate the honest not-run invariants of a non-ok check result."""
+    findings: list[ValidationFinding] = []
+    reason = check.inputs.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has status {check.status.value} without a reason",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.template_id not in TEMPLATE_IDS and check.template_id != NO_TEMPLATE_ID:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} has an unknown template {check.template_id!r}",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.locator is not None:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} did not run but carries a locator",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.evidence_ref is not None:
+        findings.append(
+            _finding(
+                "invented_check_result",
+                f"check {check.check_id} did not run but carries evidence",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.tier is not EvidenceTier.NONE:
+        findings.append(
+            _finding(
+                "check_results",
+                f"check {check.check_id} did not run but claims an evidence tier",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    return findings
+
+
 def check_policy_version(context: RuleContext) -> list[ValidationFinding]:
     """Reject policy-version drift between the record, policy, and run."""
     record = context.record
@@ -1481,6 +1704,7 @@ ALL_RULES: tuple[RuleFunction, ...] = (
     check_recommendation,
     check_basis_refs,
     check_quarantine,
+    check_check_results,
     check_policy_version,
     check_parse_quality,
 )

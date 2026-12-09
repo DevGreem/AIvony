@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aivony.service import ReviewService
-from aivony.store import Database, Repository
+from aivony.store import SCHEMA_VERSION, Database, Repository
 from aivony.types import AppConfig, LLMCall, PaperStatus, Role
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -260,7 +260,7 @@ def test_v1_database_migrates_both_tables_without_losing_rows(tmp_path: Path) ->
     try:
         repository = Repository(database)
         version = database.connect().execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 2
+        assert version is not None and int(version[0]) == SCHEMA_VERSION
         quality = repository.get_parse_quality(_RUN_ID, "paper-a")
         assert [(page.file, page.page) for page in quality] == [("paper.pdf", 1)]
 

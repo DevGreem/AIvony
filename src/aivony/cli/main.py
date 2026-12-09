@@ -155,6 +155,13 @@ def review_command(
         bool,
         typer.Option("--mock", help="Replay recorded responses; no key needed."),
     ] = False,
+    no_checks: Annotated[
+        bool,
+        typer.Option(
+            "--no-checks",
+            help="Disable deterministic data checks and record them as not run.",
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Write one JSON document to stdout."),
@@ -191,7 +198,7 @@ def review_command(
         )
         resolved_out = service.resolve_out(folder)
         progress(f"reviewing {folder} -> {resolved_out}")
-        result = service.start(folder)
+        result = service.start(folder, checks_enabled=not no_checks)
     except AivonyError as error:
         print_error(error, as_json=as_json, debug=debug)
         raise typer.Exit(code=error.exit_code) from None
@@ -204,6 +211,7 @@ def review_command(
     else:
         typer.echo(f"run: {result.run_id}")
         typer.echo(f"output: {result.out_dir}")
+        typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
         for paper in result.papers:
             detail = f" ({paper.error})" if paper.error else ""
             typer.echo(
@@ -353,6 +361,7 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "ok": result.exit_code == 0,
         "run_id": result.run_id,
         "out_dir": result.out_dir,
+        "checks_enabled": result.checks_enabled,
         "exit_code": result.exit_code,
         "papers": [
             {

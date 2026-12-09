@@ -10,6 +10,7 @@ from pathlib import Path
 from aivony.policy import POLICY_VERSION, evidence_confidence
 from aivony.types import (
     BasisCode,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimStatus,
@@ -366,6 +367,103 @@ def test_missing_summary_section_fails_and_is_not_repaired() -> None:
 def test_missing_data_code_section_fails() -> None:
     record = _clean_record().model_copy(update={"data_code_check": DataCodeCheck()})
     _assert_rule(lint(record, _clean_resolver(), RUN_ID), "required_sections")
+
+
+def _with_check(record: DossierRecord, check: CheckResult) -> DossierRecord:
+    """Attach one structured check result to the data/code section."""
+    section = record.data_code_check.model_copy(update={"checks": [check]})
+    return record.model_copy(update={"data_code_check": section})
+
+
+def test_clean_dossier_with_a_resolved_check_passes() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=_evidence(s1, EvidenceTier.AUTHOR_DATA),
+    )
+
+    report = lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID)
+
+    assert report.findings == []
+    assert report.ok
+
+
+def test_invented_check_result_fails() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=None,
+    )
+
+    _assert_rule(
+        lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID),
+        "invented_check_result",
+    )
+
+
+def test_unrun_check_without_a_reason_fails() -> None:
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="none",
+        inputs={},
+        status=CheckStatus.NOT_RUN,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    _assert_rule(
+        lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID),
+        "check_results",
+    )
+
+
+def test_check_locator_in_quarantine_fails() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=_evidence(s1, EvidenceTier.AUTHOR_DATA),
+    )
+    resolver = FakeResolver(
+        spans=list(_base_spans()),
+        policy_version=POLICY_VERSION,
+        quarantined_pages={("paper.pdf", 1)},
+    )
+
+    report = lint(_with_check(_clean_record(), check), resolver, RUN_ID)
+
+    assert any("check K1 locator" in finding.message for finding in report.findings)
 
 
 def test_summary_over_150_words_fails() -> None:
