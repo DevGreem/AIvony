@@ -20,6 +20,7 @@ from .state import (
     Artifact,
     ConfigStore,
     ErrorView,
+    ExecutionEntryView,
     PaperView,
     RunOptions,
     RunSession,
@@ -1717,7 +1718,7 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
             ui.label("Sections not assessed: " + ", ".join(paper.sections_not_assessed)).classes(
                 "text-xs text-orange-8 whitespace-pre-wrap"
             ).mark(f"ui-paper-sections-{paper.paper_id}")
-        with ui.row().classes("items-center gap-4"):
+        with ui.row().classes("items-center gap-4 flex-wrap"):
             if paper.markdown.available:
                 ui.button(
                     "Open Dossier",
@@ -1727,6 +1728,7 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
                 ).props("color=primary").mark("ui-dossier-button")
             else:
                 ui.label(paper.markdown.note).classes("text-xs text-grey-7")
+            _execution_results_button(paper)
             if paper.validation.available:
                 ui.label(f"validation report: {paper.validation.path}").classes(
                     "text-xs text-orange-8 break-all"
@@ -1781,6 +1783,105 @@ def _checks_card(paper: PaperView) -> None:
             )
         for outcome in paper.checks.outcomes:
             ui.label(outcome).classes("text-xs text-grey-7")
+        _execution_results_button(paper)
+
+
+def _execution_results_button(paper: PaperView) -> None:
+    """Render the action that opens the read-only execution results dialog."""
+    ui.button(
+        "Ver resultados de ejecución",
+        on_click=lambda: _open_executions_dialog(paper),
+    ).props("outline").mark("ui-execution-results-button")
+
+
+def _open_executions_dialog(paper: PaperView) -> None:
+    """Open a modal, read-only dialog listing the paper's executions."""
+    executions = paper.executions
+    with (
+        ui.dialog() as dialog,
+        ui.card()
+        .classes("w-full max-w-4xl max-h-[85vh] overflow-y-auto")
+        .mark("ui-executions-dialog"),
+    ):
+        ui.label(f"Resultados de ejecución — {paper.paper_id}").classes(
+            "text-lg font-semibold break-all"
+        )
+        ui.label(
+            "Read-only view: no command is executed and no file is written. "
+            "Code and output are shown as bounded text."
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+        if not executions.available:
+            ui.label(executions.note).classes("text-grey-7 whitespace-pre-wrap")
+        elif not executions.entries:
+            ui.label("No code executions were recorded for this paper.").classes(
+                "text-grey-7 whitespace-pre-wrap"
+            )
+        else:
+            if executions.truncated:
+                ui.label(
+                    "Only the first 100 executions were recorded; older entries are not shown."
+                ).classes("text-xs text-orange-8 whitespace-pre-wrap")
+            for entry in executions.entries:
+                _execution_expansion(entry)
+        ui.button("Close", on_click=dialog.close)
+    dialog.open()
+
+
+def _execution_expansion(entry: ExecutionEntryView) -> None:
+    """Render one collapsed execution and build its body when expanded.
+
+    Deferring the body keeps a long execution list light: a collapsed entry
+    renders only its name and one-line result, never the code or output.
+    """
+    with (
+        ui.expansion(
+            f"{entry.name} — {entry.result_text}",
+            icon="terminal",
+        )
+        .classes("w-full")
+        .mark("ui-execution-entry") as expansion
+    ):
+        body = ui.column().classes("w-full gap-2")
+    built: list[bool] = []
+
+    def fill(event: Any) -> None:
+        """Render the entry body the first time it is expanded."""
+        if not bool(event.value) or built:
+            return
+        built.append(True)
+        with body:
+            _execution_body(entry)
+
+    expansion.on_value_change(fill)
+
+
+def _execution_body(entry: ExecutionEntryView) -> None:
+    """Render the executed code first, then the bounded output."""
+    if entry.code is not None:
+        ui.label("Code").classes("text-sm font-semibold")
+        ui.code(entry.code, language=entry.language).classes("w-full").mark("ui-execution-code")
+        if entry.code_truncated:
+            ui.label("Code truncated to the first 20,000 characters.").classes(
+                "text-xs text-orange-8"
+            )
+    else:
+        ui.label(
+            "Code not available: the executed source was not published in the artifact."
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+    if entry.output:
+        ui.label("Output (up to 20 lines)").classes("text-sm font-semibold")
+        ui.code(entry.output, language="text").classes("w-full").mark("ui-execution-output")
+        if entry.output_truncated:
+            ui.label("Output truncated; only the first 20 lines are shown.").classes(
+                "text-xs text-orange-8"
+            )
+    else:
+        ui.label("No output was recorded.").classes("text-xs text-grey-7")
+    with ui.row().classes("items-center gap-3 flex-wrap"):
+        ui.label(f"command: {entry.command}").classes("text-xs break-all")
+        ui.label(f"isolation: {entry.isolation_tier}").classes("text-xs")
+        if entry.failure_class:
+            ui.label(f"failure: {entry.failure_class}").classes("text-xs")
 
 
 def _markdown_artifact(title: str, artifact: Artifact) -> None:

@@ -131,6 +131,7 @@ from aivony.types import (
     DossierRecord,
     EvidenceCandidate,
     ExcludedFile,
+    ExecutionArtifact,
     FigureCaption,
     IsolationTier,
     LLMCall,
@@ -160,6 +161,11 @@ from aivony.validate.rules import validate_collection_summary
 from .config import config_hash
 from .debug_log import DebugLog
 from .errors import PreflightError
+from .executions import (
+    EXECUTION_ARTIFACT_FILENAME,
+    build_execution_artifact,
+    execution_artifact_json,
+)
 from .preflight import (
     REQUIRED_ROLES,
     VISION_MIN_CONTEXT,
@@ -1118,6 +1124,7 @@ class ReviewService:
         )
         parsed: ParsedDocument | None = parsed_override
         manifests: PageManifests | None = manifests_override
+        execution_artifact: ExecutionArtifact | None = None
         phase = "ingest"
 
         try:
@@ -1339,6 +1346,13 @@ class ReviewService:
                     resolver_enabled=manifest.resolve_enabled,
                     resource_slices=resolution.slices,
                 )
+                execution_artifact = build_execution_artifact(
+                    run_id=paths.run_id,
+                    paper_id=paper.paper_id,
+                    paper_dir=paper.path,
+                    executions=inspection.executions,
+                    audit=inspection.audit,
+                )
                 checks.extend(inspection.checks)
             spans_by_id = {span.span_id: span for span in manifests.visible_spans}
             dossier = apply_checks(dossier, checks, spans_by_id)
@@ -1432,6 +1446,7 @@ class ReviewService:
                 if manifests is None
                 else _RunResolver(repository, manifests, paper.paper_id),
                 replace_existing=replace_existing,
+                execution_artifact=execution_artifact,
             )
             self._record_paper(
                 repository,
@@ -1483,6 +1498,7 @@ class ReviewService:
                 dossier,
                 resolver,
                 replace_existing=replace_existing,
+                execution_artifact=execution_artifact,
             )
             self._record_paper(
                 repository,
@@ -1534,6 +1550,7 @@ class ReviewService:
             failed,
             resolver,
             replace_existing=replace_existing,
+            execution_artifact=execution_artifact,
         )
         validation_path = write_validation(paths, paper.paper_id, report)
         published["validation"] = str(validation_path)
@@ -2804,14 +2821,18 @@ def _ingest(folder: Path, manifest: Path | None) -> FileManifest:
 def _stored_paper_result(record: PaperRecord, paths: RunPaths) -> PaperResult:
     """Build the result of an already published paper on resume."""
     paper_dir = paths.out_dir / record.paper_id
+    dossier_paths = {
+        "json": str(paper_dir / "dossier.json"),
+        "markdown": str(paper_dir / "dossier.md"),
+    }
+    executions = paper_dir / EXECUTION_ARTIFACT_FILENAME
+    if executions.is_file():
+        dossier_paths["executions"] = str(executions)
     return PaperResult(
         paper_id=record.paper_id,
         status=record.status.value,
         validation_status=record.validation_status or "not_run",
-        dossier_paths={
-            "json": str(paper_dir / "dossier.json"),
-            "markdown": str(paper_dir / "dossier.md"),
-        },
+        dossier_paths=dossier_paths,
         error=record.failure_reason,
     )
 
@@ -3158,22 +3179,46 @@ def _publish(
     resolver: PlaceholderResolver,
     *,
     replace_existing: bool = False,
+    execution_artifact: ExecutionArtifact | None = None,
 ) -> dict[str, str]:
-    """Publish the canonical JSON and its Markdown view for one paper."""
+    """Publish the canonical JSON and its Markdown view for one paper.
+
+    An execution artifact, when present, joins the same staging directory and
+    therefore the same atomic rename. A re-review publishes only the executions
+    of that review; an artifact from an earlier attempt is not carried over.
+    """
+    files = {
+        "dossier.json": dossier_json(record),
+        "dossier.md": render_dossier(record, resolver),
+    }
+    artifact_json = _execution_artifact_payload(execution_artifact)
+    if artifact_json is not None:
+        files[EXECUTION_ARTIFACT_FILENAME] = artifact_json
     publish_dossier(
         paths,
         paper_id,
-        {
-            "dossier.json": dossier_json(record),
-            "dossier.md": render_dossier(record, resolver),
-        },
+        files,
         replace_existing=replace_existing,
     )
     paper_dir = paths.out_dir / paper_id
-    return {
+    published = {
         "json": str(paper_dir / "dossier.json"),
         "markdown": str(paper_dir / "dossier.md"),
     }
+    executions = paper_dir / EXECUTION_ARTIFACT_FILENAME
+    if executions.is_file():
+        published["executions"] = str(executions)
+    return published
+
+
+def _execution_artifact_payload(artifact: ExecutionArtifact | None) -> str | None:
+    """Serialize an artifact without letting it break dossier publication."""
+    if artifact is None:
+        return None
+    try:
+        return execution_artifact_json(artifact)
+    except Exception:  # noqa: BLE001 - the artifact is additive, the dossier is not
+        return None
 
 
 def _exit_code(results: list[PaperResult]) -> int:
