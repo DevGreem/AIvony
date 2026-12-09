@@ -3,16 +3,23 @@
 **Evidence-traced review of scientific papers:** every finding points to the
 exact paper, page, table, file, and line behind it.
 
-> Status: core review slice (M0–M1). The offline mock path needs no provider
-> key. The mock dossier, paper index, collection summary, and run log are
-> committed as expected artifacts.
+> Status: core review pipeline through the collection-artifact, quarantine, and
+> resilience slices. The offline mock path needs no provider key. A real
+> paper-01 run has been measured, but the final five-paper collection run is
+> **pending** and was blocked during packaging because `AIVONY_API_KEY` was
+> absent. The quality score is a **pre-change baseline** (2.57 / 5.0), not a
+> final score. The video link is `TODO`.
+>
+> Start with the [measured run](#measured-run-pre-change), the
+> [documented failure](docs/FAILURE.md), the [run details](docs/RUN_DETAILS.md),
+> and the [submission checklist](docs/SUBMISSION.md).
 
 ## Install
 
 Requires Python 3.12–3.14 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone <repository-url> aivony
+git clone https://github.com/DevGreem/AIvony.git aivony
 cd aivony
 uv sync --extra dev
 ```
@@ -73,6 +80,38 @@ the run-level
 [`run_log.json`](examples/expected_out/run_log.json). The mock
 responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
 can point `--mock` at another recording.
+
+## Measured run (pre-change)
+
+One real paper-01 run was measured with the `opencode` provider before the
+deterministic checks and collection artifacts on the current branch. It is a
+real measurement, but it is **not** the final five-paper collection run:
+
+| Field | Value |
+| --- | --- |
+| Run | `01_Meigs_2008_Type_2_Diabetes-20261209-044901-c162` |
+| Commit | `613ec9122977b24aa97e941ceea53908d6144559` |
+| Pipeline / policy / prompt | `0.1.0` / `1` / `1` |
+| Wall time | **247.4 s** |
+| Calls | 2 (1 extractor, 1 reviewer) |
+| Prompt + output tokens | **43,207 + 21,360 = 64,567** (17,980 reasoning) |
+| Claims | 8: 7 `Verified`, 1 `Cannot be assessed`, 0 `Contradicted` |
+| Validation | `ok` |
+| Evidence | 23 references, all `paper_table` |
+| Cost | **unavailable** — no `opencode` row in [`pricing.json`](pricing.json) |
+
+The collection is still a plan, not a run: 5 papers, 15 calls, 89,331 input
+tokens, cost unavailable. The plan underestimates paper-01 input tokens by
+3.09× and total tokens by 4.61×; the final run must replace the estimate. The
+run details, including per-role tokens and the cost rationale, are in
+[`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md). The real failure from the same
+period is documented in [`docs/FAILURE.md`](docs/FAILURE.md), and the pre-change
+quality score is in [`docs/QUALITY_SCORE.md`](docs/QUALITY_SCORE.md).
+
+> The committed [`config.example.toml`](config.example.toml) is an OpenRouter
+> example (`openrouter/auto`). The measured run used a local `opencode`
+> configuration with `deepseek-v4.1-flash` (classifier, extractor) and
+> `deepseek-v4-pro` (reviewer); see [`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md).
 
 ## Browser UI (optional)
 
@@ -567,8 +606,9 @@ uv run aivony review examples/mini_paper --mock --no-checks
   deterministic prose and the run continues.
 - Data and code execution is disabled (`execution_policy = "disabled"`).
   Deterministic checks run on visible CSV/workbook data without executing
-  anything; a claim that can only be checked by running a script records
-  `execution_disabled`, never a fabricated check.
+  anything; no sandbox or subprocess runs a paper's script. A claim that can
+  only be checked by running a script records `execution_disabled`, never a
+  fabricated check.
 - Each paper is reviewed independently. A partial run can be continued with
   `--resume <run-dir>`; the run database is the only checkpoint.
 - The mock path needs no key. Reviewing a paper from the local collection, kept
@@ -582,6 +622,44 @@ uv run aivony review examples/mini_paper --mock --no-checks
 - Rendered quotes are capped at 25 words; bounding boxes stay in JSON only.
   Instruction-like spans and warnings are reported in the dossier metadata and
   in the `## Safety flags` section.
+- The final five-paper collection run is **pending / blocked**: `AIVONY_API_KEY`
+  was absent during packaging. There is no measured collection time or cost yet.
+- The measured cost is **unavailable**, not zero: [`pricing.json`](pricing.json)
+  has no `opencode` rows. Add public prices or keep the honest unavailable value.
+- `plan` underestimates paper-01 input tokens by 3.09× and total tokens by
+  4.61×; do not treat the five-paper estimate as a measured budget.
+- The quality score is a **pre-change** baseline (2.57 / 5.0). The final score
+  and the two prompt iterations are pending.
+- The hardware used for the measured run is not recorded (`unknown`).
+- Older real output directories do not contain `run_log.json`; newer runs do.
+  The final collection run must publish it.
+
+## Submission documents
+
+| Document | Contents |
+| --- | --- |
+| [`docs/FAILURE.md`](docs/FAILURE.md) | The real `df06` overclaim, its locators, the linter rejection, the root cause, and the residual risk |
+| [`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md) | Provider, models, roles, commands, paper-01 metrics, collection plan, cost caveat |
+| [`docs/QUALITY_RUBRIC.md`](docs/QUALITY_RUBRIC.md) | Seven criteria, 1–5 descriptors, 4.0 threshold, scoring method |
+| [`docs/QUALITY_SCORE.md`](docs/QUALITY_SCORE.md) | Pre-change 2.57 score, per-criterion justification, pending iterations |
+| [`docs/WRITEUP.md`](docs/WRITEUP.md) | Kaggle Writeup draft with every required disclosure |
+| [`docs/VIDEO_SCRIPT.md`](docs/VIDEO_SCRIPT.md) | 3–5 minute script and shot list |
+| [`docs/SUBMISSION.md`](docs/SUBMISSION.md) | Pass/fail/pending checklist and the pending real calibration command |
+| [`scripts/check_submission.py`](scripts/check_submission.py) | Link, key, tracked-data, and mock-quickstart checks |
+
+## Video
+
+The video is not recorded yet. The script and shot list are in
+[`docs/VIDEO_SCRIPT.md`](docs/VIDEO_SCRIPT.md); the link below is a placeholder
+until it is uploaded and set to "anyone with the link":
+
+- **Video:** `TODO`
+
+Before submission, record the offline demo, show the dossier, the evidence and
+locators, quarantine, the linter/policy, the collection artifacts, run details,
+and the documented failure. Then replace this placeholder and the one in
+[`docs/WRITEUP.md`](docs/WRITEUP.md), and run
+`uv run python scripts/check_submission.py --strict`.
 
 ## Design
 
