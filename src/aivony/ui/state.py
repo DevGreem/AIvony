@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 
-from aivony.types import RunHistoryEntry
+from pydantic import ValidationError
+
+from aivony.types import ReasoningArtifact, RunHistoryEntry
 
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
@@ -214,6 +216,37 @@ class ChecksView:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningCallView:
+    """One captured reasoning trace, rendered as plain text by the screen.
+
+    ``model`` is optional because a provider may omit it; the screen decides
+    how to display a missing model.
+    """
+
+    role: str
+    model: str | None
+    text: str
+    reasoning_tokens: int
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningView:
+    """The reasoning traces published for one paper or the whole run.
+
+    ``available`` is ``False`` when no artifact was published, the file is
+    malformed, or no call was recorded; the screen then renders ``note``
+    instead of inventing content.
+    """
+
+    available: bool
+    calls: tuple[ReasoningCallView, ...]
+    truncated: bool
+    note: str | None
+    path: str
+
+
+@dataclass(frozen=True, slots=True)
 class PaperView:
     """Display data for one paper and its published dossier files."""
 
@@ -226,6 +259,7 @@ class PaperView:
     json_artifact: Artifact
     validation: Artifact
     checks: ChecksView
+    reasoning: ReasoningView
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +279,7 @@ class RunView:
     vision: str | None
     cache_hits: int
     debug_paths: tuple[str, ...]
+    collection_reasoning: ReasoningView
 
     def paper(self, paper_id: str) -> PaperView | None:
         """Return the view for ``paper_id`` or ``None`` when it is unknown."""
@@ -555,6 +590,63 @@ def build_run_view(result: RunResult) -> RunView:
         vision=vision,
         cache_hits=result.cache_hits,
         debug_paths=_debug_paths(base),
+        collection_reasoning=build_reasoning_view(
+            base / "reasoning" / "collection.json",
+            base,
+            label="Collection summary reasoning",
+        ),
+    )
+
+
+def build_reasoning_view(path: Path, base: Path, *, label: str) -> ReasoningView:
+    """Read and validate one published reasoning artifact.
+
+    A missing, out-of-tree, malformed, or empty artifact degrades to an
+    unavailable view with an explicit note; this function never raises.
+    """
+    artifact = read_artifact(path, base, label=label)
+    artifact_path = artifact.path or str(path)
+    if artifact.text is None:
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note=artifact.note,
+            path=artifact_path,
+        )
+    try:
+        document = ReasoningArtifact.model_validate_json(artifact.text)
+    except (ValidationError, ValueError, TypeError):
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: the reasoning artifact is malformed",
+            path=artifact_path,
+        )
+    if not document.calls:
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: no reasoning was recorded",
+            path=artifact_path,
+        )
+    return ReasoningView(
+        available=True,
+        calls=tuple(
+            ReasoningCallView(
+                role=call.role,
+                model=call.model,
+                text=call.reasoning,
+                reasoning_tokens=call.reasoning_tokens,
+                truncated=call.truncated,
+            )
+            for call in document.calls
+        ),
+        truncated=document.truncated,
+        note=None,
+        path=artifact_path,
     )
 
 
@@ -630,6 +722,11 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         json_artifact=json_artifact,
         validation=validation,
         checks=_checks_view(json_artifact),
+        reasoning=build_reasoning_view(
+            base / "reasoning" / f"{paper.paper_id}.json",
+            base,
+            label=f"{paper.paper_id} reasoning",
+        ),
     )
 
 
@@ -752,6 +849,8 @@ __all__ = [
     "ConfigSummary",
     "ErrorView",
     "PaperView",
+    "ReasoningCallView",
+    "ReasoningView",
     "ReviewServiceLike",
     "RunHistory",
     "RunHistoryEntry",
@@ -761,6 +860,7 @@ __all__ = [
     "ServiceFactory",
     "UiState",
     "build_config_summary",
+    "build_reasoning_view",
     "build_run_view",
     "escape_markdown",
     "read_artifact",
