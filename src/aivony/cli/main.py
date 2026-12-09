@@ -17,6 +17,8 @@ from aivony.service import (
     ConfigError,
     DoctorReport,
     PlanReport,
+    ReleaseHeldService,
+    ReleaseResult,
     ReviewService,
     RunResult,
     doctor,
@@ -283,6 +285,78 @@ def review_command(
     raise typer.Exit(code=result.exit_code)
 
 
+@app.command(name="release-held")
+def release_held_command(
+    run: Annotated[
+        Path,
+        typer.Option("--run", help="Run directory or run ID under the output root."),
+    ],
+    held: Annotated[
+        str | None,
+        typer.Option("--held", help="Held record ID to release, for example H1."),
+    ] = None,
+    span: Annotated[
+        str | None,
+        typer.Option("--span", help="Held span ID to release, for example S7."),
+    ] = None,
+    actor: Annotated[
+        str | None,
+        typer.Option("--actor", help="Who makes the release decision."),
+    ] = None,
+    reason: Annotated[
+        str | None,
+        typer.Option("--reason", help="Why the record is released."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Write one JSON document to stdout."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Append release events to debug.jsonl."),
+    ] = False,
+) -> None:
+    """Release one held page or span and re-review only its paper."""
+    try:
+        config = load_app_config()
+        service = ReleaseHeldService(config, debug=debug)
+        result = service.release(
+            run,
+            held=held,
+            span=span,
+            actor=actor,
+            reason=reason,
+        )
+    except AivonyError as error:
+        print_error(error, as_json=as_json, debug=debug)
+        raise typer.Exit(code=error.exit_code) from None
+    except Exception as error:  # noqa: BLE001 - never leak a traceback by default
+        print_error(error, as_json=as_json, debug=debug)
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        emit_json(_release_payload(result))
+    else:
+        target = f"held {result.held_id}" if result.held_id else f"span {result.span_id}"
+        typer.echo(f"run: {result.run_id}")
+        if result.paper_id is not None:
+            typer.echo(f"paper: {result.paper_id}")
+        typer.echo(f"release: {target}")
+        typer.echo(f"decision: {result.decision}")
+        if result.old_manifest_hash is not None or result.new_manifest_hash is not None:
+            version = "" if result.version is None else f" (version {result.version})"
+            typer.echo(
+                f"manifest: {result.old_manifest_hash or '-'} -> "
+                f"{result.new_manifest_hash or '-'}{version}"
+            )
+        if result.reason is not None:
+            typer.echo(f"reason: {result.reason}")
+        dossier = result.dossier_paths.get("json")
+        if dossier is not None:
+            typer.echo(f"dossier: {dossier}")
+    raise typer.Exit(code=result.exit_code)
+
+
 @app.command(name="ui")
 def ui_command(
     port: Annotated[
@@ -409,6 +483,27 @@ def _plan_payload(report: PlanReport) -> dict[str, Any]:
     }
 
 
+def _release_payload(result: ReleaseResult) -> dict[str, Any]:
+    """Serialize a release result for ``--json``."""
+    return {
+        "ok": result.exit_code == 0,
+        "run_id": result.run_id,
+        "out_dir": result.out_dir,
+        "paper_id": result.paper_id,
+        "held_id": result.held_id,
+        "span_id": result.span_id,
+        "decision": result.decision,
+        "old_manifest_hash": result.old_manifest_hash,
+        "new_manifest_hash": result.new_manifest_hash,
+        "version": result.version,
+        "prior_dossier_hash": result.prior_dossier_hash,
+        "dossier_paths": result.dossier_paths,
+        "artifacts": result.artifacts,
+        "reason": result.reason,
+        "exit_code": result.exit_code,
+    }
+
+
 def _run_payload(result: RunResult) -> dict[str, Any]:
     """Serialize a run result for ``--json``."""
     return {
@@ -448,4 +543,11 @@ def _pages_by_file(pages: dict[str, int]) -> str:
     return ", ".join(f"{name}: {count}" for name, count in sorted(pages.items()))
 
 
-__all__ = ["app", "doctor_command", "plan_command", "review_command", "ui_command"]
+__all__ = [
+    "app",
+    "doctor_command",
+    "plan_command",
+    "release_held_command",
+    "review_command",
+    "ui_command",
+]

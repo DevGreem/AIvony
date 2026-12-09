@@ -16,7 +16,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -31,6 +31,7 @@ TABLES: Final[tuple[str, ...]] = (
     "check_results",
     "model_calls",
     "quarantine",
+    "manifest_versions",
     "events",
 )
 
@@ -236,6 +237,20 @@ CREATE TABLE IF NOT EXISTS quarantine (
   PRIMARY KEY (paper_id, quarantine_id)
 );
 
+CREATE TABLE IF NOT EXISTS manifest_versions (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  visible_json TEXT NOT NULL,
+  held_json TEXT NOT NULL,
+  reason TEXT,
+  actor TEXT,
+  created_at TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  PRIMARY KEY (run_id, paper_id, version)
+);
+
 CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -249,6 +264,8 @@ CREATE INDEX IF NOT EXISTS idx_claims_run_paper ON claims (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file ON quarantine (file);
 CREATE INDEX IF NOT EXISTS idx_quarantine_page ON quarantine (page);
 CREATE INDEX IF NOT EXISTS idx_quarantine_span ON quarantine (span_id);
+CREATE INDEX IF NOT EXISTS idx_manifest_versions_active
+  ON manifest_versions (run_id, paper_id, active);
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events (run_id, seq);
 """
 

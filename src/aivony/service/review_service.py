@@ -25,6 +25,7 @@ from typing import Any, cast
 import aivony.policy as policy_module
 from aivony import __version__
 from aivony.classify import PageManifests, classify_pages
+from aivony.classify.manifests import page_file_map
 from aivony.ingest import FileManifest, PaperFolder, ingest_files, persist_visible
 from aivony.inspect import apply_checks, not_run_checks, run_checks
 from aivony.llm import (
@@ -87,6 +88,7 @@ from aivony.review.summary import (
 from aivony.store import (
     Database,
     LockError,
+    ManifestVersion,
     Repository,
     RunPaths,
     UnsafePathError,
@@ -112,6 +114,7 @@ from aivony.types import (
     LLMRequest,
     LLMResponse,
     Locator,
+    LocatorKind,
     PageQuality,
     PageSpan,
     PaperRecord,
@@ -205,6 +208,28 @@ class _BudgetedClient:
             raise
         self._budget.record(response.call)
         return response
+
+
+class _QuarantineArmedClient:
+    """Attach the run's quarantine bodies to every request of one paper.
+
+    The texts are exact page or span bodies kept only in memory; the gateway
+    refuses a request that contains one before any network call. They are never
+    written to an event, the store, the debug log, or a dossier.
+    """
+
+    def __init__(self, delegate: LLMClient, texts: list[str]) -> None:
+        self._delegate: LLMClient = delegate
+        self._texts: tuple[str, ...] = tuple(texts)
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Copy the request with the quarantine texts attached, then delegate."""
+        if not self._texts:
+            return self._delegate.complete(role, request)
+        merged = list(dict.fromkeys([*self._texts, *request.quarantine_texts]))
+        return self._delegate.complete(
+            role, request.model_copy(update={"quarantine_texts": merged})
+        )
 
 
 class _RunBudget:
@@ -348,7 +373,7 @@ class _RunBudget:
         return self._pricing.entry_for(provider_id, (model,), "paid", datetime.now(UTC).date())
 
 
-class _CallRecorder:
+class CallRecorder:
     """Persist each attempt with the run and paper it belongs to.
 
     Pipeline requests do not always carry ``run_id`` or ``paper_id``. The
@@ -509,6 +534,7 @@ class ReviewService:
                         "papers": [paper.paper_id for paper in ingested.papers],
                         "mock": self._mock,
                         "too_long_policy": self._too_long_policy,
+                        "checks_enabled": self._checks_enabled,
                         "budget": budget_config.model_dump(mode="json"),
                     },
                 )
@@ -560,12 +586,13 @@ class ReviewService:
                         "mock": self._mock,
                         "too_long_policy": self._too_long_policy,
                         "input_root": str(ingested.collection_root.resolve()),
+                        "checks_enabled": self._checks_enabled,
                     },
                 )
 
             assert paths is not None
             budget = _RunBudget(budget_config, self._config)
-            recorder = _CallRecorder(repository, paths.run_id, debug_log)
+            recorder = CallRecorder(repository, paths.run_id, debug_log)
             client = _BudgetedClient(self._client(recorder), budget)
             dossiers: list[DossierRecord] = []
             processed: set[str] = set()
@@ -845,7 +872,7 @@ class ReviewService:
                     fix="assign the role to a configured provider or pass --mock",
                 ) from None
 
-    def _client(self, recorder: _CallRecorder) -> LLMClient:
+    def _client(self, recorder: CallRecorder) -> LLMClient:
         """Build the injected, mock, or real client with the call recorder."""
         if self._llm is not None:
             return self._llm
@@ -867,6 +894,12 @@ class ReviewService:
         debug_log: DebugLog | None = None,
         *,
         replace_existing: bool = False,
+        parsed_override: ParsedDocument | None = None,
+        manifests_override: PageManifests | None = None,
+        publish_on_failure: bool = True,
+        record_manifest_version: bool = True,
+        metadata_extra: dict[str, Any] | None = None,
+        checks_enabled: bool | None = None,
     ) -> tuple[PaperResult, str | None, DossierRecord]:
         """Run one paper end to end, publishing either a dossier or a failure.
 
@@ -881,7 +914,14 @@ class ReviewService:
         model-authored text with placeholders intact; repair only expands them
         for the published JSON and Markdown. A lint failure leaves the failed
         system record with no verdicts in the store.
+
+        ``parsed_override`` and ``manifests_override`` let a release re-review
+        reuse the re-classified source; ``publish_on_failure=False`` keeps a
+        failed release from replacing the good dossier.
         """
+
+        if checks_enabled is not None:
+            self._checks_enabled = checks_enabled
 
         def log_event(event: str, payload: dict[str, Any]) -> None:
             """Write one debug event for this paper, when debug logging is on."""
@@ -891,8 +931,8 @@ class ReviewService:
 
         started_at = _now()
         repository.insert_event(paths.run_id, "paper_started", {"paper_id": paper.paper_id})
-        parsed: ParsedDocument | None = None
-        manifests: PageManifests | None = None
+        parsed: ParsedDocument | None = parsed_override
+        manifests: PageManifests | None = manifests_override
         phase = "ingest"
 
         try:
@@ -903,8 +943,9 @@ class ReviewService:
                     "warnings": list(ingest_warnings),
                 },
             )
-            phase = "parse"
-            parsed = parse_folder(paper.files, paper.paper_id, paper.path)
+            if parsed is None:
+                phase = "parse"
+                parsed = parse_folder(paper.files, paper.paper_id, paper.path)
             log_event(
                 "parse",
                 {
@@ -917,8 +958,9 @@ class ReviewService:
                     ],
                 },
             )
-            phase = "classify"
-            manifests = classify_pages(parsed)
+            if manifests is None:
+                phase = "classify"
+                manifests = classify_pages(parsed)
             log_event(
                 "classify",
                 {
@@ -947,15 +989,37 @@ class ReviewService:
                     ],
                 },
             )
+            if (
+                record_manifest_version
+                and repository.get_active_manifest_version(paths.run_id, paper.paper_id) is None
+            ):
+                repository.insert_manifest_version(
+                    ManifestVersion(
+                        run_id=paths.run_id,
+                        paper_id=paper.paper_id,
+                        version=1,
+                        hash=manifests.visible_hash,
+                        visible=_visible_manifest_ids(parsed, manifests),
+                        held=[asdict(record) for record in manifests.held],
+                        reason="initial",
+                        actor="run",
+                        created_at=_now(),
+                        active=True,
+                    )
+                )
 
+            paper_client = _QuarantineArmedClient(
+                client,
+                _quarantine_texts(parsed, manifests),
+            )
             phase = "extract"
-            claims = extract_claims(parsed, manifests.visible_spans, client, policy_module)
+            claims = extract_claims(parsed, manifests.visible_spans, paper_client, policy_module)
             log_event(
                 "claims_extracted",
                 {"claims": [claim.model_dump(mode="json") for claim in claims]},
             )
             phase = "classify_claims"
-            typed_claims = classify_types(claims, client, policy_module)
+            typed_claims = classify_types(claims, paper_client, policy_module)
             log_event(
                 "claims_typed",
                 {"claims": [claim.model_dump(mode="json") for claim in typed_claims]},
@@ -972,10 +1036,12 @@ class ReviewService:
                     typed_claims,
                     too_long,
                     ingest_warnings,
-                    client,
+                    paper_client,
                     debug_log,
                     log_event,
                     replace_existing=replace_existing,
+                    publish_on_failure=publish_on_failure,
+                    metadata_extra=metadata_extra,
                 )
             candidates: list[tuple[str, EvidenceCandidate]] = []
             derived_values: list[DerivedValue] = []
@@ -998,7 +1064,7 @@ class ReviewService:
                 parsed,
                 manifests.visible_spans,
                 typed_claims,
-                client,
+                paper_client,
                 policy_module,
                 manifest,
                 derived_sink=derived_values.append,
@@ -1011,6 +1077,7 @@ class ReviewService:
                     "metadata": {
                         **dossier.metadata,
                         "warnings": _merged_warnings(ingest_warnings, manifests),
+                        **(metadata_extra or {}),
                     },
                 }
             )
@@ -1086,6 +1153,18 @@ class ReviewService:
             ).model_copy(
                 update={"metadata": {"warnings": _merged_warnings(ingest_warnings, manifests)}}
             )
+            if not publish_on_failure:
+                return (
+                    PaperResult(
+                        paper_id=paper.paper_id,
+                        status=failed.status.value,
+                        validation_status="not_run",
+                        dossier_paths={},
+                        error=reason,
+                    ),
+                    f"{paper.paper_id}: {reason}",
+                    failed,
+                )
             published = _publish(
                 paths,
                 paper.paper_id,
@@ -1178,6 +1257,18 @@ class ReviewService:
         ).model_copy(
             update={"metadata": {"warnings": _merged_warnings(ingest_warnings, manifests)}}
         )
+        if not publish_on_failure:
+            return (
+                PaperResult(
+                    paper_id=paper.paper_id,
+                    status=failed.status.value,
+                    validation_status=_VALIDATION_FAILED,
+                    dossier_paths={},
+                    error=_VALIDATION_FAILED,
+                ),
+                f"{paper.paper_id}: {_VALIDATION_FAILED}",
+                failed,
+            )
         published = _publish(
             paths,
             paper.paper_id,
@@ -1213,6 +1304,84 @@ class ReviewService:
             ),
             f"{paper.paper_id}: {_VALIDATION_FAILED}",
             failed,
+        )
+
+    def rereview_for_release(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        manifest: RunManifest,
+        paper: PaperFolder,
+        ingest_warnings: list[str],
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        recorder: CallRecorder,
+        *,
+        checks_enabled: bool = True,
+        metadata_extra: dict[str, Any] | None = None,
+        debug_log: DebugLog | None = None,
+    ) -> tuple[PaperResult, str | None, DossierRecord]:
+        """Re-review one paper with a released manifest, never publishing a failure.
+
+        This is the release variant of the per-paper pipeline: it reuses the
+        re-parsed source and the new manifest, keeps the prior dossier on any
+        failure, and does not write a new manifest version (the release service
+        does that only after this returns a validated result).
+        """
+        if self._llm is not None:
+            client = self._llm
+        else:
+            self._preflight()
+            client = self._client(recorder)
+        self._too_long_policy = manifest.too_long_policy or "stop"
+        return self._review_paper(
+            repository,
+            paths,
+            manifest,
+            client,
+            paper,
+            ingest_warnings,
+            debug_log,
+            replace_existing=True,
+            parsed_override=parsed,
+            manifests_override=manifests,
+            publish_on_failure=False,
+            record_manifest_version=False,
+            metadata_extra=metadata_extra,
+            checks_enabled=checks_enabled,
+        )
+
+    def publish_release_artifacts(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        manifest: RunManifest,
+        ingested: FileManifest,
+        client: LLMClient | None,
+        errors: list[str],
+        recorder: CallRecorder,
+    ) -> dict[str, str]:
+        """Regenerate the collection artifacts after a successful release."""
+        if client is None:
+            if self._llm is not None:
+                client = self._llm
+            else:
+                self._preflight()
+                client = self._client(recorder)
+        recorder.begin_run_scope()
+        dossiers: list[DossierRecord] = []
+        for paper in ingested.papers:
+            dossier = _load_dossier(paths.out_dir / paper.paper_id / "dossier.json")
+            if dossier is not None:
+                dossiers.append(dossier)
+        return self._publish_collection_artifacts(
+            repository,
+            paths,
+            manifest,
+            ingested,
+            dossiers,
+            client,
+            errors,
         )
 
     def _too_long_estimate(
@@ -1253,6 +1422,8 @@ class ReviewService:
         log_event: Callable[[str, dict[str, Any]], None],
         *,
         replace_existing: bool,
+        publish_on_failure: bool = True,
+        metadata_extra: dict[str, Any] | None = None,
     ) -> tuple[PaperResult, str | None, DossierRecord]:
         """Apply the effective too-long policy and publish an honest record."""
         del claims
@@ -1308,6 +1479,8 @@ class ReviewService:
             )
 
         resolver = _RunResolver(repository, manifests, paper.paper_id)
+        if metadata_extra:
+            record = record.model_copy(update={"metadata": {**record.metadata, **metadata_extra}})
         report = lint(record, resolver, paths.run_id)
         log_event(
             "too_long",
@@ -1327,6 +1500,18 @@ class ReviewService:
                 parse_quality=_parse_quality(parsed),
                 excluded_files=_excluded_files(manifests),
             ).model_copy(update={"metadata": {"warnings": warnings}})
+            if not publish_on_failure:
+                return (
+                    PaperResult(
+                        paper_id=paper.paper_id,
+                        status=failed.status.value,
+                        validation_status=_VALIDATION_FAILED,
+                        dossier_paths={},
+                        error="too_long_invalid",
+                    ),
+                    f"{paper.paper_id}: too_long_invalid",
+                    failed,
+                )
             published = _publish(
                 paths,
                 paper.paper_id,
@@ -2098,6 +2283,74 @@ def _merged_warnings(ingest_warnings: list[str], manifests: PageManifests | None
     if manifests is not None:
         values.extend(manifests.warnings)
     return sorted(dict.fromkeys(values))
+
+
+def _visible_manifest_ids(
+    parsed: ParsedDocument,
+    manifests: PageManifests,
+) -> dict[str, list[str]]:
+    """Return the stable IDs of the visible files, pages, and spans."""
+    files = sorted(record.path for record in parsed.files if record.visible)
+    pages = [f"{file}:{page}" for file, page in manifests.visible_pages]
+    spans = [
+        span.span_id
+        for span in sorted(
+            manifests.visible_spans,
+            key=lambda item: (item.file, item.page or 0, item.span_id),
+        )
+    ]
+    return {"files": files, "pages": pages, "spans": spans}
+
+
+def _quarantine_texts(
+    parsed: ParsedDocument,
+    manifests: PageManifests,
+) -> list[str]:
+    """Return the exact quarantined bodies held only in memory for the guard.
+
+    The texts are looked up from the parsed pages and spans that produced each
+    quarantine record. They are never stored, logged, or rendered; the gateway
+    uses them only to refuse an accidental leak before the network call.
+    """
+    texts: list[str] = []
+    seen: set[str] = set()
+
+    def add(text: str) -> None:
+        cleaned = text.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            texts.append(cleaned)
+
+    spans_by_id = {span.span_id: span for span in parsed.spans}
+    page_texts: dict[tuple[str, int], str] = {}
+    for span in parsed.spans:
+        if span.kind is LocatorKind.PAGE_SPAN and span.page is not None:
+            page_texts.setdefault((span.file, span.page), span.text)
+    page_files = page_file_map(parsed)
+
+    for record in manifests.quarantine:
+        if record.span_id is not None:
+            span = spans_by_id.get(record.span_id)
+            if span is not None:
+                add(span.text)
+            continue
+        if record.page is not None:
+            page_text = page_texts.get((record.file, record.page))
+            if page_text is not None:
+                add(page_text)
+                continue
+            for index, page in enumerate(parsed.pages):
+                if page.page == record.page and page_files[index] == record.file:
+                    add(page.text)
+                    break
+            continue
+        for index, page in enumerate(parsed.pages):
+            if page_files[index] == record.file:
+                add(page.text)
+        for span in parsed.spans:
+            if span.file == record.file:
+                add(span.text)
+    return texts
 
 
 def _synthesis_debug(record: DossierRecord) -> dict[str, Any]:

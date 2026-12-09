@@ -33,14 +33,15 @@ from .rules import LabelResult, classify_file, classify_header
 
 @dataclass(frozen=True)
 class HeldRecord:
-    """A page kept out of the visible manifest pending an explicit release."""
+    """A page or span kept out of the manifest pending an explicit release."""
 
     held_id: str
     paper_id: str
     file: str
-    page: int
+    page: int | None
     reason: str
     redacted_header: str
+    span_id: str | None = None
 
 
 # Only spans that can carry a heading are scanned; a table or sheet cell with
@@ -79,12 +80,19 @@ class _QuarantineIds:
         return f"Q{self.value}"
 
 
-def classify_pages(parsed: ParsedDocument) -> PageManifests:
+def classify_pages(
+    parsed: ParsedDocument,
+    *,
+    released_pages: frozenset[tuple[str, int]] = frozenset(),
+    released_spans: frozenset[str] = frozenset(),
+) -> PageManifests:
     """Classify every page and span of one parsed paper.
 
     The rules can only narrow visibility: files already excluded by ingestion
     stay out, and every added exclusion is recorded in the quarantine manifest,
-    the held list, or the excluded-file list.
+    the held list, or the excluded-file list. A released page or span is the
+    one exception: when the rules still hold it, the override adds it to the
+    visible manifest. Prohibited labels always win over a release.
     """
     warnings: list[str] = list(parsed.warnings)
     quarantine: list[QuarantineRecord] = []
@@ -117,6 +125,9 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
             excluded.append(excluded_page(file, page.page, result))
             warnings.append(f"quarantined page {page.page} of {file}: {result.label}")
         elif result.held:
+            if key in released_pages:
+                warnings.append(f"released held page {page.page} of {file}: {result.reason}")
+                continue
             held_pages.add(key)
             held.append(
                 HeldRecord(
@@ -155,7 +166,26 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
             excluded.append(excluded_span(span.file, span.page, span.span_id, result))
             warnings.append(f"quarantined span {span.span_id} ({span.file}): {result.label}")
         elif result.held:
+            # Releasing a page also releases its page-level span: that span is
+            # the parsed representation of the page the user just released.
+            page_released = (
+                key is not None and key in released_pages and span.kind is LocatorKind.PAGE_SPAN
+            )
+            if span.span_id in released_spans or page_released:
+                warnings.append(f"released held span {span.span_id} ({span.file}): {result.reason}")
+                continue
             held_spans.add(span.span_id)
+            held.append(
+                HeldRecord(
+                    held_id=f"H{len(held) + 1}",
+                    paper_id=parsed.paper_id,
+                    file=span.file,
+                    page=span.page,
+                    reason=result.reason,
+                    redacted_header=result.redacted_header or "",
+                    span_id=span.span_id,
+                )
+            )
             excluded.append(excluded_span(span.file, span.page, span.span_id, result))
             warnings.append(f"held span {span.span_id} ({span.file}): {result.reason}")
 
@@ -222,6 +252,7 @@ def classify_pages(parsed: ParsedDocument) -> PageManifests:
         excluded_files=excluded,
         visible_hash=visible_manifest_hash(parsed.files, visible_pages, visible_spans),
         warnings=warnings,
+        visible_pages=[(file, page) for file, page, _ in visible_pages],
     )
 
 

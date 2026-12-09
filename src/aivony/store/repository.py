@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, cast
 
 from aivony.types import (
@@ -96,6 +97,27 @@ def _load_bbox(raw: object) -> tuple[float, float, float, float] | None:
         raise TypeError("stored bounding box must have four numbers")
     items = cast(list[Any], value)
     return (float(items[0]), float(items[1]), float(items[2]), float(items[3]))
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestVersion:
+    """One immutable visible-manifest version of a paper.
+
+    ``visible`` holds the IDs of the visible files, pages, and spans. ``held``
+    holds the serialized held records, including a held span's ``span_id``.
+    The active version is the highest ``version`` with ``active`` set.
+    """
+
+    run_id: str
+    paper_id: str
+    version: int
+    hash: str
+    visible: dict[str, list[str]]
+    held: list[dict[str, Any]]
+    reason: str | None
+    actor: str | None
+    created_at: str
+    active: bool
 
 
 class Repository:
@@ -875,6 +897,123 @@ class Repository:
         row = self.db.connect().execute(query, tuple(parameters)).fetchone()
         return row is not None
 
+    # Manifest versions ----------------------------------------------------
+
+    def insert_manifest_version(self, record: ManifestVersion) -> None:
+        """Insert one immutable version, deactivating older active rows first."""
+        with self.db.transaction() as conn:
+            if record.active:
+                _ = conn.execute(
+                    """
+                    UPDATE manifest_versions SET active = 0
+                    WHERE run_id = ? AND paper_id = ? AND active = 1
+                    """,
+                    (record.run_id, record.paper_id),
+                )
+            _ = conn.execute(
+                """
+                INSERT INTO manifest_versions (
+                    run_id, paper_id, version, hash, visible_json, held_json,
+                    reason, actor, created_at, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.paper_id,
+                    record.version,
+                    record.hash,
+                    _dumps(record.visible),
+                    _dumps(record.held),
+                    record.reason,
+                    record.actor,
+                    record.created_at,
+                    1 if record.active else 0,
+                ),
+            )
+
+    def get_manifest_version(
+        self,
+        run_id: str,
+        paper_id: str,
+        version: int,
+    ) -> ManifestVersion | None:
+        """Return one stored manifest version, if it exists."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ? AND version = ?
+                """,
+                (run_id, paper_id, version),
+            )
+            .fetchone()
+        )
+        return None if row is None else _manifest_from_row(row)
+
+    def get_active_manifest_version(self, run_id: str, paper_id: str) -> ManifestVersion | None:
+        """Return the active manifest version of one paper, if any."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ? AND active = 1
+                ORDER BY version DESC LIMIT 1
+                """,
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        return None if row is None else _manifest_from_row(row)
+
+    def list_active_manifest_versions(self, run_id: str) -> list[ManifestVersion]:
+        """Return every paper's active manifest version in a run."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND active = 1
+                ORDER BY paper_id, version
+                """,
+                (run_id,),
+            )
+            .fetchall()
+        )
+        return [_manifest_from_row(row) for row in rows]
+
+    def list_manifest_versions(self, run_id: str, paper_id: str) -> list[ManifestVersion]:
+        """Return every stored version of one paper, oldest first."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY version
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [_manifest_from_row(row) for row in rows]
+
+    def next_manifest_version(self, run_id: str, paper_id: str) -> int:
+        """Return the next version number for one paper (1 when none exists)."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+                FROM manifest_versions WHERE run_id = ? AND paper_id = ?
+                """,
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        return 1 if row is None else int(row["next_version"])
+
     # Events ---------------------------------------------------------------
 
     def get_event_record(self, run_id: str, kind: str) -> dict[str, Any] | None:
@@ -926,6 +1065,22 @@ class Repository:
         if row is None:
             return None
         return str(row["policy_version"])
+
+
+def _manifest_from_row(row: sqlite3.Row) -> ManifestVersion:
+    """Rebuild one manifest-version row into its typed record."""
+    return ManifestVersion(
+        run_id=str(row["run_id"]),
+        paper_id=str(row["paper_id"]),
+        version=int(row["version"]),
+        hash=str(row["hash"]),
+        visible=cast(dict[str, list[str]], _loads_object(str(row["visible_json"]))),
+        held=[cast(dict[str, Any], item) for item in _loads_list(str(row["held_json"]))],
+        reason=_optional_str(row["reason"]),
+        actor=_optional_str(row["actor"]),
+        created_at=str(row["created_at"]),
+        active=bool(row["active"]),
+    )
 
 
 def _span_from_row(row: sqlite3.Row) -> Span:

@@ -26,7 +26,7 @@ from .files import (
     write_validation,
 )
 from .migrations import SCHEMA_VERSION, TABLES, migrate
-from .repository import Repository
+from .repository import ManifestVersion, Repository
 
 __all__ = [
     "DEFAULT_DATA_ROOT",
@@ -40,6 +40,7 @@ __all__ = [
     "VALIDATION_FILENAME",
     "Database",
     "LockError",
+    "ManifestVersion",
     "Repository",
     "Roots",
     "RunPaths",

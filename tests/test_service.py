@@ -23,7 +23,7 @@ from aivony.service import (
     format_error,
 )
 from aivony.service.review_service import (
-    _CallRecorder,  # pyright: ignore[reportPrivateUsage]
+    CallRecorder,
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
 from aivony.store import Database, Repository
@@ -911,7 +911,7 @@ def test_call_recorder_clears_paper_scope_for_run_level_calls(tmp_path: Path) ->
                 started_at="2025-01-01T00:00:00+00:00",
             )
         )
-        recorder = _CallRecorder(repository, "run")
+        recorder = CallRecorder(repository, "run")
         recorder.begin_paper("mini_paper")
         recorder.begin_run_scope()
         recorder(
