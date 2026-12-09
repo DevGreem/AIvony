@@ -95,7 +95,7 @@ because the dossier is lint-clean.
 > run publishes one dossier pair per paper and three collection artifacts. The
 > mock run is a regression check, not evidence about a real paper.
 
-### 1:40–2:25 — Anatomy of a dossier and the evidence path
+### 1:40–2:20 — Anatomy of a dossier and the evidence path
 
 **On screen:** open `examples/expected_out/mini_paper/dossier.md` or
 `"$OUT/mini_paper/dossier.md"` and scroll slowly:
@@ -118,7 +118,21 @@ because the dossier is lint-clean.
 > of pretending a number was checked. The excluded-files table shows the
 > correction that never reached the reviewer.
 
-### 2:25–2:50 — Policy and linter
+### 2:20–2:35 — Deterministic data checks
+
+**On screen:** open the README's "Deterministic data checks" section. Point at
+the five templates and at the `execution_disabled` line in the mock dossier.
+
+**Narration:**
+
+> Data checks are deterministic. Five templates compare a claim with visible
+> tabular data: row count, column sum, a rate, a group comparison, and a reported
+> delta. At most two run per paper. The stage makes no model call and runs no
+> code, so a script-dependent claim stays `execution_disabled` instead of
+> receiving a fabricated result. When a check does run, its file, sheet, columns,
+> computed value, and locator are recorded.
+
+### 2:35–3:00 — Policy and linter
 
 **On screen:** show the evidence matrix heading in
 `docs/design/aivony.md`, then the linter findings quoted in
@@ -134,7 +148,7 @@ because the dossier is lint-clean.
 > the dossier and the run published a failed record instead. The current
 > synthesis pass downgrades that row before lint.
 
-### 2:50–3:15 — Quarantine
+### 3:00–3:20 — Quarantine
 
 **On screen:** show the `## Excluded files` and `## Safety flags` sections of the
 mock dossier, then the "Quarantine and held releases" section of the README.
@@ -147,7 +161,7 @@ mock dossier, then the "Quarantine and held releases" section of the README.
 > ambiguous page is held for an explicit release decision, not silently allowed.
 > The dossier records what was excluded, with a label and a reason.
 
-### 3:15–3:45 — Collection artifacts and run details
+### 3:20–3:50 — Collection artifacts and run details
 
 **On screen:** show `index.md`, `collection_summary.md`, and a collapsed
 `run_log.json` (or `jq` keys). Then open `docs/RUN_DETAILS.md` and point at the
@@ -169,7 +183,7 @@ python -m json.tool "$OUT/run_log.json" | head -60
 > 247 seconds, two calls, about 64,600 tokens, and cost unavailable because the
 > provider has no price row. The final five-paper run is still pending.
 
-### 3:45–4:15 — Failure and limitations
+### 3:50–4:20 — Failure and limitations
 
 **On screen:** open `docs/FAILURE.md` and `docs/QUALITY_SCORE.md`. Point at the
 claim IDs, locators, linter lines, and the pre-change `2.57 / 5.0` score.
@@ -184,7 +198,7 @@ claim IDs, locators, linter lines, and the pre-change `2.57 / 5.0` score.
 > prompt iterations are pending because the provider key was absent during
 > packaging.
 
-### 4:15–4:40 — Close
+### 4:20–4:45 — Close
 
 **On screen:** README links table, `docs/SUBMISSION.md`, repository URL.
 

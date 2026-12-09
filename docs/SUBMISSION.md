@@ -19,12 +19,13 @@ real-provider step is being checked.
 | 10 | Quality rubric is explicit | **PASS** | [`QUALITY_RUBRIC.md`](QUALITY_RUBRIC.md): seven criteria, 1–5 descriptors, 4.0 threshold, scoring method | Add the missing descriptor or criterion |
 | 11 | Quality score is recorded and labelled | **PASS** | [`QUALITY_SCORE.md`](QUALITY_SCORE.md): 2.57 pre-change, per-criterion table, no prompt iterations | Re-score after the final run; keep the pre-change baseline |
 | 12 | Writeup covers the required disclosures | **PASS** | [`WRITEUP.md`](WRITEUP.md): problem, approach, models, providers, time/cost, failure, data use, limitations, repo link | Add the missing disclosure |
-| 13 | Video recorded, uploaded, and linked | **PENDING** | `TODO` video cell in [`WRITEUP.md`](WRITEUP.md) and the README video section; shot list in [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md) | Record, upload, set link sharing, and replace both links |
-| 14 | Every relative documentation link resolves | **PASS** | `uv run python scripts/check_submission.py` | Fix the path or remove the link |
-| 15 | No `TODO` remains before the deadline | **PENDING** | `uv run python scripts/check_submission.py --strict` currently reports the video placeholders | Replace the video links and re-run |
-| 16 | Tests, lint, types, OpenSpec, hygiene pass | **PASS** | Commands in the "Verification" block below | Fix the failure before submitting |
-| 17 | Final commit hash is recorded in the writeup | **PENDING** | Add the hash to [`WRITEUP.md`](WRITEUP.md) and this checklist after the last commit | Commit the docs, then record the hash |
-| 18 | Kaggle Writeup and Project links submitted | **PENDING** | External action on the Kaggle competition page | Paste the public repository and video links, then submit |
+| 13 | Credits list dependencies, providers, and competition data | **PASS** | [`CREDITS.md`](../CREDITS.md): runtime/dev/UI dependencies, `opencode` measured models, OpenRouter example, competition-data credit, price-data caveat | Add the missing dependency, provider, or data credit |
+| 14 | Video recorded, uploaded, and linked | **PENDING** | `TODO` video cell in [`WRITEUP.md`](WRITEUP.md) and the README video section; shot list in [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md) | Record, upload, set link sharing, and replace both links |
+| 15 | Every relative documentation link resolves | **PASS** | `uv run python scripts/check_submission.py` | Fix the path or remove the link |
+| 16 | No `TODO` remains before the deadline | **PENDING** | `uv run python scripts/check_submission.py --strict` currently reports the video placeholders | Replace the video links and re-run |
+| 17 | Tests, lint, types, OpenSpec, hygiene pass | **PASS** | Commands in the "Verification" block below | Fix the failure before submitting |
+| 18 | Final commit hash is recorded in the writeup | **PENDING** | Add the hash to [`WRITEUP.md`](WRITEUP.md) and this checklist after the last commit | Commit the docs, then record the hash |
+| 19 | Kaggle Writeup and Project links submitted | **PENDING** | External action on the Kaggle competition page | Paste the public repository and video links, then submit |
 
 ## Verification
 
