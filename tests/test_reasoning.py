@@ -19,6 +19,7 @@ from aivony.types import (
     LLMRequest,
     LLMResponse,
     ReasoningArtifact,
+    ReasoningProgress,
     Role,
 )
 
@@ -122,6 +123,96 @@ def test_paper_scope_writes_schema_artifact(tmp_path: Path) -> None:
     assert call.reasoning == "traza del revisor"
     assert call.reasoning_tokens == 7
     assert call.truncated is False
+
+
+def test_recorded_call_is_reported_live(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    events: list[ReasoningProgress] = []
+    response = _response(reasoning="traza viva", paper_id="paper-1")
+    recorder = ReasoningRecorder(
+        _FakeClient([response]),
+        out,
+        "run-1",
+        on_reasoning=events.append,
+    )
+
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.kind == "reasoning"
+    assert event.run_id == "run-1"
+    assert event.paper_id == "paper-1"
+    assert event.call == _load(out / ".reasoning" / "papers" / "paper-1.json").calls[0]
+    assert event.call.reasoning == "traza viva"
+
+
+def test_run_scope_reports_no_paper(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    events: list[ReasoningProgress] = []
+    recorder = ReasoningRecorder(
+        _FakeClient([_response(reasoning="resumen")]),
+        out,
+        "run-1",
+        on_reasoning=events.append,
+    )
+    recorder.begin_run_scope()
+
+    _ = recorder.complete(Role.SUMMARIZER, _request())
+
+    assert len(events) == 1
+    assert events[0].paper_id is None
+    assert events[0].call.call_id == "call-1"
+
+
+def test_failing_sink_leaves_run_and_artifact_untouched(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    response = _response()
+    seen: list[ReasoningProgress] = []
+
+    def fail(event: ReasoningProgress) -> None:
+        seen.append(event)
+        raise RuntimeError("listener down")
+
+    recorder = ReasoningRecorder(
+        _FakeClient([response]),
+        out,
+        "run-1",
+        on_reasoning=fail,
+    )
+
+    result = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+
+    assert result is response
+    assert len(seen) == 1
+    artifact = _load(out / ".reasoning" / "papers" / "paper-1.json")
+    assert [call.call_id for call in artifact.calls] == ["call-1"]
+
+
+def test_unrecorded_calls_emit_no_event(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    events: list[ReasoningProgress] = []
+    recorder = ReasoningRecorder(
+        _FakeClient(
+            [
+                _response(call_id="empty", reasoning="  \n\t "),
+                _response(call_id="dup", reasoning="primera"),
+                _response(call_id="dup", reasoning="repetida"),
+                _response(call_id="unsafe", reasoning="fuera"),
+            ]
+        ),
+        out,
+        "run-1",
+        on_reasoning=events.append,
+    )
+
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="../escape"))
+
+    assert [event.call.call_id for event in events] == ["dup"]
+    assert not (tmp_path / "escape.json").exists()
 
 
 def test_paper_scope_falls_back_to_current_paper(tmp_path: Path) -> None:
@@ -384,3 +475,29 @@ def test_service_writes_paper_reasoning_and_dossier(tmp_path: Path) -> None:
     assert len(artifact.calls) == 3
     assert {call.role for call in artifact.calls} == {"extractor", "classifier", "reviewer"}
     assert all(call.reasoning == "razonamiento sintético" for call in artifact.calls)
+
+
+def test_service_streams_reasoning_while_publishing(tmp_path: Path) -> None:
+    responses = load_mock_responses(_MOCK_RESPONSES)
+    client = MockLLMClient(
+        responses,
+        reasoning={key: "razonamiento sintético" for key in responses},
+    )
+    out = tmp_path / "run"
+    events: list[ReasoningProgress] = []
+
+    result = ReviewService(
+        AppConfig(data_root=str(tmp_path / "data")),
+        mock=True,
+        out=out,
+        llm=client,
+    ).start(_MINI_PAPER, progress=events.append)
+
+    assert result.exit_code == 0, result.errors
+    assert result.papers[0].validation_status == "ok"
+    assert Path(result.papers[0].dossier_paths["json"]).is_file()
+    paper_events = [event for event in events if event.paper_id is not None]
+    assert paper_events
+    assert all(event.run_id == result.run_id for event in events)
+    artifact = _load(out / ".reasoning" / "papers" / "mini_paper.json")
+    assert [event.call for event in paper_events] == artifact.calls

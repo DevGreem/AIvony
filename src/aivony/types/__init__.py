@@ -74,8 +74,10 @@ from .reasoning import (
     MAX_REASONING_CHARS_PER_ARTIFACT,
     MAX_REASONING_CHARS_PER_CALL,
     REASONING_SCHEMA_VERSION,
+    ProgressSink,
     ReasoningArtifact,
     ReasoningCall,
+    ReasoningProgress,
 )
 from .resources import FetchRecord, ResourceCard, ResourceIdentifier, ResourceSlice, ResourceTable
 from .run import (
@@ -156,12 +158,14 @@ __all__ = [
     "PageSpan",
     "PaperRecord",
     "PaperStatus",
+    "ProgressSink",
     "ProviderConfig",
     "QuantitativeClaim",
     "QuarantineRecord",
     "Question",
     "ReasoningArtifact",
     "ReasoningCall",
+    "ReasoningProgress",
     "Recommendation",
     "RecommendationDecision",
     "ReportingGap",
