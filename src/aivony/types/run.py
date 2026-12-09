@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .enums import EvidenceTier, IsolationTier, PaperStatus, Role
 
@@ -354,6 +354,21 @@ class LLMToolSpec(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict[str, Any])
 
 
+class LLMImage(BaseModel):
+    """One image content part with provenance but no filesystem path.
+
+    The base64 payload is sent to the provider; the hash identifies it in the
+    prompt hash, the call record, and the stored span. It is never serialized
+    to a dossier, event, or log.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mime_type: str = Field(min_length=1)
+    data_base64: str = Field(min_length=1)
+    sha256: str = Field(min_length=1)
+
+
 class LLMMessage(BaseModel):
     """One chat message sent to a provider."""
 
@@ -365,6 +380,16 @@ class LLMMessage(BaseModel):
     # excluded from the prompt hash so tool-free prompts keep their old hash.
     tool_calls: list[LLMToolCall] = []
     tool_call_id: str | None = None
+    # Optional image content part for vision requests. ``None`` is excluded
+    # from the prompt hash, so text-only prompts keep their historical hash.
+    image: LLMImage | None = None
+
+    @model_validator(mode="after")
+    def _image_only_on_user_messages(self) -> LLMMessage:
+        """Reject an image attached to a non-user chat message."""
+        if self.image is not None and self.role != "user":
+            raise ValueError("an image content part is only allowed on a user message")
+        return self
 
 
 class LLMRequest(BaseModel):

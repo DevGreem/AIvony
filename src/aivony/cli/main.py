@@ -170,6 +170,23 @@ def review_command(
             help="Disable deterministic data checks and record them as not run.",
         ),
     ] = False,
+    vision: Annotated[
+        bool,
+        typer.Option(
+            "--vision",
+            help=(
+                "Enable demand-driven figure transcription with the configured "
+                "vision role. Off by default."
+            ),
+        ),
+    ] = False,
+    no_vision: Annotated[
+        bool,
+        typer.Option(
+            "--no-vision",
+            help="Explicitly refuse vision and record the refusal.",
+        ),
+    ] = False,
     allow_exec: Annotated[
         bool,
         typer.Option(
@@ -235,7 +252,14 @@ def review_command(
                 cause="execution consent is a single choice",
                 fix="pass one of the two flags, or omit both to keep execution disabled",
             )
+        if vision and no_vision:
+            raise ConfigError(
+                "--vision and --no-vision cannot be combined",
+                cause="the vision toggle is a single choice",
+                fix="pass one of the two flags, or omit both to keep vision off",
+            )
         execution_consent = "allowed" if allow_exec else "refused" if no_exec else None
+        vision_enabled = vision
         config = load_app_config()
         problems = validate_app_config(config)
         if problems:
@@ -268,6 +292,7 @@ def review_command(
             service_kwargs["budget_usd"] = budget_usd
         if execution_consent is not None:
             service_kwargs["execution_consent"] = execution_consent
+        service_kwargs["vision_enabled"] = vision_enabled
         service = ReviewService(config, **service_kwargs)  # pyright: ignore[reportArgumentType]
         resolved_out = service.resolve_out(folder)
         source = folder if folder is not None else f"resumed {resolved_out}"
@@ -290,6 +315,7 @@ def review_command(
         typer.echo(f"run: {result.run_id}")
         typer.echo(f"output: {result.out_dir}")
         typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
+        typer.echo(f"vision: {'enabled' if result.vision_enabled else 'disabled'}")
         typer.echo(f"too-long policy: {result.too_long_policy}")
         isolation = result.isolation_tier.value
         typer.echo(f"execution: {result.execution_consent} (isolation tier: {isolation})")
@@ -617,6 +643,7 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "run_id": result.run_id,
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
+        "vision_enabled": result.vision_enabled,
         "too_long_policy": result.too_long_policy,
         "execution_consent": result.execution_consent,
         "isolation_tier": result.isolation_tier.value,

@@ -29,13 +29,16 @@ from aivony.classify import PageManifests, classify_pages
 from aivony.classify.manifests import page_file_map
 from aivony.ingest import FileManifest, PaperFolder, ingest_files, persist_visible
 from aivony.inspect import (
+    VISION_CALL_CAP,
     apply_checks,
     not_run_checks,
     run_checks,
     run_inspector,
+    transcribe_vision_needs,
 )
 from aivony.inspect.inspector import InspectorOutcome
 from aivony.inspect.sandbox import Sandbox
+from aivony.inspect.vision import VisionAttempt, VisionOutcome
 from aivony.llm import (
     LLMClient,
     LLMError,
@@ -71,10 +74,12 @@ from aivony.review import (
     TOO_LONG_REASON,
     TooLongEstimate,
     TooLongReviewError,
+    apply_vision_transcriptions,
     build_extract,
     build_stop_dossier,
     build_summarize_dossier,
     classify_types,
+    downgrade_vision_claims,
     estimate_request_tokens,
     estimate_review,
     extract_claims,
@@ -136,6 +141,7 @@ from aivony.types import (
     RunStatus,
     SectionSpan,
     Span,
+    VisionNeed,
     locator_stable_str,
 )
 from aivony.validate import lint, repair
@@ -146,9 +152,11 @@ from .debug_log import DebugLog
 from .errors import PreflightError
 from .preflight import (
     REQUIRED_ROLES,
+    VISION_MIN_CONTEXT,
     inspector_available,
     mock_responses_path,
     summarizer_configured,
+    vision_role_configured,
 )
 
 _EXECUTION_CONSENT_DISABLED = "disabled"
@@ -213,6 +221,7 @@ class RunResult:
     artifacts: dict[str, str] = field(default_factory=dict[str, str])
     too_long_policy: str = _DEFAULT_TOO_LONG_POLICY
     execution_consent: str = _EXECUTION_CONSENT_DISABLED
+    vision_enabled: bool = False
     isolation_tier: IsolationTier = IsolationTier.NONE
     cache_hits: int = 0
     stop_reason: str | None = None
@@ -472,6 +481,7 @@ class ReviewService:
         max_requests: int | None = None,
         budget_usd: float | None = None,
         execution_consent: str | None = None,
+        vision_enabled: bool | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._mock: bool = mock
@@ -498,6 +508,7 @@ class ReviewService:
         self._execution_consent_requested: str | None = (
             None if execution_consent is None else _normalize_consent(execution_consent)
         )
+        self._vision_requested: bool | None = vision_enabled
 
     def start(
         self,
@@ -505,6 +516,7 @@ class ReviewService:
         *,
         checks_enabled: bool = True,
         execution_consent: str | None = None,
+        vision_enabled: bool | None = None,
     ) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
@@ -512,7 +524,8 @@ class ReviewService:
         default is on, and the CLI turns it off with ``--no-checks``.
         ``execution_consent`` is ``None`` when the user passed no execution
         flag; a new run then records ``disabled`` and a resumed run keeps the
-        consent already stored in its manifest.
+        consent already stored in its manifest. ``vision_enabled`` overrides the
+        constructor toggle for this call; ``None`` keeps it.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -520,6 +533,7 @@ class ReviewService:
                 run. All of these are raised before the first model call.
         """
         self._checks_enabled = checks_enabled
+        requested_vision = self._vision_requested if vision_enabled is None else vision_enabled
         requested_consent = (
             self._execution_consent_requested
             if execution_consent is None
@@ -531,7 +545,10 @@ class ReviewService:
                 cause="a resumed run keeps the output directory recorded in its run database",
                 fix="pass --resume <run-dir> without --out",
             )
-        self._preflight()
+        new_vision = (
+            requested_vision if requested_vision is not None else self._config.vision_enabled
+        )
+        self._preflight(None if self._resume is not None else new_vision)
         budget_config = self._effective_budget()
         requested_policy = self._validated_policy(self._too_long_requested)
         folder_path: Path | None = None if folder is None else Path(folder).expanduser()
@@ -590,6 +607,10 @@ class ReviewService:
                 ):
                     repository.set_execution_consent(paths.run_id, requested_consent)
                     manifest = manifest.model_copy(update={"execution_consent": requested_consent})
+                if requested_vision is not None and requested_vision != manifest.vision_enabled:
+                    repository.set_vision_enabled(paths.run_id, requested_vision)
+                    manifest = manifest.model_copy(update={"vision_enabled": requested_vision})
+                self._preflight(manifest.vision_enabled)
                 debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
                 repository.insert_event(
                     paths.run_id,
@@ -600,6 +621,7 @@ class ReviewService:
                         "too_long_policy": self._too_long_policy,
                         "checks_enabled": self._checks_enabled,
                         "execution_consent": manifest.execution_consent,
+                        "vision_enabled": manifest.vision_enabled,
                         "budget": budget_config.model_dump(mode="json"),
                     },
                 )
@@ -636,7 +658,7 @@ class ReviewService:
                     providers=list(self._config.providers),
                     roles=dict(self._config.roles),
                     execution_consent=effective_consent,
-                    vision_enabled=False,
+                    vision_enabled=new_vision,
                     allow_in_repo=self._allow_in_repo,
                     too_long_policy=self._too_long_policy,
                     budget=budget_config,
@@ -654,6 +676,7 @@ class ReviewService:
                         "input_root": str(ingested.collection_root.resolve()),
                         "checks_enabled": self._checks_enabled,
                         "execution_consent": effective_consent,
+                        "vision_enabled": new_vision,
                     },
                 )
 
@@ -788,6 +811,7 @@ class ReviewService:
             artifacts=artifacts,
             too_long_policy=self._too_long_policy,
             execution_consent=manifest.execution_consent,
+            vision_enabled=manifest.vision_enabled,
             isolation_tier=_run_isolation_tier(dossiers),
             cache_hits=cache_hits,
             stop_reason=stop_reason,
@@ -913,12 +937,13 @@ class ReviewService:
             fix="pass an explicit --out directory",
         )
 
-    def _preflight(self) -> None:
+    def _preflight(self, vision_enabled: bool | None = None) -> None:
         """Block spend until every required role resolves with a usable key.
 
         Mock runs never read a provider key, but they must have a readable
         recorded-response file: a missing or invalid file is a configuration
-        error (exit 2), not a per-paper model failure.
+        error (exit 2), not a per-paper model failure. When ``vision_enabled``
+        is true, the optional vision role is checked before the first image.
         """
         if self._llm is not None:
             return
@@ -947,6 +972,53 @@ class ReviewService:
                     cause=f"role '{role.value}' does not resolve to a usable provider",
                     fix="assign the role to a configured provider or pass --mock",
                 ) from None
+        if vision_enabled:
+            self._preflight_vision()
+
+    def _preflight_vision(self) -> None:
+        """Require a vision role that can accept images before any spend."""
+        problems = validate_capabilities(self._config, [Role.VISION])
+        try:
+            provider, _model = resolve_provider_config(self._config, Role.VISION)
+        except ProviderConfigError as error:
+            raise PreflightError(
+                "vision is enabled but its role does not resolve",
+                cause=str(error),
+                fix="assign roles.vision to a configured provider or run with --no-vision",
+            ) from None
+        if not provider.supports_vision:
+            problems.append(
+                f"provider '{provider.id}' for role 'vision' does not declare "
+                "supports_vision = true"
+            )
+        if provider.max_context < VISION_MIN_CONTEXT:
+            problems.append(
+                f"provider '{provider.id}' for role 'vision' declares max_context = "
+                f"{provider.max_context}, below the {VISION_MIN_CONTEXT} needed for a figure image"
+            )
+        if problems:
+            raise PreflightError(
+                "vision is enabled but its role cannot serve image requests",
+                cause="; ".join(problems),
+                fix=(
+                    "set supports_vision = true on the vision provider, raise its "
+                    "max_context, or run with --no-vision"
+                ),
+            )
+        try:
+            _ = resolve_provider(self._config, Role.VISION)
+        except ProviderKeyError as error:
+            raise PreflightError(
+                "missing API key for role 'vision'",
+                cause=f"environment variable {error.variable} is not set",
+                fix=f"export {error.variable} or run with --no-vision",
+            ) from None
+        except ProviderConfigError as error:
+            raise PreflightError(
+                str(error),
+                cause="role 'vision' does not resolve to a usable provider",
+                fix="assign the role to a configured provider or run with --no-vision",
+            ) from None
 
     def _client(self, recorder: CallRecorder) -> LLMClient:
         """Build the injected, mock, or real client with the call recorder."""
@@ -1136,6 +1208,7 @@ class ReviewService:
                 review_sink = log_review_response
 
             phase = "review"
+            vision_needs: list[VisionNeed] = []
             dossier = review_paper(
                 parsed,
                 manifests.visible_spans,
@@ -1146,6 +1219,7 @@ class ReviewService:
                 derived_sink=derived_values.append,
                 candidate_sink=collect_candidate,
                 debug_sink=review_sink,
+                vision_sink=lambda values: vision_needs.extend(values),
             )
             dossier = dossier.model_copy(
                 update={
@@ -1157,6 +1231,19 @@ class ReviewService:
                     },
                 }
             )
+            if manifest.vision_enabled:
+                phase = "vision"
+                dossier = self._apply_vision_stage(
+                    dossier,
+                    vision_needs,
+                    parsed,
+                    manifests,
+                    paper,
+                    paper_client,
+                    paths,
+                    repository,
+                    log_event,
+                )
             dossier = _normalize_consent_section(dossier, manifest.execution_consent)
             phase = "checks"
             checks = self._checks(parsed, typed_claims, paper)
@@ -1424,7 +1511,7 @@ class ReviewService:
         if self._llm is not None:
             client = self._llm
         else:
-            self._preflight()
+            self._preflight(manifest.vision_enabled)
             client = self._client(recorder)
         self._too_long_policy = manifest.too_long_policy or "stop"
         return self._review_paper(
@@ -1459,7 +1546,7 @@ class ReviewService:
             if self._llm is not None:
                 client = self._llm
             else:
-                self._preflight()
+                self._preflight(manifest.vision_enabled)
                 client = self._client(recorder)
         recorder.begin_run_scope()
         dossiers: list[DossierRecord] = []
@@ -1970,6 +2057,140 @@ class ReviewService:
                 },
             )
         return outcome
+
+    def _apply_vision_stage(
+        self,
+        dossier: DossierRecord,
+        needs: list[VisionNeed],
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        paper: PaperFolder,
+        client: LLMClient,
+        paths: RunPaths,
+        repository: Repository,
+        log_event: Callable[[str, dict[str, Any]], None],
+    ) -> DossierRecord:
+        """Run the bounded vision stage and attach only validated spans.
+
+        The stage consumes exactly the reviewer's needs. A missing role or a
+        failed call stores no span and leaves the dependent claim in its honest
+        ``vision_disabled`` state. Images and full transcriptions never reach
+        the dossier metadata or the event payloads.
+        """
+        cap = max(0, min(self._config.caps.vision_calls_per_paper, VISION_CALL_CAP))
+        role_config = self._config.roles.get(Role.VISION)
+        configured_model = (
+            None if role_config is None or not role_config.model else role_config.model
+        )
+        ready, unavailable_reason = self._vision_stage_ready()
+        if not needs:
+            outcome = VisionOutcome.not_run([], reason="no_vision_needs", cap=cap)
+        elif not ready:
+            outcome = VisionOutcome.not_run(
+                needs,
+                reason=unavailable_reason,
+                cap=cap,
+            )
+        else:
+            existing_ids = {span.span_id for span in manifests.visible_spans}
+            existing_ids.update(
+                span.span_id
+                for span in repository.get_spans(
+                    paths.run_id,
+                    paper.paper_id,
+                    visible_only=False,
+                )
+            )
+
+            def on_request(attempt: VisionAttempt) -> None:
+                payload: dict[str, Any] = {
+                    "paper_id": paper.paper_id,
+                    "claim_ids": list(attempt.claim_ids),
+                    "file": attempt.need.figure_locator.file,
+                    "page": attempt.page,
+                    "bbox": list(attempt.bbox),
+                    "image_hash": attempt.image_hash,
+                    "image_path": attempt.image_path,
+                    "configured_model": configured_model,
+                }
+                log_event("vision_requested", payload)
+                repository.insert_event(paths.run_id, "vision_requested", payload)
+
+            outcome = transcribe_vision_needs(
+                needs,
+                paper_id=paper.paper_id,
+                parsed=parsed,
+                paper_dir=paper.path,
+                claims={claim.id: claim.text for claim in dossier.main_claims},
+                client=client,
+                caps=self._config.caps,
+                run_dir=paths.out_dir,
+                is_quarantined=lambda locator: _vision_locator_is_quarantined(
+                    repository,
+                    manifests,
+                    parsed,
+                    paper.paper_id,
+                    locator,
+                ),
+                existing_span_ids=existing_ids,
+                on_request=on_request,
+            )
+
+        for result in outcome.results:
+            if result.span is not None:
+                repository.insert_span(paths.run_id, paper.paper_id, result.span)
+                payload: dict[str, Any] = {
+                    "paper_id": paper.paper_id,
+                    "span_id": result.span.span_id,
+                    "claim_ids": list(result.claim_ids),
+                    "file": result.span.file,
+                    "page": result.span.page,
+                    "bbox": None if result.bbox is None else list(result.bbox),
+                    "image_hash": result.image_hash,
+                    "image_path": result.image_path,
+                    "model_version": result.model_version,
+                    "image_tokens": result.image_tokens,
+                    "chars": len(result.span.text),
+                }
+                log_event("vision_transcribed", payload)
+                repository.insert_event(paths.run_id, "vision_transcribed", payload)
+                continue
+            payload = {
+                "paper_id": paper.paper_id,
+                "claim_ids": list(result.claim_ids),
+                "file": result.need.figure_locator.file,
+                "page": getattr(result.need.figure_locator, "page", None),
+                "reason": result.reason,
+                "image_hash": result.image_hash,
+                "image_path": result.image_path,
+                "model_version": result.model_version,
+                "configured_model": configured_model,
+            }
+            log_event("vision_failed", payload)
+            repository.insert_event(paths.run_id, "vision_failed", payload)
+
+        dossier = apply_vision_transcriptions(
+            dossier,
+            outcome.transcriptions,
+            policy_module,
+        )
+        dossier = downgrade_vision_claims(dossier, outcome.failed_claim_ids)
+        vision_metadata = outcome.metadata()
+        if configured_model is not None:
+            vision_metadata["configured_model"] = configured_model
+        metadata = {**dossier.metadata, "vision": vision_metadata}
+        log_event("vision", vision_metadata)
+        return dossier.model_copy(update={"metadata": metadata})
+
+    def _vision_stage_ready(self) -> tuple[bool, str]:
+        """Whether a vision call can be attempted for this run."""
+        if self._llm is not None:
+            return True, "injected_client"
+        if self._mock:
+            if vision_role_configured(self._config):
+                return True, "mock_role_configured"
+            return False, "no_vision_role"
+        return True, "ready"
 
     def _record_paper(
         self,
@@ -2639,6 +2860,34 @@ def _visible_manifest_ids(
         )
     ]
     return {"files": files, "pages": pages, "spans": spans}
+
+
+def _vision_locator_is_quarantined(
+    repository: Repository,
+    manifests: PageManifests,
+    parsed: ParsedDocument,
+    paper_id: str,
+    locator: Locator,
+) -> bool:
+    """Whether a figure locator touches a quarantined file, page, or span."""
+    page = getattr(locator, "page", None)
+    if repository.is_quarantined(
+        file=locator.file,
+        page=page,
+        paper_id=paper_id,
+    ):
+        return True
+    if isinstance(locator, FigureCaption):
+        for span in parsed.spans:
+            if (
+                span.kind is LocatorKind.FIGURE_CAPTION
+                and span.file == locator.file
+                and span.page == locator.page
+                and span.figure_id == locator.figure_id
+                and repository.is_quarantined(span_id=span.span_id, paper_id=paper_id)
+            ):
+                return True
+    return False
 
 
 def _quarantine_texts(

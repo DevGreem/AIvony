@@ -241,6 +241,14 @@ class Repository:
                 (consent, run_id),
             )
 
+    def set_vision_enabled(self, run_id: str, enabled: bool) -> None:
+        """Record the effective vision toggle of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET vision_enabled = ? WHERE run_id = ?",
+                (int(enabled), run_id),
+            )
+
     # Papers ---------------------------------------------------------------
 
     def upsert_paper(self, record: PaperRecord) -> None:

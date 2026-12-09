@@ -22,6 +22,9 @@ from openai import OpenAI
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
+    ChatCompletionContentPartImageParam,
+    ChatCompletionContentPartParam,
+    ChatCompletionContentPartTextParam,
     ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
     ChatCompletionSystemMessageParam,
@@ -56,6 +59,7 @@ FAILURE_TIMEOUT = "timeout"
 FAILURE_HTTP = "http_error"
 FAILURE_INVALID_RESPONSE = "invalid_response"
 FAILURE_QUARANTINED_TEXT = "quarantined_text"
+FAILURE_UNSUPPORTED_VISION = "vision_unsupported"
 # Audit class for the rejected strict attempt that triggers the one-shot
 # ``json_object`` fallback. It only appears on the failed attempt record.
 FAILURE_STRICT_SCHEMA = "strict_schema_unsupported"
@@ -63,6 +67,9 @@ FAILURE_STRICT_SCHEMA = "strict_schema_unsupported"
 _MAX_RATE_LIMIT_RETRIES: Final[int] = 2
 _MAX_RETRY_AFTER_SECONDS: Final[float] = 60.0
 _DEFAULT_BACKOFF_SECONDS: Final[float] = 2.0
+# Conservative token reservation per image for the TPM bucket; providers bill
+# image tokens from their own usage record, which lands in ``LLMCall``.
+_IMAGE_TOKEN_ESTIMATE: Final[int] = 1024
 
 _EMPTY_USAGE: Final[TokenUsage] = TokenUsage()
 
@@ -141,9 +148,7 @@ def prompt_hash(request: LLMRequest, model: str, *, strict_schema: bool = False)
     """
 
     payload: dict[str, object] = {
-        "messages": [
-            message.model_dump(mode="json", exclude_defaults=True) for message in request.messages
-        ],
+        "messages": [_message_hash_payload(message) for message in request.messages],
         "response_schema": request.response_schema,
         "temperature": request.temperature,
         "max_output_tokens": request.max_output_tokens,
@@ -156,6 +161,20 @@ def prompt_hash(request: LLMRequest, model: str, *, strict_schema: bool = False)
         payload["response_mode"] = "json_schema"
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _message_hash_payload(message: LLMMessage) -> dict[str, object]:
+    """Serialize one message for the prompt hash without image bytes.
+
+    The image payload is replaced by its stable hash and MIME type, so the same
+    prompt and image keep the same hash while a different image changes it. A
+    message without an image is dumped exactly as before this feature.
+    """
+    payload = message.model_dump(mode="json", exclude_defaults=True)
+    image = message.image
+    if image is not None:
+        payload["image"] = {"mime_type": image.mime_type, "sha256": image.sha256}
+    return payload
 
 
 class OpenAICompatibleClient:
@@ -218,6 +237,25 @@ class OpenAICompatibleClient:
                 FAILURE_QUARANTINED_TEXT,
                 "request rejected before the network call: message content matches "
                 "quarantined text",
+                prompt_hash=hash_value,
+            )
+
+        if _contains_image(request) and not provider.supports_vision:
+            call = self._build_call(
+                role=role,
+                request=request,
+                provider_id=provider.id,
+                tier=provider.tier,
+                model=model,
+                prompt_hash_value=hash_value,
+                latency_ms=0,
+                error_class=FAILURE_UNSUPPORTED_VISION,
+            )
+            self._emit(call)
+            raise LLMError(
+                FAILURE_UNSUPPORTED_VISION,
+                f"provider '{provider.id}' for role '{role.value}' does not declare "
+                "supports_vision; the image request was refused before any token was spent",
                 prompt_hash=hash_value,
             )
 
@@ -730,6 +768,19 @@ def _message_param(message: LLMMessage) -> ChatCompletionMessageParam:
             tool_call_id=message.tool_call_id or "",
             content=message.content,
         )
+    if message.image is not None:
+        text_part: ChatCompletionContentPartTextParam = {
+            "type": "text",
+            "text": message.content,
+        }
+        image_part: ChatCompletionContentPartImageParam = {
+            "type": "image_url",
+            "image_url": {
+                "url": (f"data:{message.image.mime_type};base64,{message.image.data_base64}")
+            },
+        }
+        content: list[ChatCompletionContentPartParam] = [text_part, image_part]
+        return ChatCompletionUserMessageParam(role="user", content=content)
     return ChatCompletionUserMessageParam(role="user", content=message.content)
 
 
@@ -832,6 +883,11 @@ def _contains_quarantined_text(request: LLMRequest) -> bool:
     return False
 
 
+def _contains_image(request: LLMRequest) -> bool:
+    """Whether any message carries an image content part."""
+    return any(message.image is not None for message in request.messages)
+
+
 def _elapsed_ms(started: float) -> int:
     return max(0, int((time.perf_counter() - started) * 1000))
 
@@ -855,6 +911,7 @@ def _cache_key(
 def _estimate_request_tokens(request: LLMRequest) -> int:
     """Estimate prompt plus reserved output tokens for the TPM bucket."""
     characters = sum(len(message.content) for message in request.messages)
+    images = sum(1 for message in request.messages if message.image is not None)
     for message in request.messages:
         for call in message.tool_calls:
             characters += len(call.name) + len(call.arguments)
@@ -877,7 +934,7 @@ def _estimate_request_tokens(request: LLMRequest) -> int:
             )
         )
     prompt_tokens = (characters + 3) // 4
-    return prompt_tokens + (request.max_output_tokens or 1024)
+    return prompt_tokens + images * _IMAGE_TOKEN_ESTIMATE + (request.max_output_tokens or 1024)
 
 
 def _retry_after_seconds(exc: openai.OpenAIError) -> float | None:

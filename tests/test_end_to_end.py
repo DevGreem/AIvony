@@ -672,7 +672,11 @@ def test_mock_responses_cover_a_fresh_recorded_run(
     assert result.exit_code == 0
     committed: dict[str, Any] = json.loads(RESPONSES_PATH.read_text(encoding="utf-8"))
     assert list(committed) == sorted(committed)
-    assert recording_llm.responses() == committed
+    recorded = recording_llm.responses()
+    # The default run records the extractor, classifier, and reviewer prompts.
+    # The committed file also carries an optional vision-enabled reviewer
+    # recording, which this text-only run never requests.
+    assert recorded == {key: committed[key] for key in recorded}
 
 
 def test_mock_run_canaries(tmp_path: Path, mini_paper_dir: Path) -> None:
