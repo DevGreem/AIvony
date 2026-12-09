@@ -18,17 +18,23 @@ from test_end_to_end import PromptAwareLLM
 from typer.testing import CliRunner
 
 import aivony.cli.main as main_module
+from aivony.classify import classify_pages
 from aivony.cli.main import app
 from aivony.llm import LLMClient, LLMError, LLMRequest, LLMResponse
 from aivony.llm.gateway import OpenAICompatibleClient
+from aivony.parse import PageText, ParsedDocument, text_hash
 from aivony.service import PreflightError, ReleaseHeldService, ReleaseResult, ReviewService
+from aivony.service.review_service import _quarantine_texts  # pyright: ignore[reportPrivateUsage]
 from aivony.types import (
     AppConfig,
+    FileRecord,
     LLMCall,
     LLMMessage,
+    LocatorKind,
     ProviderConfig,
     Role,
     RoleConfig,
+    Span,
 )
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
@@ -288,6 +294,34 @@ def test_release_held_span_adds_the_span_to_the_visible_manifest(tmp_path: Path)
     assert json.loads(str(active["held_json"])) == []
 
 
+def test_release_held_id_of_a_span_releases_only_the_span(tmp_path: Path) -> None:
+    collection = _held_collection(tmp_path, lines=HELD_SPAN_LINES)
+    config, out, client = _run_collection(tmp_path, collection)
+    held = _active_held(config, out, "paper-a")
+    span_id = held["span_id"]
+    assert held["held_id"] == "H1"
+    assert isinstance(span_id, str)
+
+    # Addressing the record by its held ID must still release the span, not
+    # the page that contains it.
+    result = ReleaseHeldService(config, llm=client).release(out, held="H1")
+
+    assert result.exit_code == 0, result.reason
+    assert result.decision == "released"
+    assert result.held_id == "H1"
+    assert result.span_id == span_id
+    active = next(row for row in _manifest_rows(config, out, "paper-a") if int(row["active"]) == 1)
+    visible: dict[str, list[str]] = json.loads(str(active["visible_json"]))
+    assert span_id in visible["spans"]
+    still_held: list[dict[str, Any]] = json.loads(str(active["held_json"]))
+    assert all(record.get("held_id") != "H1" for record in still_held)
+    released = json.loads((out / "paper-a" / "dossier.json").read_text(encoding="utf-8"))[
+        "metadata"
+    ]["release"]
+    assert released["span_id"] == span_id
+    assert released["held_id"] == "H1"
+
+
 def test_release_without_a_recorded_input_root_is_rejected(tmp_path: Path) -> None:
     collection = _held_collection(tmp_path, lines=HELD_PAGE_LINES)
     config, out, client = _run_collection(tmp_path, collection)
@@ -470,6 +504,63 @@ def test_validation_failure_keeps_the_dossier_and_exits_four(tmp_path: Path) -> 
     assert _dossier_hash(dossier) == before
     assert [int(row["version"]) for row in _manifest_rows(config, out, "paper-a")] == [1]
     assert _events(config, out, "release_failed")[-1]["detail"] == "validation_failed"
+
+
+def test_short_quarantined_cells_are_not_registered_with_the_guard() -> None:
+    file = "paper.pdf"
+    longer_body = "QUARANTINE-LONG-CELL-" + "x" * 80
+    page_text = "Correction to: Synthetic Cohort Study\n" + "Synthetic filler sentence. " * 10
+    page_span = Span(
+        span_id="S1",
+        file=file,
+        kind=LocatorKind.PAGE_SPAN,
+        page=1,
+        char_start=0,
+        char_end=len(page_text),
+        text=page_text,
+        text_hash=text_hash(page_text),
+    )
+    short_cell = Span(
+        span_id="S2",
+        file=file,
+        kind=LocatorKind.TABLE_CELL,
+        page=1,
+        text="0",
+        text_hash=text_hash("0"),
+        table_id="T1",
+        row=1,
+        col=1,
+    )
+    long_cell = Span(
+        span_id="S3",
+        file=file,
+        kind=LocatorKind.TABLE_CELL,
+        page=1,
+        text=longer_body,
+        text_hash=text_hash(longer_body),
+        table_id="T1",
+        row=2,
+        col=1,
+    )
+    parsed = ParsedDocument(
+        paper_id="crafted",
+        files=[FileRecord(path=file, name=file, sha256="0" * 64)],
+        pages=[PageText(page=1, text=page_text)],
+        tables=[],
+        figures=[],
+        spans=[page_span, short_cell, long_cell],
+        parse_quality=[],
+        data_documents=[],
+        text_docs=[],
+        warnings=[],
+    )
+    manifests = classify_pages(parsed)
+    assert any(record.page == 1 and record.label == "correction" for record in manifests.quarantine)
+
+    texts = _quarantine_texts(parsed, manifests)
+
+    assert "0" not in texts
+    assert longer_body in texts
 
 
 def test_guard_rejects_a_registered_quarantine_body_before_the_network(

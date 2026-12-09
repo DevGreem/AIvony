@@ -189,6 +189,7 @@ def build_extract(
 ) -> TooLongExtract:
     """Select the deterministic abstract/heading/table/figure extract."""
     eligible = _eligible_spans(parsed, visible_spans)
+    tables, figures, _previews = _review_parts(parsed, visible_spans)
     headings_set: set[str] = set()
     for span in eligible:
         section = _section(span)
@@ -220,13 +221,11 @@ def build_extract(
         spans=selected,
         headings=headings,
         table_captions=[
-            _caption(table.table_id, table.caption)
-            for table in parsed.tables
-            if table.caption.strip()
+            _caption(table.table_id, table.caption) for table in tables if table.caption.strip()
         ],
         figure_captions=[
             _caption(figure.figure_id, figure.caption)
-            for figure in parsed.figures
+            for figure in figures
             if figure.caption.strip()
         ],
         sections_not_assessed=missing,
@@ -276,7 +275,7 @@ def build_summarize_dossier(
         TooLongReviewError: when the reviewer response is invalid. The caller
             then publishes the honest stop record instead.
     """
-    request = _extract_request(parsed, extract, policy)
+    request = _extract_request(parsed, extract, policy, visible_spans)
     try:
         response = client.complete(Role.REVIEWER, request)
     except LLMError as error:
@@ -302,10 +301,15 @@ def _extract_request(
     parsed: ParsedDocument,
     extract: TooLongExtract,
     policy: PolicyModule,
+    visible_spans: list[Span],
 ) -> LLMRequest:
-    """Build the review request from the deterministic extract only."""
-    tables: list[Table] = list(parsed.tables)
-    figures: list[Figure] = list(parsed.figures)
+    """Build the review request from the deterministic extract only.
+
+    Tables and figures are filtered against the visible spans, so a caption on
+    a quarantined page never reaches the reviewer even when its file is still
+    eligible.
+    """
+    tables, figures, _previews = _review_parts(parsed, visible_spans)
     request = build_review_request(
         paper_id=parsed.paper_id,
         visible_spans=extract.spans,

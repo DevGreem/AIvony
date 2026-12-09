@@ -211,6 +211,11 @@ class ReleaseHeldService:
 
         old = match[0]
         held_record = _held_record(old, held_id=held, span_id=span)
+        # A held record that names a span is released as a span even when the
+        # caller addressed it by its held ID; releasing the page would expose
+        # content the initial classification kept out.
+        if span is None:
+            span = _str_field(held_record, "span_id")
         event = _base_event(
             old.paper_id,
             held,

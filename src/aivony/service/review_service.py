@@ -9,6 +9,7 @@ paper index and the run log, then the collection summary.
 
 from __future__ import annotations
 
+import math
 import os
 import secrets
 import shlex
@@ -149,6 +150,10 @@ _DEFAULT_OUT_ROOT: Path = _DEFAULT_AIVONY_ROOT / "out"
 _RUN_ID_ATTEMPTS = 16
 _STOPPED_BY_BUDGET = "stopped_by_budget"
 _STOPPED_BY_DEADLINE = "stopped_by_deadline"
+# A short quarantine body (a single cell, a heading) would match ordinary prompt
+# text and make the guard reject legitimate requests, so only bodies this long
+# are registered.
+_MIN_QUARANTINE_GUARD_CHARS = 80
 
 
 @dataclass(frozen=True, slots=True)
@@ -783,6 +788,12 @@ class ReviewService:
                 "--max-requests must be greater than zero",
                 cause=f"received {max_requests}",
                 fix="pass a positive request cap or omit the flag",
+            )
+        if budget_usd is not None and not math.isfinite(budget_usd):
+            raise PreflightError(
+                "--budget-usd must be finite",
+                cause=f"received {budget_usd}",
+                fix="pass a finite budget or omit the flag",
             )
         if budget_usd is not None and budget_usd < 0:
             raise PreflightError(
@@ -2317,7 +2328,9 @@ def _quarantine_texts(
 
     def add(text: str) -> None:
         cleaned = text.strip()
-        if cleaned and cleaned not in seen:
+        if len(cleaned) < _MIN_QUARANTINE_GUARD_CHARS:
+            return
+        if cleaned not in seen:
             seen.add(cleaned)
             texts.append(cleaned)
 

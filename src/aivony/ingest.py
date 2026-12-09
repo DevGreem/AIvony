@@ -186,7 +186,10 @@ def _paper_directories(root: Path) -> list[Path]:
     candidates = sorted(
         child
         for child in root.iterdir()
-        if child.is_dir() and not child.name.startswith(".") and (child / PAPER_PDF_NAME).is_file()
+        if child.is_dir()
+        and not child.is_symlink()
+        and not child.name.startswith(".")
+        and (child / PAPER_PDF_NAME).is_file()
     )
     if not candidates:
         raise ValueError(f"no {PAPER_PDF_NAME} found in {root} or its immediate subdirectories")
@@ -223,6 +226,9 @@ def _classify_folder_files(
 
     for path in sorted(paper_dir.rglob("*")):
         if not path.is_file():
+            continue
+        if path.is_symlink():
+            warnings.append(f"symlink skipped: {path.relative_to(paper_dir).as_posix()}")
             continue
         if resolved_manifest is not None and path.resolve() == resolved_manifest:
             continue
