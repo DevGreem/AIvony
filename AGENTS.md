@@ -46,4 +46,5 @@ EGM artifact directory: .ai
 
 - Solo se integra en `main` y `features` mediante Pull Request; nunca push directo.
 - Nomenclatura de commits: Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`), con asunto en imperativo y sin punto final.
+- Todo agente trabaja en un **git worktree** propio (`git worktree add`), uno por rama de feature, en lugar de hacer checkout en el árbol principal. Así varias features avanzan en paralelo sin pisarse; al integrar la feature (PR mergeada) se elimina su worktree (`git worktree remove`). Los worktrees no se commitean: viven fuera del repo o en una ruta ignorada.
 
