@@ -74,6 +74,36 @@ def test_mock_hit_returns_recorded_data_without_tokens() -> None:
     assert calls == [response.call]
 
 
+def test_mock_reasoning_map_is_keyed_by_prompt_hash() -> None:
+    request = _request()
+    recorded: dict[str, object] = {"summary": "ok"}
+    hash_value = prompt_hash(request, "mock")
+    client = MockLLMClient(
+        {hash_value: recorded},
+        reasoning={hash_value: "because the fixture says so"},
+    )
+
+    response = client.complete(Role.REVIEWER, request)
+
+    assert response.data == recorded
+    assert response.reasoning == "because the fixture says so"
+    assert response.call.prompt_hash == hash_value
+    assert "because the fixture" not in repr(response.call)
+
+
+def test_mock_without_a_reasoning_map_returns_empty() -> None:
+    request = _request()
+    hash_value = prompt_hash(request, "mock")
+    client = MockLLMClient(
+        {hash_value: {"ok": True}},
+        reasoning={"a" * 64: "a different prompt"},
+    )
+
+    response = client.complete(Role.REVIEWER, request)
+
+    assert response.reasoning == ""
+
+
 def test_mock_returns_a_defensive_copy_on_each_hit() -> None:
     request = _request()
     recorded: dict[str, object] = {"summary": "ok"}

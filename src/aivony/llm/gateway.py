@@ -52,6 +52,7 @@ from .cache import CacheEntry, ResponseCache
 from .limiter import QuotaExceeded, RateLimiter
 from .pricing import PricingError, PricingTable, Tier, TokenUsage, attempt_cost
 from .providers import ResolvedProvider, resolve_provider, resolve_provider_config
+from .reasoning import extract_reasoning, truncate_reasoning
 
 FAILURE_AUTH = "auth"
 FAILURE_RATE_LIMIT = "rate_limit"
@@ -288,6 +289,7 @@ class OpenAICompatibleClient:
             return LLMResponse(
                 text=entry.text,
                 data=entry.data,
+                reasoning=entry.reasoning,
                 prompt_tokens=0,
                 cached_tokens=0,
                 output_tokens=0,
@@ -418,6 +420,7 @@ class OpenAICompatibleClient:
         content = choice.message.content
         text = content if isinstance(content, str) else ""
         tool_calls = _tool_calls_from_message(choice.message)
+        reasoning, _ = truncate_reasoning(extract_reasoning(choice.message))
         usage = _usage_from_completion(completion.usage)
         finish_reason = choice.finish_reason or "unknown"
 
@@ -497,6 +500,7 @@ class OpenAICompatibleClient:
                         cached_tokens=usage.cached_tokens,
                         output_tokens=usage.output_tokens,
                         reasoning_tokens=usage.reasoning_tokens,
+                        reasoning=reasoning,
                     ),
                 )
             except OSError:
@@ -508,6 +512,7 @@ class OpenAICompatibleClient:
             text=text,
             data=data,
             tool_calls=tool_calls,
+            reasoning=reasoning,
             prompt_tokens=usage.prompt_tokens,
             cached_tokens=usage.cached_tokens,
             output_tokens=usage.output_tokens,

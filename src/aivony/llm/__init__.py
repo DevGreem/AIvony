@@ -10,7 +10,17 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from ..types import AppConfig, LLMCall, LLMRequest, LLMResponse
+from ..types import (
+    MAX_REASONING_CHARS_PER_ARTIFACT,
+    MAX_REASONING_CHARS_PER_CALL,
+    REASONING_SCHEMA_VERSION,
+    AppConfig,
+    LLMCall,
+    LLMRequest,
+    LLMResponse,
+    ReasoningArtifact,
+    ReasoningCall,
+)
 from .cache import CacheEntry, ResponseCache
 from .gateway import LLMClient, LLMError, OpenAICompatibleClient, prompt_hash
 from .limiter import QuotaExceeded, QuotaRemaining, RateLimiter
@@ -39,6 +49,7 @@ from .providers import (
     structured_output_mode,
     validate_capabilities,
 )
+from .reasoning import extract_reasoning, truncate_reasoning
 
 ENV_MOCK_RESPONSES = "AIVONY_MOCK_RESPONSES"
 
@@ -102,6 +113,9 @@ def _default_mock_responses_path() -> Path | None:
 
 __all__ = [
     "ENV_PRICING",
+    "MAX_REASONING_CHARS_PER_ARTIFACT",
+    "MAX_REASONING_CHARS_PER_CALL",
+    "REASONING_SCHEMA_VERSION",
     "CacheEntry",
     "LLMCall",
     "LLMClient",
@@ -120,12 +134,15 @@ __all__ = [
     "QuotaExceeded",
     "QuotaRemaining",
     "RateLimiter",
+    "ReasoningArtifact",
+    "ReasoningCall",
     "ResolvedProvider",
     "ResponseCache",
     "Tier",
     "TokenUsage",
     "attempt_cost",
     "entry_cost",
+    "extract_reasoning",
     "load_mock_responses",
     "load_pricing_table",
     "load_provider_section",
@@ -135,5 +152,6 @@ __all__ = [
     "resolve_provider",
     "resolve_provider_config",
     "structured_output_mode",
+    "truncate_reasoning",
     "validate_capabilities",
 ]

@@ -70,6 +70,13 @@ from .locators import (
     locator_to_json,
     validate_locator,
 )
+from .reasoning import (
+    MAX_REASONING_CHARS_PER_ARTIFACT,
+    MAX_REASONING_CHARS_PER_CALL,
+    REASONING_SCHEMA_VERSION,
+    ReasoningArtifact,
+    ReasoningCall,
+)
 from .resources import FetchRecord, ResourceCard, ResourceIdentifier, ResourceSlice, ResourceTable
 from .run import (
     AppConfig,
@@ -103,6 +110,9 @@ from .run import (
 from .schema import check_schema, dossier_json_schema, write_schema
 
 __all__ = [
+    "MAX_REASONING_CHARS_PER_ARTIFACT",
+    "MAX_REASONING_CHARS_PER_CALL",
+    "REASONING_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "AppConfig",
     "BasisCode",
@@ -150,6 +160,8 @@ __all__ = [
     "QuantitativeClaim",
     "QuarantineRecord",
     "Question",
+    "ReasoningArtifact",
+    "ReasoningCall",
     "Recommendation",
     "RecommendationDecision",
     "ReportingGap",
