@@ -76,6 +76,11 @@ _GENERAL_RATIONALE: Final[str] = (
     "policy; the recommendation follows the policy."
 )
 _CONFIDENCE_REASON: Final[str] = "confidence_recomputed"
+_POLICY_FALLBACK_SOURCE: Final[str] = "policy_fallback"
+_POLICY_FALLBACK_RATIONALE: Final[str] = (
+    "The reviewer response omitted a recommendation; the review policy computed this "
+    "decision from the recorded verdicts and gaps."
+)
 
 _GAP_TEXT_BY_REASON: Final[dict[VerdictReason, str]] = {
     VerdictReason.NO_EVIDENCE: (
@@ -149,8 +154,11 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
     policy reason code, evidence confidence is mapped from the cited tiers, and
     a main-claim change recomputes the recommendation and summary. Resolvable
     evidence references are kept so the downgrade stays auditable, and each
-    downgraded claim gets a reporting gap. The input record is frozen: a record
-    without changes is returned as is, and the transform is idempotent.
+    downgraded claim gets a reporting gap. A recommendation the reviewer omitted
+    (``metadata["recommendation_source"] == "policy_fallback"``) is always
+    recomputed from the final record so it stays consistent with the verdicts
+    and gaps the linter evaluates. The input record is frozen: a record without
+    changes is returned as is, and the transform is idempotent.
 
     Args:
         record: the dossier produced by the reviewer.
@@ -163,6 +171,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
     active = _active_policy(policy)
     if record.status is not PaperStatus.OK:
         return record
+    policy_fallback = record.metadata.get("recommendation_source") == _POLICY_FALLBACK_SOURCE
 
     claims = {claim.id: claim for claim in record.main_claims}
     main_ids = {claim.id for claim in record.main_claims if claim.is_main}
@@ -215,7 +224,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
 
     new_questions = _questions_from_gaps(gaps, record.questions)
     questions = [*record.questions, *(question for _, question in new_questions)]
-    if not changes and not new_questions:
+    if not changes and not new_questions and not policy_fallback:
         return record
 
     changed_ids = {change.claim_id for change in changes}
@@ -224,7 +233,12 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
 
     recommendation = record.recommendation
     recommendation_recomputed = False
-    if recommendation is not None and (main_changed or new_gaps):
+    if policy_fallback:
+        recomputed = _fallback_recommendation(record, entries, gaps, active)
+        if recomputed is not None:
+            recommendation = recomputed
+            recommendation_recomputed = True
+    elif recommendation is not None and (main_changed or new_gaps):
         recomputed = _recompute_recommendation(
             record,
             entries,
@@ -429,6 +443,38 @@ def _questions_from_gaps(
         )
         added.append((gap.id, question))
     return added
+
+
+def _fallback_recommendation(
+    record: DossierRecord,
+    entries: list[ClaimVerdict],
+    gaps: list[ReportingGap],
+    policy: SynthesisPolicy,
+) -> Recommendation | None:
+    """Recompute a policy-derived recommendation from the final record.
+
+    ``apply_checks`` runs before synthesis, so the final verdicts already carry
+    every check outcome that can change a decision. Passing the raw checks again
+    would double-count them and could disagree with the linter, which evaluates
+    the same final verdicts and gaps.
+    """
+    verdicts = {entry.claim_id: entry.verdict for entry in entries}
+    decision = policy.recommendation_for(record.main_claims, verdicts, [], gaps)
+    if decision is None:
+        return None
+    basis_refs = [claim.id for claim in record.main_claims if claim.is_main]
+    if not basis_refs:
+        basis_refs = [claim.id for claim in record.main_claims]
+    return Recommendation(
+        decision=decision,
+        confidence=policy.recommendation_confidence(
+            record.main_claims,
+            verdicts,
+            record.parse_quality,
+        ),
+        rationale=_POLICY_FALLBACK_RATIONALE,
+        basis_refs=basis_refs,
+    )
 
 
 def _recompute_recommendation(

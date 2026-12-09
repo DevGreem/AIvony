@@ -88,6 +88,26 @@ class _InvalidRecommendationLLM:
         )
 
 
+class _MissingRecommendationLLM:
+    """Delegate to the fixture client but omit the reviewer recommendation."""
+
+    def __init__(self, delegate: LLMClient) -> None:
+        self._delegate: LLMClient = delegate
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Drop the recommendation key from the reviewer payload."""
+        response = self._delegate.complete(role, request)
+        if role is not Role.REVIEWER:
+            return response
+        payload: dict[str, Any] | None = copy.deepcopy(response.data)
+        if payload is None:
+            return response
+        payload.pop("recommendation", None)
+        return response.model_copy(
+            update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
+        )
+
+
 class _RewriteProseLLM:
     """Delegate to the fixture client but rewrite the reviewer prose."""
 
@@ -475,6 +495,34 @@ def test_service_lint_failure_writes_validation_and_exits_four(
         assert repository.get_verdicts("run", "good")
     finally:
         db.close()
+
+
+def test_service_derives_a_missing_reviewer_recommendation(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+    service = ReviewService(
+        _config(tmp_path),
+        out=out,
+        debug=True,
+        llm=_MissingRecommendationLLM(fixture_llm),
+    )
+
+    result = service.start(_FIXTURE)
+
+    assert result.exit_code == 0
+    paper = result.papers[0]
+    assert paper.validation_status == "ok"
+    dossier: dict[str, Any] = json.loads(
+        Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["status"] == PaperStatus.OK.value
+    assert dossier["metadata"]["recommendation_source"] == "policy_fallback"
+    assert dossier["recommendation"]["decision"] == "Major revision"
+    events = _read_debug_events(out / "debug.jsonl")
+    validation = next(event for event in events if event["event"] == "validation")
+    assert validation["data"]["findings"] == []
 
 
 def test_service_defaults_out_under_the_configured_out_root(
