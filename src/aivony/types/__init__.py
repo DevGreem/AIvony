@@ -21,6 +21,7 @@ from .claims import (
     VerdictRecord,
     VisionNeed,
 )
+from .control import CancelToken
 from .dossier import (
     SCHEMA_VERSION,
     ClaimVerdict,
@@ -133,6 +134,7 @@ __all__ = [
     "AppConfig",
     "BasisCode",
     "Budget",
+    "CancelToken",
     "Caps",
     "CheckResult",
     "CheckStatus",
