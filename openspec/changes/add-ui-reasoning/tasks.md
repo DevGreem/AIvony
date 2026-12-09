@@ -114,23 +114,23 @@
 
 ## 8. Live progress while the run is in progress
 
-- [ ] 8.1 Add `ReasoningProgress` and `ProgressSink` to
+- [x] 8.1 Add `ReasoningProgress` and `ProgressSink` to
   `src/aivony/types/reasoning.py`; export them; define `run_id`, `paper_id`,
   and the completed `ReasoningCall`.
-- [ ] 8.2 Add an optional `on_reasoning` sink to `ReasoningRecorder`; invoke it
+- [x] 8.2 Add an optional `on_reasoning` sink to `ReasoningRecorder`; invoke it
   after a successful artifact write, swallow a sink failure, and test the paper,
   collection, and failing-sink cases.
-- [ ] 8.3 Add `progress: ProgressSink | None = None` to `ReviewService.start`
+- [x] 8.3 Add `progress: ProgressSink | None = None` to `ReviewService.start`
   and pass it to the recorder; test that the mock fixture emits a paper event.
-- [ ] 8.4 Add the UI queue/drain and the live panel: `RunSession.push_progress`
+- [x] 8.4 Add the UI queue/drain and the live panel: `RunSession.push_progress`
   is thread-safe, the run-page timer drains it, the live card shows the latest
   escaped calls with a display cap, and the final view replaces it. Pass the
   sink from `_execute_run`; update the fake services.
-- [ ] 8.5 Add page/state tests for a live event, no event yet, the final
+- [x] 8.5 Add page/state tests for a live event, no event yet, the final
   replacement, and a sink failure.
-- [ ] 8.6 Update `README.md` and `docs/design/aivony.md`: reasoning is visible
+- [x] 8.6 Update `README.md` and `docs/design/aivony.md`: reasoning is visible
   during the run (per call), not token by token; the final artifacts remain the
   source of truth.
-- [ ] 8.7 Run the full suite, ruff, pyright, and
+- [x] 8.7 Run the full suite, ruff, pyright, and
   `openspec validate add-ui-reasoning --strict`, then push the branch to update
   PR #12.

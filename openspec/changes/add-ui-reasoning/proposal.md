@@ -66,7 +66,8 @@ dossier or evidence; sending reasoning anywhere.
 - `src/aivony/llm/reasoning.py` (new), `src/aivony/llm/gateway.py`,
   `src/aivony/llm/cache.py`, `src/aivony/llm/mock.py`, `src/aivony/llm/__init__.py`.
 - `src/aivony/service/reasoning.py` (new), `src/aivony/service/review_service.py`,
-  `src/aivony/service/__init__.py`.- `src/aivony/ui/state.py`, `src/aivony/ui/screens.py`.
+  `src/aivony/service/__init__.py`.
+- `src/aivony/ui/state.py`, `src/aivony/ui/screens.py`.
 - `tests/test_gateway.py`, `tests/test_cache.py`, `tests/test_mock.py`,
   `tests/test_reasoning.py` (new), `tests/test_ui_state.py`,
   `tests/test_ui_pages.py`.
