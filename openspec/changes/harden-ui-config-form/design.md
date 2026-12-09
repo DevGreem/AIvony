@@ -84,19 +84,24 @@ intended provider id in a `role_values` shadow mapping:
 
 Every widget except the role selects is wired to `schedule_live_validation`,
 which marks a `pending` flag and activates the single debounce timer; role
-selects refresh their warnings immediately and then do the same. The page
-creates exactly one recurring `ui.timer(0.3, on_live_tick, active=False)` in a
-hidden, stable holder outside `form_holder`, because handlers run in the
-sender's slot and a provider card can be deleted. The tick validates only when
-the flag is set, updates the panel, and deactivates itself; `schedule` and
-`cancel` never create or delete timer elements. A one-shot timer was the first
-implementation, but NiceGUI removes it from its parent after the run, so a later
-`delete()` on the stored reference raised `ValueError: list.remove(x): x not in
-list` on the next edit. The panel shows either `The current form is valid.` or
-`Fix these before saving:` plus the problem list. `collect_document()` errors
-(`_ConfigFormError`) are shown as problems too. Rendering a fresh form runs one
-immediate validation. Warnings never disable widgets; Save keeps its existing
-store validation.
+selects refresh their warnings immediately and then do the same. Every provider
+field that contributes to the document (`base_url`, `api_key_env`, `tier`,
+`max_context`, `max_output_tokens`, the `supports_*` switches, and the optional
+rate limits) schedules the same check; only the provider `id` uses
+`on_provider_change`, which refreshes the role comboboxes and then schedules.
+Root fields, toggles, role models, caps, and budget fields are all wired through
+the widget loop. The page creates exactly one recurring
+`ui.timer(0.3, on_live_tick, active=False)` in a hidden, stable holder outside
+`form_holder`, because handlers run in the sender's slot and a provider card can
+be deleted. The tick validates only when the flag is set, updates the panel, and
+deactivates itself; `schedule` and `cancel` never create or delete timer
+elements. A one-shot timer was the first implementation, but NiceGUI removes it
+from its parent after the run, so a later `delete()` on the stored reference
+raised `ValueError: list.remove(x): x not in list` on the next edit. The panel
+shows either `The current form is valid.` or `Fix these before saving:` plus the
+problem list. `collect_document()` errors (`_ConfigFormError`) are shown as
+problems too. Rendering a fresh form runs one immediate validation. Warnings
+never disable widgets; Save keeps its existing store validation.
 
 ### D5. Caps are maximums; execution policy is not consent
 

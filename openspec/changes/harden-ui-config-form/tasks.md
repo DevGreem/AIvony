@@ -46,10 +46,14 @@
 - [x] 4.2 Covered by
   `tests/test_ui_config.py::test_live_validation_reports_a_non_positive_cap_without_saving`,
   the live-problem assertion in
-  `::test_removing_a_provider_updates_role_options_and_warns`, and
+  `::test_removing_a_provider_updates_role_options_and_warns`,
   `::test_repeated_provider_and_role_edits_keep_the_live_timer_healthy`
   (several provider/role/cap edits with a completed debounce window in between;
-  the NiceGUI exception handler collects nothing and the panel updates).
+  the NiceGUI exception handler collects nothing and the panel updates), and
+  `::test_provider_field_edits_trigger_live_validation` (adding a provider and
+  typing id → base_url → api_key_env clears the stale missing-field warning;
+  later tier, api_key_env, max_context, and supports_tools edits each run the
+  validator again).
 
 ## 5. Honest caps and execution policy
 
@@ -119,8 +123,8 @@
 ## 11. Verification
 
 - [x] 11.1 `uv sync --extra dev && uv run pytest -q` passes without the UI extra
-  (925 passed, 62 skipped: the NiceGUI and desktop suites skip by design).
-- [x] 11.2 `uv sync --extra dev --extra ui && uv run pytest -q` passes (984
+  (925 passed, 63 skipped: the NiceGUI and desktop suites skip by design).
+- [x] 11.2 `uv sync --extra dev --extra ui && uv run pytest -q` passes (985
   passed, 3 skipped at the time of writing; only the desktop smoke/native-window
   tests skip).
 - [x] 11.3 `uv run ruff check .` passes.
