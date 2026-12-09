@@ -285,6 +285,48 @@ def test_run_log_artifacts_are_reported_when_present(tmp_path: Path) -> None:
     assert result.artifacts["run_log"].endswith("run_log.json")
 
 
+def _write_executions(paper: Path) -> None:
+    """Publish a minimal execution artifact for one paper directory."""
+    _write_json(
+        paper / "executions.json",
+        {
+            "schema_version": "execution-artifact-v1",
+            "run_id": paper.parent.name,
+            "paper_id": paper.name,
+            "truncated": False,
+            "executions": [],
+        },
+    )
+
+
+def test_run_log_paper_exposes_the_execution_artifact(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    run = root / "with-executions"
+    _write_run(run)
+    _write_executions(run / "paper")
+
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert result is not None
+    paper = result.papers[0]
+    assert set(paper.dossier_paths) == {"json", "markdown", "executions"}
+    assert paper.dossier_paths["executions"].endswith("executions.json")
+
+
+def test_dossier_fallback_paper_exposes_the_execution_artifact(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    run = root / "old-with-executions"
+    _write_paper(run)
+    _write_executions(run / "paper")
+
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert result is not None
+    paper = result.papers[0]
+    assert set(paper.dossier_paths) == {"json", "markdown", "executions"}
+    assert paper.dossier_paths["executions"].endswith("executions.json")
+
+
 def test_out_root_prefers_config_then_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
