@@ -39,6 +39,9 @@ dependencies = [
 ui = [
   "nicegui==4.1.0",
 ]
+desktop = [
+  "pywebview==6.2.1",
+]
 dev = [
   "pytest",
   "ruff",

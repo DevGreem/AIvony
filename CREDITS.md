@@ -46,6 +46,27 @@ NiceGUI pulls in FastAPI/Starlette, Uvicorn, Markdown2, and python-socketio;
 their licenses are compatible and the resolved versions are in `uv.lock`. The
 core install does not include NiceGUI.
 
+## Optional desktop shell
+
+| Package | License | Role |
+| --- | --- | --- |
+| `pywebview` | BSD-3-Clause | Optional native window over the local browser UI |
+| `bottle` | MIT | pywebview's internal HTTP server dependency |
+| `proxy_tools` | MIT | pywebview helper dependency |
+| `typing_extensions` | PSF-2.0 | pywebview typing dependency |
+| `pythonnet` | MIT | Windows WebView2/.NET bridge, installed only on Windows |
+| `PyObjC` (`pyobjc-core`, `pyobjc-framework-*`) | MIT | macOS Cocoa/WebKit bridge, installed only on macOS |
+
+`pywebview` is pinned in the optional `desktop` extra and resolved in
+`uv.lock`; the core install and the `ui` extra do not include it. The platform
+rendering engine is supplied by the operating system and is not redistributed
+here: WebView2 on Windows, WebKit/WKWebView on macOS, and GTK 3 plus WebKitGTK
+4.x on Linux. On Linux, pywebview also needs PyGObject (`gi`,
+LGPL-2.1-or-later) importable by the interpreter; the extra does not install it
+because it is a system binding, and `aivony desktop` falls back to the browser
+URL when it is missing. WebKitGTK is LGPL-2.1-or-later and is likewise a system
+package.
+
 ## Parsing stack and PyMuPDF
 
 The runtime parsing stack uses PDFium through `pypdfium2` (Apache-2.0 with a
