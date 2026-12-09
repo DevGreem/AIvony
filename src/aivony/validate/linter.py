@@ -81,7 +81,7 @@ def write_validation(report: ValidationReport, path: Path) -> None:
     target = path if path.suffix == ".json" else path / "validation.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
-    target.write_text(payload, encoding="utf-8")
+    target.write_text(payload, encoding="utf-8", newline="\n")
 
 
 def _repair_text(text: str, record: DossierRecord, resolver: SpanResolver) -> str:
