@@ -13,6 +13,8 @@ from aivony.render import (
     IndexEntry,
     PlaceholderError,
     compute_derived,
+    confidence_band,
+    confidence_label,
     dossier_dict,
     dossier_json,
     expand_text,
@@ -298,6 +300,37 @@ def test_dossier_json_is_stable_and_preserves_unicode() -> None:
     assert next(iter(payload)) == "schema_version"
     assert payload["paper_id"] == "mini_paper"
     assert dossier_dict(record)["policy_version"] == "1"
+
+
+def test_confidence_bands_follow_the_policy_rubric() -> None:
+    assert confidence_band(Confidence.LOW) == "0–40%"
+    assert confidence_band(Confidence.MEDIUM) == "40–70%"
+    assert confidence_band(Confidence.HIGH) == "70–100%"
+    assert confidence_band("medium") == "40–70%"
+    assert confidence_band("unknown") is None
+
+
+def test_confidence_label_keeps_the_level_and_the_band() -> None:
+    assert confidence_label(Confidence.LOW) == "low (0–40%)"
+    assert confidence_label(Confidence.MEDIUM) == "medium (40–70%)"
+    assert confidence_label(Confidence.HIGH) == "high (70–100%)"
+    assert confidence_label("unknown") == "unknown"
+
+
+def test_markdown_shows_confidence_bands_while_json_keeps_the_enum() -> None:
+    record = _record()
+
+    rendered = render_dossier(record, _resolver())
+
+    assert "| medium (40–70%) |" in rendered
+    assert "- **Evidence confidence:** medium (40–70%) —" in rendered
+    assert "- **Confidence:** medium (40–70%)" in rendered
+    payload = dossier_dict(record)
+    recommendation = cast(dict[str, Any], payload["recommendation"])
+    entries = cast(list[dict[str, Any]], payload["evidence_check"])
+    verdict = cast(dict[str, Any], entries[0]["verdict"])
+    assert recommendation["confidence"] == "medium"
+    assert verdict["evidence_confidence"] == "medium"
 
 
 def test_markdown_has_required_sections_and_human_citation() -> None:
@@ -624,6 +657,7 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
     assert "skip" in rendered
     assert "model_unavailable" in rendered
     assert "not_reviewed" in rendered
+    assert "high (70–100%)" in rendered
     assert "$0.0000" in rendered
     assert "unavailable" in rendered
     assert "Total: 3 paper(s); 1 published; 1 failed; 1 not reviewed." in rendered

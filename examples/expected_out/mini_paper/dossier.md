@@ -12,11 +12,11 @@ The synthetic paper supports its descriptive claims with visible spans, but its 
 
 | ID | Claim | Type | Main/central | Verdict | Reason | Basis | Confidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| C1 | The mean primary score was 12.4 in the intervention group. | descriptive | main, central | Verified | evidence_supports | internal_consistency | medium |
-| C2 | The intervention reduced the primary score compared with control. | causal | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C3 | Biomarker X predicts the primary score. | predictive | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C4 | The control group had a higher mean score than the intervention group. | comparative | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C5 | The study enrolled 120 adults. | descriptive | main | Verified | evidence_supports | internal_consistency | medium |
+| C1 | The mean primary score was 12.4 in the intervention group. | descriptive | main, central | Verified | evidence_supports | internal_consistency | medium (40–70%) |
+| C2 | The intervention reduced the primary score compared with control. | causal | main | Cannot be assessed | inference_standard_not_met | none | low (0–40%) |
+| C3 | Biomarker X predicts the primary score. | predictive | main | Cannot be assessed | inference_standard_not_met | none | low (0–40%) |
+| C4 | The control group had a higher mean score than the intervention group. | comparative | main | Cannot be assessed | inference_standard_not_met | none | low (0–40%) |
+| C5 | The study enrolled 120 adults. | descriptive | main | Verified | evidence_supports | internal_consistency | medium (40–70%) |
 
 ## Evidence check
 
@@ -25,7 +25,7 @@ The synthetic paper supports its descriptive claims with visible spans, but its 
 - **Verdict:** Verified
 - **Reason:** evidence_supports
 - **Basis:** internal_consistency
-- **Evidence confidence:** medium — The abstract section states this result directly.
+- **Evidence confidence:** medium (40–70%) — The abstract section states this result directly.
 - **Evidence:**
   - `paper.pdf section Abstract, p. 1` (paper_table, text, supports): “The mean primary score was 12.4 in the intervention group.”
 
@@ -34,28 +34,28 @@ The synthetic paper supports its descriptive claims with visible spans, but its 
 - **Verdict:** Cannot be assessed
 - **Reason:** inference_standard_not_met
 - **Basis:** none
-- **Evidence confidence:** low — The abstract reports an association but no randomized comparison.
+- **Evidence confidence:** low (0–40%) — The abstract reports an association but no randomized comparison.
 
 ### `C3` — Biomarker X predicts the primary score.
 
 - **Verdict:** Cannot be assessed
 - **Reason:** inference_standard_not_met
 - **Basis:** none
-- **Evidence confidence:** low — The abstract claims prediction without an out-of-sample evaluation.
+- **Evidence confidence:** low (0–40%) — The abstract claims prediction without an out-of-sample evaluation.
 
 ### `C4` — The control group had a higher mean score than the intervention group.
 
 - **Verdict:** Cannot be assessed
 - **Reason:** inference_standard_not_met
 - **Basis:** none
-- **Evidence confidence:** low — The abstract reports a group difference but no statistical comparison.
+- **Evidence confidence:** low (0–40%) — The abstract reports a group difference but no statistical comparison.
 
 ### `C5` — The study enrolled 120 adults.
 
 - **Verdict:** Verified
 - **Reason:** evidence_supports
 - **Basis:** internal_consistency
-- **Evidence confidence:** medium — The abstract states the study size directly.
+- **Evidence confidence:** medium (40–70%) — The abstract states the study size directly.
 - **Evidence:**
   - `paper.pdf section Abstract, p. 1` (paper_table, text, supports): “The study enrolled 120 adults.”
 
@@ -80,7 +80,7 @@ _None recorded._
 ## Recommendation
 
 - **Decision:** Major revision
-- **Confidence:** medium
+- **Confidence:** medium (40–70%)
 - **Rationale:** The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.
 - **Basis:** `C1`, `C4`
 

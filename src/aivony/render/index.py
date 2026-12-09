@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .confidence import confidence_label
+
 
 @dataclass(frozen=True, slots=True)
 class IndexEntry:
@@ -39,7 +41,9 @@ def render_index(entries: list[IndexEntry], run_id: str) -> str:
         "",
         (
             "One row per input paper. Failed and not-reviewed papers stay in the "
-            "index; `unavailable` marks a value the run did not measure."
+            "index; `unavailable` marks a value the run did not measure. "
+            "Confidence shows the policy rubric band (for example "
+            "`medium (40–70%)`), not a calibrated probability."
         ),
         "",
         (
@@ -57,7 +61,7 @@ def render_index(entries: list[IndexEntry], run_id: str) -> str:
             entry.status,
             entry.reason or "-",
             entry.recommendation or "-",
-            entry.recommendation_confidence or "-",
+            _confidence(entry.recommendation_confidence),
             _count(entry.verified),
             _count(entry.contradicted),
             _count(entry.cannot_assess),
@@ -83,6 +87,11 @@ def render_index(entries: list[IndexEntry], run_id: str) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def _confidence(value: str | None) -> str:
+    """Render an optional confidence level with its policy rubric band."""
+    return "-" if value is None else confidence_label(value)
 
 
 def _count(value: int | None) -> str:

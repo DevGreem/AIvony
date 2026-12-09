@@ -648,6 +648,10 @@ pass, including partial runs:
   recommendation and confidence, the three verdict counts, execution status,
   excluded-file count, validation status, elapsed time, and cost. A value the
   run did not measure says `unavailable`; it is never shown as a measured zero.
+  Markdown and UI views show confidence as the policy rubric band
+  (`low (0–40%)`, `medium (40–70%)`, `high (70–100%)`), while `dossier.json`
+  keeps the discrete `low`/`medium`/`high` enum; the band is not a calibrated
+  probability.
 - `collection_summary.md` covers cross-paper conflicts, shared data inputs, and
   further evidence needed. Conflicts and shared data are derived from the stored
   dossiers, input hashes, and the manifest, not from free model prose. Every
