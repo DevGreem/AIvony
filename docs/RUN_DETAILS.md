@@ -19,9 +19,9 @@ repository.
 | `extractor` | `opencode` | `deepseek-v4.1-flash` | Bounded claim extraction |
 | `reviewer` | `opencode` | `deepseek-v4-pro` | Structured evidence review and dossier proposal |
 
-The provider advertises JSON-object output and a 128,000-token context. The run
-manifest records the provider, role, and model assignment, so the table above is
-a projection of the run record, not a reconstruction from memory.
+The run configuration records JSON-object output and a 128,000-token context.
+The run manifest records the provider, role, and model assignment, so the table
+above is a projection of the run record, not a reconstruction from memory.
 
 The committed [`config.example.toml`](../config.example.toml) is a separate
 example: it uses OpenRouter and `openrouter/auto`. The measured run used a local

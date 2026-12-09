@@ -46,8 +46,8 @@ The decision path is recorded in `debug.jsonl`:
    verdicts and recommendation.
 3. `validation` — the linter report that rejects the record.
 
-The missing dossier is intentional. Because the dossier failed lint, the paper
-was written as a `failed` system record with no scientific verdicts. A bad
+The missing clean dossier is intentional. Because the dossier failed lint, the
+paper was written as a `failed` system record with no scientific verdicts. A bad
 review is not published as if it were a review.
 
 ## The linter rejection
