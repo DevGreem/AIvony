@@ -17,6 +17,7 @@ import aivony.cli.main as main_module
 from aivony.cli.main import app
 from aivony.llm import LLMClient, LLMError
 from aivony.service import ReviewService
+from aivony.store import Database, Repository
 from aivony.types import AppConfig, LLMRequest, LLMResponse, Role
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -123,6 +124,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         too_long_policy: str | None = None,
         max_requests: int | None = None,
         budget_usd: float | None = None,
+        execution_consent: str | None = None,
     ) -> ReviewService:
         return real_service(
             config,
@@ -136,6 +138,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             too_long_policy=too_long_policy,
             max_requests=max_requests,
             budget_usd=budget_usd,
+            execution_consent=execution_consent,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)
@@ -257,6 +260,100 @@ def test_review_json_publishes_dossiers(
     for artifact_path in artifacts.values():
         assert Path(artifact_path).is_file()
     assert "reviewing" in result.stderr
+
+
+def test_review_reports_default_execution_consent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["execution_consent"] == "disabled"
+    assert payload["isolation_tier"] == "none"
+
+
+def test_review_allow_exec_without_inspector_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--allow-exec", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["execution_consent"] == "allowed"
+    assert payload["isolation_tier"] == "none"
+    dossier: dict[str, Any] = json.loads(
+        Path(payload["papers"][0]["dossier_paths"]["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "allowed"
+    assert dossier["data_code_check"]["execution_status"] == "not_run"
+    assert any("no_inspector_role" in outcome for outcome in dossier["data_code_check"]["outcomes"])
+    database = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    manifest = Repository(database).get_run("run")
+    database.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "allowed"
+
+
+def test_review_no_exec_records_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--no-exec", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["execution_consent"] == "refused"
+    dossier: dict[str, Any] = json.loads(
+        Path(payload["papers"][0]["dossier_paths"]["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "refused"
+    assert dossier["data_code_check"]["execution_status"] == "execution_disabled"
+    assert any(
+        "Execution consent: refused." in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
+def test_review_rejects_both_execution_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(
+        [
+            "review",
+            str(_FIXTURE),
+            "--allow-exec",
+            "--no-exec",
+            "--out",
+            str(tmp_path / "run"),
+            "--json",
+        ]
+    )
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert "cannot be combined" in payload["error"]["problem"]
 
 
 def test_review_without_out_uses_the_configured_out_root(

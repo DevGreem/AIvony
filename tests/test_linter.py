@@ -7,6 +7,7 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from aivony.inspect import EXECUTION_TEMPLATE_ID
 from aivony.policy import POLICY_VERSION, evidence_confidence
 from aivony.types import (
     BasisCode,
@@ -24,6 +25,7 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     GapType,
+    IsolationTier,
     LocatorKind,
     PageQuality,
     PaperStatus,
@@ -1049,3 +1051,138 @@ def test_write_validation_creates_json(tmp_path: Path) -> None:
     payload: dict[str, object] = json.loads(target.read_text(encoding="utf-8"))
     assert payload["paper_id"] == "mini_paper"
     assert isinstance(payload["findings"], list)
+
+
+def _code_span() -> Span:
+    text = "print(sum(values) / len(values))"
+    return Span(
+        span_id="S3",
+        file="analysis.py",
+        kind=LocatorKind.FILE_LINE,
+        text=text,
+        text_hash=_hash(text),
+        line_start=3,
+        line_end=3,
+        visible=True,
+    )
+
+
+def _code_check(span: Span) -> CheckResult:
+    return CheckResult(
+        check_id="E1",
+        claim_id="C1",
+        template_id=EXECUTION_TEMPLATE_ID,
+        inputs={
+            "file": "analysis.py",
+            "line_start": 3,
+            "line_end": 3,
+            "command": "python analysis.py",
+            "execution_id": "X1234",
+            "computed": "2",
+            "match": True,
+        },
+        output="python analysis.py -> 2",
+        reported_value="2",
+        locator=span.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.FILE,
+        evidence_ref=_evidence(
+            span,
+            EvidenceTier.AUTHOR_DATA,
+            source_kind=SourceKind.FILE,
+        ),
+    )
+
+
+def _record_with_code_check(check: CheckResult) -> DossierRecord:
+    return _clean_record().model_copy(
+        update={
+            "data_code_check": DataCodeCheck(
+                files=["analysis.py"],
+                tiers=[EvidenceTier.AUTHOR_DATA],
+                checks=[check],
+                execution_status=CheckStatus.OK,
+                isolation_tier=IsolationTier.PROCESS,
+                outcomes=["Execution: 1 run with process isolation."],
+            )
+        }
+    )
+
+
+def test_valid_code_execution_check_passes_every_rule() -> None:
+    span = _code_span()
+    record = _record_with_code_check(_code_check(span))
+
+    report = lint(record, _clean_resolver(spans=[*_base_spans(), span]), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_code_check_rejects_a_missing_execution_id() -> None:
+    span = _code_span()
+    check = _code_check(span).model_copy(
+        update={"inputs": {**_code_check(span).inputs, "execution_id": ""}}
+    )
+
+    report = lint(_record_with_code_check(check), _clean_resolver(spans=[span]), RUN_ID)
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_code_check_rejects_an_unknown_failure_class() -> None:
+    span = _code_span()
+    failed = _code_check(span).model_copy(
+        update={
+            "status": CheckStatus.FAILED,
+            "inputs": {
+                "reason": "because_it_failed",
+                "execution_id": "X1234",
+                "command": "python analysis.py",
+            },
+            "locator": None,
+            "tier": EvidenceTier.NONE,
+            "basis_code": BasisCode.NONE,
+            "evidence_ref": None,
+            "output": None,
+        }
+    )
+
+    report = lint(_record_with_code_check(failed), _clean_resolver(spans=[span]), RUN_ID)
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_execution_disabled_cannot_carry_a_code_check() -> None:
+    span = _code_span()
+    record = _record_with_code_check(_code_check(span))
+    section = record.data_code_check.model_copy(
+        update={"execution_status": CheckStatus.EXECUTION_DISABLED}
+    )
+
+    report = lint(
+        record.model_copy(update={"data_code_check": section}),
+        _clean_resolver(spans=[span]),
+        RUN_ID,
+    )
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_code_check_requires_a_file_line_locator() -> None:
+    span = _code_span()
+    check = _code_check(span).model_copy(
+        update={
+            "locator": _base_spans()[0].to_locator(),
+            "evidence_ref": _evidence(_base_spans()[0], EvidenceTier.AUTHOR_DATA),
+        }
+    )
+
+    report = lint(
+        _record_with_code_check(check),
+        _clean_resolver(spans=[*_base_spans(), span]),
+        RUN_ID,
+    )
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)

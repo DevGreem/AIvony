@@ -28,7 +28,14 @@ from aivony import __version__
 from aivony.classify import PageManifests, classify_pages
 from aivony.classify.manifests import page_file_map
 from aivony.ingest import FileManifest, PaperFolder, ingest_files, persist_visible
-from aivony.inspect import apply_checks, not_run_checks, run_checks
+from aivony.inspect import (
+    apply_checks,
+    not_run_checks,
+    run_checks,
+    run_inspector,
+)
+from aivony.inspect.inspector import InspectorOutcome
+from aivony.inspect.sandbox import Sandbox
 from aivony.llm import (
     LLMClient,
     LLMError,
@@ -105,12 +112,14 @@ from aivony.types import (
     AppConfig,
     Budget,
     CheckResult,
+    CheckStatus,
     Claim,
     DerivedValue,
     DossierRecord,
     EvidenceCandidate,
     ExcludedFile,
     FigureCaption,
+    IsolationTier,
     LLMCall,
     LLMRequest,
     LLMResponse,
@@ -135,9 +144,33 @@ from aivony.validate.rules import validate_collection_summary
 from .config import config_hash
 from .debug_log import DebugLog
 from .errors import PreflightError
-from .preflight import REQUIRED_ROLES, mock_responses_path, summarizer_configured
+from .preflight import (
+    REQUIRED_ROLES,
+    inspector_available,
+    mock_responses_path,
+    summarizer_configured,
+)
 
-_EXECUTION_CONSENT = "disabled"
+_EXECUTION_CONSENT_DISABLED = "disabled"
+_EXECUTION_CONSENT_ALLOWED = "allowed"
+_EXECUTION_CONSENT_REFUSED = "refused"
+_EXECUTION_CONSENTS = frozenset(
+    {_EXECUTION_CONSENT_DISABLED, _EXECUTION_CONSENT_ALLOWED, _EXECUTION_CONSENT_REFUSED}
+)
+_EXECUTION_FALLBACK_NOTE = (
+    "Execution consent was granted, but the agentic inspector produced no execution "
+    "({reason}); deterministic checks are the only path."
+)
+_EXECUTION_DISABLED_NOTE = (
+    "Execution is disabled by the run manifest; no data or code check was run."
+)
+_CHECKS_NOT_RUN_PREFIX = "No deterministic data check applied"
+_EXECUTION_PROCESS_DISCLOSURE = (
+    "The process isolation tier is not a security boundary; network access is best-effort off."
+)
+_EXECUTION_DOCKER_DISCLOSURE = (
+    "Code ran in Docker with --network=none, CPU, memory, PID, and time limits."
+)
 _DEFAULT_TOO_LONG_POLICY = "stop"
 _VALIDATION_FAILED = "validation_failed"
 _TOO_LONG_POLICIES = frozenset({"ask", "stop", "summarize"})
@@ -179,6 +212,8 @@ class RunResult:
     checks_enabled: bool = True
     artifacts: dict[str, str] = field(default_factory=dict[str, str])
     too_long_policy: str = _DEFAULT_TOO_LONG_POLICY
+    execution_consent: str = _EXECUTION_CONSENT_DISABLED
+    isolation_tier: IsolationTier = IsolationTier.NONE
     cache_hits: int = 0
     stop_reason: str | None = None
     resume_command: str | None = None
@@ -436,6 +471,7 @@ class ReviewService:
         too_long_policy: str | None = None,
         max_requests: int | None = None,
         budget_usd: float | None = None,
+        execution_consent: str | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._mock: bool = mock
@@ -459,12 +495,24 @@ class ReviewService:
         self._too_long_policy: str = ""
         self._max_requests: int | None = max_requests
         self._budget_usd: float | None = budget_usd
+        self._execution_consent_requested: str | None = (
+            None if execution_consent is None else _normalize_consent(execution_consent)
+        )
 
-    def start(self, folder: str | Path | None, *, checks_enabled: bool = True) -> RunResult:
+    def start(
+        self,
+        folder: str | Path | None,
+        *,
+        checks_enabled: bool = True,
+        execution_consent: str | None = None,
+    ) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
         ``checks_enabled`` controls the deterministic data-check stage; the
         default is on, and the CLI turns it off with ``--no-checks``.
+        ``execution_consent`` is ``None`` when the user passed no execution
+        flag; a new run then records ``disabled`` and a resumed run keeps the
+        consent already stored in its manifest.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -472,6 +520,11 @@ class ReviewService:
                 run. All of these are raised before the first model call.
         """
         self._checks_enabled = checks_enabled
+        requested_consent = (
+            self._execution_consent_requested
+            if execution_consent is None
+            else _normalize_consent(execution_consent)
+        )
         if self._resume is not None and self._out is not None:
             raise PreflightError(
                 "--resume and --out cannot be combined",
@@ -531,6 +584,12 @@ class ReviewService:
                     manifest = manifest.model_copy(
                         update={"too_long_policy": self._too_long_policy}
                     )
+                if (
+                    requested_consent is not None
+                    and requested_consent != manifest.execution_consent
+                ):
+                    repository.set_execution_consent(paths.run_id, requested_consent)
+                    manifest = manifest.model_copy(update={"execution_consent": requested_consent})
                 debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
                 repository.insert_event(
                     paths.run_id,
@@ -540,6 +599,7 @@ class ReviewService:
                         "mock": self._mock,
                         "too_long_policy": self._too_long_policy,
                         "checks_enabled": self._checks_enabled,
+                        "execution_consent": manifest.execution_consent,
                         "budget": budget_config.model_dump(mode="json"),
                     },
                 )
@@ -552,6 +612,7 @@ class ReviewService:
                     )
                 ingested = _ingest(folder_path, self._manifest)
                 self._too_long_policy = self._resolve_policy(requested_policy)
+                effective_consent = requested_consent or _EXECUTION_CONSENT_DISABLED
                 paths = _prepare(
                     out=self.resolve_out(folder_path),
                     config=self._config,
@@ -574,7 +635,7 @@ class ReviewService:
                     else str(ingested.manifest_path),
                     providers=list(self._config.providers),
                     roles=dict(self._config.roles),
-                    execution_consent=_EXECUTION_CONSENT,
+                    execution_consent=effective_consent,
                     vision_enabled=False,
                     allow_in_repo=self._allow_in_repo,
                     too_long_policy=self._too_long_policy,
@@ -592,6 +653,7 @@ class ReviewService:
                         "too_long_policy": self._too_long_policy,
                         "input_root": str(ingested.collection_root.resolve()),
                         "checks_enabled": self._checks_enabled,
+                        "execution_consent": effective_consent,
                     },
                 )
 
@@ -702,6 +764,7 @@ class ReviewService:
                     paths.out_dir,
                     mock=self._mock,
                     checks_enabled=self._checks_enabled,
+                    execution_consent=manifest.execution_consent,
                 )
                 if exit_code == 3 and any(paper.validation_status != "ok" for paper in results)
                 else None
@@ -724,6 +787,8 @@ class ReviewService:
             checks_enabled=self._checks_enabled,
             artifacts=artifacts,
             too_long_policy=self._too_long_policy,
+            execution_consent=manifest.execution_consent,
+            isolation_tier=_run_isolation_tier(dossiers),
             cache_hits=cache_hits,
             stop_reason=stop_reason,
             resume_command=resume_command,
@@ -1092,10 +1157,27 @@ class ReviewService:
                     },
                 }
             )
+            dossier = _normalize_consent_section(dossier, manifest.execution_consent)
             phase = "checks"
             checks = self._checks(parsed, typed_claims, paper)
+            inspection: InspectorOutcome | None = None
+            if manifest.execution_consent == _EXECUTION_CONSENT_ALLOWED:
+                phase = "inspect"
+                inspection = self._inspect(
+                    repository,
+                    paths,
+                    paper,
+                    parsed,
+                    manifests,
+                    typed_claims,
+                    paper_client,
+                    log_event,
+                )
+                checks.extend(inspection.checks)
             spans_by_id = {span.span_id: span for span in manifests.visible_spans}
             dossier = apply_checks(dossier, checks, spans_by_id)
+            if inspection is not None:
+                dossier = _apply_execution_outcome(dossier, inspection)
             log_event(
                 "checks",
                 {
@@ -1784,6 +1866,111 @@ class ReviewService:
             return not_run_checks(claims, self._config.caps)
         return run_checks(parsed, claims, paper.files, self._config.caps)
 
+    def _inspect(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        paper: PaperFolder,
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        claims: list[Claim],
+        client: LLMClient,
+        log_event: Callable[[str, dict[str, Any]], None],
+    ) -> InspectorOutcome:
+        """Run the optional inspector loop or record why it fell back.
+
+        The capability check happens before the first inspector token: a missing
+        role, a mock transport, or a provider without ``supports_tools`` returns
+        a fallback outcome and the deterministic checks stay the only path.
+        """
+        ready, reason = inspector_available(self._config, allow_exec=True, mock=self._mock)
+        if ready and self._llm is None:
+            # The inspector key is checked before spend; a missing key is a
+            # fallback, never a half-run or a failed paper.
+            try:
+                _ = resolve_provider(self._config, Role.INSPECTOR)
+            except ProviderKeyError:
+                ready, reason = False, "inspector_key_unavailable"
+            except ProviderConfigError:
+                ready, reason = False, "inspector_provider_not_configured"
+        if not ready:
+            outcome = InspectorOutcome(status=CheckStatus.NOT_RUN, reason=reason)
+            log_event("inspection", {"status": outcome.status.value, "reason": reason})
+            repository.insert_event(
+                paths.run_id,
+                "execution_fallback",
+                {"paper_id": paper.paper_id, "reason": reason},
+            )
+            return outcome
+
+        sandbox_root = paths.staging_dir / "sandbox"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        outcome = run_inspector(
+            client,
+            run_id=paths.run_id,
+            paper_id=paper.paper_id,
+            claims=claims,
+            parsed=parsed,
+            files=paper.files,
+            visible_spans=manifests.visible_spans,
+            paper_dir=paper.path,
+            caps=self._config.caps,
+            sandbox=Sandbox(root=sandbox_root),
+            allow_exec=True,
+            quarantined_files=frozenset(record.file for record in manifests.quarantine),
+        )
+        for execution in outcome.executions:
+            if repository.get_execution(execution.execution_id) is not None:
+                continue
+            repository.insert_execution(execution)
+            repository.insert_event(
+                paths.run_id,
+                "execution_recorded",
+                {
+                    "paper_id": paper.paper_id,
+                    "execution_id": execution.execution_id,
+                    "command": execution.command,
+                    "isolation_tier": execution.isolation_tier.value,
+                    "exit_code": execution.exit_code,
+                    "duration_ms": execution.duration_ms,
+                    "failure_class": execution.failure_class,
+                },
+            )
+            if execution.failure_class is not None:
+                repository.insert_event(
+                    paths.run_id,
+                    "execution_failed",
+                    {
+                        "paper_id": paper.paper_id,
+                        "execution_id": execution.execution_id,
+                        "failure_class": execution.failure_class,
+                    },
+                )
+        log_event(
+            "inspection",
+            {
+                "status": outcome.status.value,
+                "reason": outcome.reason,
+                "isolation_tier": outcome.isolation_tier.value,
+                "tool_calls": outcome.audit,
+                "executions": [
+                    execution.model_dump(mode="json") for execution in outcome.executions
+                ],
+            },
+        )
+        if outcome.audit:
+            repository.insert_event(
+                paths.run_id,
+                "inspection_tool_calls",
+                {
+                    "paper_id": paper.paper_id,
+                    "status": outcome.status.value,
+                    "reason": outcome.reason,
+                    "calls": outcome.audit,
+                },
+            )
+        return outcome
+
     def _record_paper(
         self,
         repository: Repository,
@@ -2214,6 +2401,7 @@ def _resume_command(
     *,
     mock: bool,
     checks_enabled: bool,
+    execution_consent: str = _EXECUTION_CONSENT_DISABLED,
 ) -> str:
     """Build the command that continues a stopped run."""
     parts = ["aivony", "review", str(folder), "--resume", str(out_dir)]
@@ -2221,6 +2409,10 @@ def _resume_command(
         parts.append("--mock")
     if not checks_enabled:
         parts.append("--no-checks")
+    if execution_consent == _EXECUTION_CONSENT_ALLOWED:
+        parts.append("--allow-exec")
+    elif execution_consent == _EXECUTION_CONSENT_REFUSED:
+        parts.append("--no-exec")
     return shlex.join(parts)
 
 
@@ -2286,6 +2478,142 @@ def _record_checks_disabled(record: DossierRecord) -> DossierRecord:
             )
         }
     )
+
+
+def _normalize_consent(value: str) -> str:
+    """Validate one execution-consent value and normalize its spelling."""
+    normalized = value.strip().lower()
+    if normalized not in _EXECUTION_CONSENTS:
+        raise PreflightError(
+            f"unknown execution consent: {value!r}",
+            cause="execution consent is disabled, allowed, or refused",
+            fix="pass --allow-exec, pass --no-exec, or omit both flags",
+        )
+    return normalized
+
+
+def _normalize_consent_section(record: DossierRecord, consent: str) -> DossierRecord:
+    """Make the reviewer's execution status agree with the effective consent.
+
+    The reviewer records ``execution_disabled`` only for the default
+    ``disabled`` value. An explicit ``--no-exec`` must be just as honest, and an
+    allowed run must not claim execution was disabled before the inspector has
+    had its chance.
+    """
+    section = record.data_code_check
+    if consent == _EXECUTION_CONSENT_DISABLED:
+        return record
+    metadata: dict[str, Any] = dict(record.metadata)
+    metadata["execution_consent"] = consent
+    if consent == _EXECUTION_CONSENT_REFUSED:
+        outcomes = [
+            outcome
+            for outcome in section.outcomes
+            if not outcome.startswith(_CHECKS_NOT_RUN_PREFIX)
+        ]
+        consent_note = "Execution consent: refused."
+        if consent_note not in outcomes:
+            outcomes.append(consent_note)
+        if _EXECUTION_DISABLED_NOTE not in outcomes:
+            outcomes.append(_EXECUTION_DISABLED_NOTE)
+        return record.model_copy(
+            update={
+                "data_code_check": section.model_copy(
+                    update={
+                        "execution_status": CheckStatus.EXECUTION_DISABLED,
+                        "isolation_tier": IsolationTier.NONE,
+                        "outcomes": outcomes,
+                    }
+                ),
+                "metadata": metadata,
+            }
+        )
+    outcomes = [outcome for outcome in section.outcomes if outcome != _EXECUTION_DISABLED_NOTE]
+    consent_note = "Execution consent: allowed."
+    if consent_note not in outcomes:
+        outcomes.append(consent_note)
+    return record.model_copy(
+        update={
+            "data_code_check": section.model_copy(
+                update={
+                    "execution_status": CheckStatus.NOT_RUN,
+                    "isolation_tier": IsolationTier.NONE,
+                    "outcomes": outcomes,
+                }
+            ),
+            "metadata": metadata,
+        }
+    )
+
+
+def _apply_execution_outcome(
+    record: DossierRecord,
+    outcome: InspectorOutcome,
+) -> DossierRecord:
+    """Record the inspector's execution status, tier, disclosure, and audit."""
+    section = record.data_code_check
+    outcomes = list(section.outcomes)
+    if outcome.executions:
+        succeeded = sum(
+            1
+            for execution in outcome.executions
+            if execution.failure_class is None and execution.exit_code == 0
+        )
+        failed = len(outcome.executions) - succeeded
+        outcomes.append(
+            f"Execution: {len(outcome.executions)} run(s) with "
+            f"{outcome.isolation_tier.value} isolation; {succeeded} succeeded, "
+            f"{failed} failed."
+        )
+        if outcome.isolation_tier is IsolationTier.PROCESS:
+            outcomes.append(_EXECUTION_PROCESS_DISCLOSURE)
+        elif outcome.isolation_tier is IsolationTier.DOCKER:
+            outcomes.append(_EXECUTION_DOCKER_DISCLOSURE)
+        if failed:
+            classes = sorted(
+                {
+                    execution.failure_class or "exit_nonzero"
+                    for execution in outcome.executions
+                    if execution.failure_class is not None or execution.exit_code not in (0, None)
+                }
+            )
+            outcomes.append(
+                "Execution failure classes: "
+                + ", ".join(classes)
+                + ". A failed execution never supports or contradicts a claim."
+            )
+    else:
+        outcomes.append(_EXECUTION_FALLBACK_NOTE.format(reason=outcome.reason or "no_execution"))
+    metadata: dict[str, Any] = dict(record.metadata)
+    metadata["inspection"] = {
+        "status": outcome.status.value,
+        "reason": outcome.reason,
+        "isolation_tier": outcome.isolation_tier.value,
+        "tool_calls": len(outcome.audit),
+        "execution_ids": [execution.execution_id for execution in outcome.executions],
+    }
+    return record.model_copy(
+        update={
+            "data_code_check": section.model_copy(
+                update={
+                    "execution_status": outcome.status,
+                    "isolation_tier": outcome.isolation_tier,
+                    "outcomes": outcomes,
+                }
+            ),
+            "metadata": metadata,
+        }
+    )
+
+
+def _run_isolation_tier(dossiers: list[DossierRecord]) -> IsolationTier:
+    """Return the weakest isolation tier actually used by any paper."""
+    tiers = {dossier.data_code_check.isolation_tier for dossier in dossiers}
+    if IsolationTier.PROCESS in tiers:
+        return IsolationTier.PROCESS
+    if IsolationTier.DOCKER in tiers:
+        return IsolationTier.DOCKER
+    return IsolationTier.NONE
 
 
 def _merged_warnings(ingest_warnings: list[str], manifests: PageManifests | None) -> list[str]:

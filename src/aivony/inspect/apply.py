@@ -54,18 +54,17 @@ _DOWNGRADE_REASON: Final[dict[CheckStatus, VerdictReason]] = {
     CheckStatus.EXECUTION_DISABLED: VerdictReason.EXECUTION_DISABLED,
 }
 _SUPPORT_RATIONALE: Final[str] = (
-    "A deterministic data check reproduced the reported value; the cited evidence "
-    "supports the claim."
+    "A data or code check reproduced the reported value; the cited evidence supports the claim."
 )
 _CONTRADICTION_RATIONALE: Final[str] = (
-    "A deterministic data check recomputed a value that conflicts with the claim."
+    "A data or code check recomputed a value that conflicts with the claim."
 )
 _DOWNGRADE_RATIONALE: Final[str] = (
-    "A deterministic data check did not complete, so the claim cannot be assessed "
-    "from the supplied data."
+    "A data or code check did not complete, so the claim cannot be assessed "
+    "from the supplied material."
 )
 _CONTRADICTION_SUMMARY: Final[str] = (
-    "Under the review policy, a deterministic data check contradicts a main claim, so "
+    "Under the review policy, a data or code check contradicts a main claim, so "
     "the dossier does not support accepting the paper as it stands."
 )
 _CANNOT_ASSESS_SUMMARY: Final[str] = (
@@ -73,14 +72,13 @@ _CANNOT_ASSESS_SUMMARY: Final[str] = (
     "not be completed, so the dossier does not support accepting the paper as it stands."
 )
 _RECOMMENDATION_RATIONALE: Final[str] = (
-    "Deterministic data checks changed a main verdict; the recommendation follows the policy."
+    "Data or code checks changed a main verdict; the recommendation follows the policy."
 )
 _GAP_RATIONALE: Final[str] = (
-    "Deterministic data checks recorded a data-integrity finding; the recommendation "
-    "follows the policy."
+    "Data or code checks recorded a data-integrity finding; the recommendation follows the policy."
 )
 _EVIDENCE_RATIONALE: Final[str] = (
-    "Deterministic data checks added supporting evidence; the recommendation follows the policy."
+    "Data or code checks added supporting evidence; the recommendation follows the policy."
 )
 _LEGACY_NO_CHECKS_NOTE: Final[str] = (
     "Execution is disabled by the run manifest; no data or code check was run."
@@ -443,8 +441,8 @@ def _documented_gap(
         id=_next_gap_id(gaps),
         gap_type=GapType.DOCUMENTED_PROBLEM,
         text=(
-            "A deterministic data check recomputed a value that conflicts with this claim; "
-            "the cited data is a data-integrity finding, not a scientific contradiction."
+            "A data or code check recomputed a value that conflicts with this claim; "
+            "the cited evidence is a data-integrity finding, not a scientific contradiction."
         ),
         basis_refs=[span_id],
         inference=False,
@@ -540,9 +538,9 @@ def _recompute_recommendation(
 def _merged_section(base: DataCodeCheck, checks: list[CheckResult]) -> DataCodeCheck:
     """Merge inspected checks into the reviewer's data/code section.
 
-    The reviewer's execution status and isolation tier are kept: they describe
-    script execution, which stays disabled even when deterministic data checks
-    ran. Files and tiers named by a check are added when missing.
+    The reviewer's execution status and isolation tier are kept when no
+    execution path ran; the service updates them from the inspector outcome.
+    Files and tiers named by a check are added when missing.
     """
     files = list(base.files)
     tiers = list(base.tiers)
@@ -569,7 +567,7 @@ def _merged_section(base: DataCodeCheck, checks: list[CheckResult]) -> DataCodeC
     no_template = sum(1 for check in checks if check.status is CheckStatus.NO_TEMPLATE)
     failed = sum(1 for check in checks if check.status is CheckStatus.FAILED)
     summary = (
-        f"Deterministic checks: {executed} completed, {no_template} no template, "
+        f"Data/code checks: {executed} completed, {no_template} no template, "
         f"{failed} failed, {unrun} not run."
     )
     if summary not in outcomes:

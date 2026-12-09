@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-from .enums import EvidenceTier, PaperStatus, Role
+from .enums import EvidenceTier, IsolationTier, PaperStatus, Role
 
 _BASE_URL_ERROR: Final[str] = "base_url must use https; http is allowed only for loopback hosts"
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -333,13 +333,38 @@ class RunLog(BaseModel):
     totals: RunLogTotals = RunLogTotals()
 
 
+class LLMToolCall(BaseModel):
+    """One function call requested by the model."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    name: str
+    # Raw JSON as returned by the provider; the inspector validates it.
+    arguments: str = "{}"
+
+
+class LLMToolSpec(BaseModel):
+    """One closed function tool offered to the model."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    description: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict[str, Any])
+
+
 class LLMMessage(BaseModel):
     """One chat message sent to a provider."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     content: str
+    # Empty unless this assistant message requested tools. The defaults are
+    # excluded from the prompt hash so tool-free prompts keep their old hash.
+    tool_calls: list[LLMToolCall] = []
+    tool_call_id: str | None = None
 
 
 class LLMRequest(BaseModel):
@@ -354,6 +379,28 @@ class LLMRequest(BaseModel):
     run_id: str | None = None
     paper_id: str | None = None
     quarantine_texts: list[str] = []
+    # ``None`` keeps the historical prompt hash unchanged; an empty list is an
+    # explicit "no tools" and is not used by the pipeline.
+    tools: list[LLMToolSpec] | None = None
+    tool_choice: str | None = None
+
+
+class ExecutionRecord(BaseModel):
+    """One bounded code execution recorded in the run store."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str
+    run_id: str
+    paper_id: str
+    command: str
+    isolation_tier: IsolationTier
+    exit_code: int | None = None
+    duration_ms: int = 0
+    input_hash: str
+    output_hash: str | None = None
+    failure_class: str | None = None
+    output_summary: str = ""
 
 
 class LLMCall(BaseModel):
@@ -394,6 +441,7 @@ class LLMResponse(BaseModel):
 
     text: str
     data: dict[str, Any] | None = None
+    tool_calls: list[LLMToolCall] = []
     prompt_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0

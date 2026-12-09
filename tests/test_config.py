@@ -235,3 +235,20 @@ def test_invalid_toml_raises_config_error(tmp_path: Path) -> None:
     assert raised.value.exit_code == 2
     assert "invalid TOML" in raised.value.problem
     assert raised.value.fix
+
+
+def test_config_parses_the_optional_inspector_role(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "max_context = 8192",
+        "max_context = 8192\nsupports_tools = true",
+        1,
+    ).replace(
+        '[roles.extractor]\nprovider_id = "local"\nmodel = "local-model"',
+        '[roles.extractor]\nprovider_id = "local"\nmodel = "local-model"\n\n'
+        '[roles.inspector]\nprovider_id = "local"\nmodel = "local-model"',
+        1,
+    )
+    config = load_app_config(_write_config(tmp_path, text))
+
+    assert config.providers[0].supports_tools is True
+    assert config.roles[Role.INSPECTOR].model == "local-model"

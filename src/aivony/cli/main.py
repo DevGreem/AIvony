@@ -164,6 +164,23 @@ def review_command(
             help="Disable deterministic data checks and record them as not run.",
         ),
     ] = False,
+    allow_exec: Annotated[
+        bool,
+        typer.Option(
+            "--allow-exec",
+            help=(
+                "Consent to run the paper's visible code in the bounded sandbox. "
+                "Off by default; run_code is only offered with this flag."
+            ),
+        ),
+    ] = False,
+    no_exec: Annotated[
+        bool,
+        typer.Option(
+            "--no-exec",
+            help="Explicitly refuse code execution and record the refusal.",
+        ),
+    ] = False,
     resume: Annotated[
         Path | None,
         typer.Option(
@@ -206,6 +223,13 @@ def review_command(
 ) -> None:
     """Review every paper and publish one dossier pair per paper."""
     try:
+        if allow_exec and no_exec:
+            raise ConfigError(
+                "--allow-exec and --no-exec cannot be combined",
+                cause="execution consent is a single choice",
+                fix="pass one of the two flags, or omit both to keep execution disabled",
+            )
+        execution_consent = "allowed" if allow_exec else "refused" if no_exec else None
         config = load_app_config()
         problems = validate_app_config(config)
         if problems:
@@ -236,11 +260,17 @@ def review_command(
             service_kwargs["max_requests"] = max_requests
         if budget_usd is not None:
             service_kwargs["budget_usd"] = budget_usd
+        if execution_consent is not None:
+            service_kwargs["execution_consent"] = execution_consent
         service = ReviewService(config, **service_kwargs)  # pyright: ignore[reportArgumentType]
         resolved_out = service.resolve_out(folder)
         source = folder if folder is not None else f"resumed {resolved_out}"
         progress(f"reviewing {source} -> {resolved_out}")
-        result = service.start(folder, checks_enabled=not no_checks)
+        result = service.start(
+            folder,
+            checks_enabled=not no_checks,
+            execution_consent=execution_consent,
+        )
     except AivonyError as error:
         print_error(error, as_json=as_json, debug=debug)
         raise typer.Exit(code=error.exit_code) from None
@@ -255,6 +285,13 @@ def review_command(
         typer.echo(f"output: {result.out_dir}")
         typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
         typer.echo(f"too-long policy: {result.too_long_policy}")
+        isolation = result.isolation_tier.value
+        typer.echo(f"execution: {result.execution_consent} (isolation tier: {isolation})")
+        if result.execution_consent == "allowed" and isolation == "process":
+            typer.echo(
+                "  warning: process isolation is not a security boundary; "
+                "network access is best-effort off"
+            )
         typer.echo(f"cache hits: {result.cache_hits}")
         if result.stop_reason is not None:
             typer.echo(f"stop reason: {result.stop_reason}")
@@ -512,6 +549,8 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
         "too_long_policy": result.too_long_policy,
+        "execution_consent": result.execution_consent,
+        "isolation_tier": result.isolation_tier.value,
         "cache_hits": result.cache_hits,
         "stop_reason": result.stop_reason,
         "resume_command": result.resume_command,

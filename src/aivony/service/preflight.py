@@ -19,6 +19,7 @@ from typing import Final
 
 from aivony.classify import classify_pages
 from aivony.ingest import FileManifest, PaperFolder, ingest_files, load_manifest
+from aivony.inspect import detect_isolation_tier
 from aivony.llm import (
     ENV_MOCK_RESPONSES,
     LLMError,
@@ -171,6 +172,39 @@ def summarizer_configured(config: AppConfig) -> bool:
     return bool(provider.id.strip())
 
 
+def inspector_available(
+    config: AppConfig,
+    *,
+    allow_exec: bool,
+    mock: bool = False,
+) -> tuple[bool, str]:
+    """Whether the optional inspector loop can run before any token is spent.
+
+    The inspector needs an explicitly configured role whose provider declares
+    ``supports_tools``. A mock run has no tool-calling transport, so it always
+    uses the deterministic path. Every failure is a fallback reason, never a
+    reason to start a half-working loop.
+    """
+    if not allow_exec:
+        return False, "execution_disabled"
+    if mock:
+        return False, "mock_mode_has_no_tool_calling"
+    role_config = config.roles.get(Role.INSPECTOR)
+    if role_config is None:
+        return False, "no_inspector_role"
+    if role_config.model is None or not role_config.model.strip():
+        return False, "inspector_role_has_no_model"
+    try:
+        provider, model = resolve_provider_config(config, Role.INSPECTOR)
+    except ProviderConfigError:
+        return False, "inspector_provider_not_configured"
+    if not model.strip():
+        return False, "inspector_role_has_no_model"
+    if not provider.supports_tools:
+        return False, "provider_lacks_supports_tools"
+    return True, "ready"
+
+
 def doctor(
     config: AppConfig,
     out_root: str | Path,
@@ -193,6 +227,7 @@ def doctor(
         _capabilities_check(config, mock=mock),
         _pricing_check(config, mock=mock, pricing_path=pricing_path),
         _quota_check(config, mock=mock),
+        _execution_check(config, mock=mock),
         _output_check(output_root),
     ]
     if mock:
@@ -680,6 +715,50 @@ def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
     return DoctorCheck("capabilities", True, detail)
 
 
+def _execution_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report the sandbox tier and whether the optional inspector can run."""
+    tier = detect_isolation_tier()
+    if mock:
+        return DoctorCheck(
+            "execution",
+            True,
+            "mock mode: no subprocess runs; tool calling is not simulated",
+        )
+    ready, reason = inspector_available(config, allow_exec=True, mock=False)
+    disclosure = (
+        "process isolation is not a security boundary"
+        if tier.value == "process"
+        else "Docker --network=none with CPU/memory/time limits"
+    )
+    if ready:
+        try:
+            _ = resolve_provider(config, Role.INSPECTOR)
+        except ProviderKeyError as error:
+            return DoctorCheck(
+                "execution",
+                True,
+                f"inspector role configured but {error.variable} is not set; "
+                f"--allow-exec will fall back (sandbox tier {tier.value})",
+            )
+        return DoctorCheck(
+            "execution",
+            True,
+            f"inspector role ready; sandbox tier {tier.value} ({disclosure})",
+        )
+    if reason == "no_inspector_role":
+        return DoctorCheck(
+            "execution",
+            True,
+            "execution is opt-in; no inspector role configured "
+            f"(deterministic fallback; sandbox tier {tier.value})",
+        )
+    return DoctorCheck(
+        "execution",
+        True,
+        f"inspector fallback: {reason}; sandbox tier {tier.value} ({disclosure})",
+    )
+
+
 def _output_check(out_root: Path) -> DoctorCheck:
     """Prove the output root is writable with a short-lived probe file."""
     probe = out_root / f".aivony-doctor-{os.getpid()}.tmp"
@@ -751,6 +830,7 @@ __all__ = [
     "PlanPaper",
     "PlanReport",
     "doctor",
+    "inspector_available",
     "mock_responses_path",
     "plan",
     "summarizer_configured",

@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from typing import Final, Literal, Protocol, cast
 
 from aivony import policy
-from aivony.inspect import NO_TEMPLATE_ID, TEMPLATE_IDS
+from aivony.inspect import (
+    EXECUTION_TEMPLATE_ID,
+    FAILURE_CLASSES,
+    NO_TEMPLATE_ID,
+    TEMPLATE_IDS,
+)
 from aivony.policy import POLICY_VERSION
 from aivony.render.placeholders import PlaceholderError, compute_derived, expand_text
 from aivony.types import (
@@ -36,6 +41,7 @@ from aivony.types import (
     FigureCaption,
     GapType,
     ImageTranscription,
+    IsolationTier,
     Locator,
     PageQuality,
     PageSpan,
@@ -1176,6 +1182,8 @@ def _check_one_check(
         findings.extend(_check_ok_result(check, context))
     else:
         findings.extend(_check_non_ok_result(check, context))
+    if check.template_id == EXECUTION_TEMPLATE_ID:
+        findings.extend(_check_execution_result(check, context))
     if check.locator is not None and _is_quarantined(None, check.locator, context):
         findings.append(
             _finding(
@@ -1191,7 +1199,7 @@ def _check_one_check(
 def _check_ok_result(check: CheckResult, context: RuleContext) -> list[ValidationFinding]:
     """Validate the invariants of a completed check result."""
     findings: list[ValidationFinding] = []
-    if check.template_id not in TEMPLATE_IDS:
+    if check.template_id not in TEMPLATE_IDS and check.template_id != EXECUTION_TEMPLATE_ID:
         findings.append(
             _finding(
                 "check_results",
@@ -1315,7 +1323,10 @@ def _check_non_ok_result(check: CheckResult, context: RuleContext) -> list[Valid
                 claim_id=check.claim_id,
             )
         )
-    if check.template_id not in TEMPLATE_IDS and check.template_id != NO_TEMPLATE_ID:
+    if check.template_id not in TEMPLATE_IDS and check.template_id not in {
+        NO_TEMPLATE_ID,
+        EXECUTION_TEMPLATE_ID,
+    }:
         findings.append(
             _finding(
                 "check_results",
@@ -1349,6 +1360,121 @@ def _check_non_ok_result(check: CheckResult, context: RuleContext) -> list[Valid
                 f"check {check.check_id} did not run but claims an evidence tier",
                 context,
                 claim_id=check.claim_id,
+            )
+        )
+    return findings
+
+
+_EXECUTION_PROVENANCE_REASONS: Final[frozenset[str]] = frozenset(
+    {"unresolved_locator", "uncited_output"}
+)
+_EXECUTION_FAILURE_REASONS: Final[frozenset[str]] = FAILURE_CLASSES | _EXECUTION_PROVENANCE_REASONS
+
+
+def _check_execution_result(
+    check: CheckResult,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate that an execution check cites a run and a resolvable line."""
+    findings: list[ValidationFinding] = []
+    execution_id = check.inputs.get("execution_id")
+    command = check.inputs.get("command")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        findings.append(
+            _finding(
+                "execution_check",
+                f"code check {check.check_id} has no execution_id",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if not isinstance(command, str) or not command.strip():
+        findings.append(
+            _finding(
+                "execution_check",
+                f"code check {check.check_id} has no command",
+                context,
+                claim_id=check.claim_id,
+            )
+        )
+    if check.status is CheckStatus.OK:
+        if check.locator is None or check.locator.kind != "file_line":
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} is ok without a file_line locator",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+        if check.tier is EvidenceTier.NONE:
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} is ok without an evidence tier",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+    else:
+        reason = check.inputs.get("reason")
+        if not isinstance(reason, str) or reason not in _EXECUTION_FAILURE_REASONS:
+            findings.append(
+                _finding(
+                    "execution_check",
+                    f"code check {check.check_id} failed with an unknown failure class {reason!r}",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+    return findings
+
+
+def check_execution_consistency(context: RuleContext) -> list[ValidationFinding]:
+    """Validate the dossier's execution status, tier, and code checks agree.
+
+    A code check cannot exist without an execution status, an ``ok`` execution
+    cannot claim no isolation tier, and a disabled run cannot present executed
+    checks. This keeps a failed or disabled execution from masquerading as a
+    successful scientific result.
+    """
+    section = context.record.data_code_check
+    findings: list[ValidationFinding] = []
+    code_checks = [check for check in section.checks if check.template_id == EXECUTION_TEMPLATE_ID]
+    if not code_checks:
+        if section.execution_status is CheckStatus.OK and section.isolation_tier is (
+            IsolationTier.NONE
+        ):
+            findings.append(
+                _finding(
+                    "execution_check",
+                    "execution status is ok without an isolation tier",
+                    context,
+                )
+            )
+        return findings
+    if section.execution_status is CheckStatus.EXECUTION_DISABLED:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist but the dossier records execution_disabled",
+                context,
+            )
+        )
+    elif section.execution_status is CheckStatus.NOT_RUN:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist but the dossier records the execution as not run",
+                context,
+            )
+        )
+    if section.isolation_tier is IsolationTier.NONE:
+        findings.append(
+            _finding(
+                "execution_check",
+                "code checks exist without an isolation tier",
+                context,
             )
         )
     return findings
@@ -2089,6 +2215,7 @@ ALL_RULES: tuple[RuleFunction, ...] = (
     check_basis_refs,
     check_quarantine,
     check_check_results,
+    check_execution_consistency,
     check_policy_version,
     check_parse_quality,
 )

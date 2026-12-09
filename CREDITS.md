@@ -46,6 +46,17 @@ NiceGUI pulls in FastAPI/Starlette, Uvicorn, Markdown2, and python-socketio;
 their licenses are compatible and the resolved versions are in `uv.lock`. The
 core install does not include NiceGUI.
 
+## Optional sandbox runtime
+
+Code execution is **off by default** and adds no Python dependency. When the user
+passes `--allow-exec` and Docker is available, the sandbox runs the configured
+image with `--network=none`; the default is `python:3.12-slim` from the Docker
+Official Images project (Python-2.0 plus the Debian base image licenses). Docker
+is detected, never required: without it the process tier uses the interpreter
+already installed and the dossier discloses that the tier is not a security
+boundary. No image or container runtime is vendored, bundled, or redistributed
+by AIvony, and the offline mock path never needs either.
+
 ## Parsing stack and PyMuPDF
 
 The runtime parsing stack uses PDFium through `pypdfium2` (Apache-2.0 with a

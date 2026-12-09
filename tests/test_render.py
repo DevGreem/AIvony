@@ -38,7 +38,9 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     ExcludedFile,
+    FileLine,
     GapType,
+    IsolationTier,
     LocatorKind,
     PageQuality,
     PageSpan,
@@ -364,6 +366,58 @@ def test_data_code_section_renders_checks_without_inventing_results() -> None:
     assert "K2" in rendered
     # The unrun result has no output to fabricate: its row shows a dash.
     assert "| not_run | - |" in rendered
+
+
+def test_data_code_section_renders_code_execution_command_and_tier() -> None:
+    text = "print(sum(values) / len(values))"
+    locator = FileLine(
+        file="analysis.py",
+        line_start=3,
+        line_end=3,
+        text_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    )
+    check = CheckResult(
+        check_id="E1",
+        claim_id="C1",
+        template_id="code_execution",
+        inputs={
+            "file": "analysis.py",
+            "line_start": 3,
+            "line_end": 3,
+            "command": "python analysis.py",
+            "execution_id": "X1234",
+            "computed": "2",
+            "match": True,
+        },
+        output="python analysis.py -> 2",
+        reported_value="2",
+        locator=locator,
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.FILE,
+    )
+    record = _record().model_copy(
+        update={
+            "data_code_check": DataCodeCheck(
+                files=["analysis.py"],
+                tiers=[EvidenceTier.AUTHOR_DATA],
+                checks=[check],
+                execution_status=CheckStatus.OK,
+                isolation_tier=IsolationTier.PROCESS,
+                outcomes=["Execution: 1 run with process isolation."],
+            )
+        }
+    )
+
+    rendered = render_dossier(record, _resolver())
+
+    assert "| Command |" in rendered
+    assert "python analysis.py" in rendered
+    assert "analysis.py line 3" in rendered
+    assert "the process tier is not a security boundary" in rendered
+    assert "**Execution status:** ok" in rendered
+    assert "**Isolation tier:** process" in rendered
 
 
 def test_failed_record_renders_without_verdicts() -> None:

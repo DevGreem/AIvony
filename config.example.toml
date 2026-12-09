@@ -12,7 +12,9 @@ default_provider = "openrouter"
 data_root = "~/.aivony"
 out_root = "~/.aivony/out"
 
-# Data and code execution stays disabled in this slice.
+# Data and code execution is opt-in per run through `--allow-exec`; the default
+# remains disabled. This policy value documents the deployment default and does
+# not grant consent by itself.
 execution_policy = "disabled"
 
 # Vision is out of scope for this slice.
@@ -41,6 +43,9 @@ supports_json = true
 # json_object, and the attempt is recorded in the call record and debug log.
 supports_json_schema = false
 supports_vision = false
+# Tool calling is only needed by the optional inspector role. Leave false unless
+# the endpoint really accepts OpenAI-style `tools`/`tool_calls`; a provider
+# marked true but lacking real support makes the inspector fail before any check.
 supports_tools = false
 max_context = 128000
 max_output_tokens = 8192
@@ -82,6 +87,16 @@ model = "openrouter/auto"
 [roles.reviewer]
 provider_id = "openrouter"
 model = "openrouter/auto"
+
+# Optional agentic inspector. It is only used with `aivony review --allow-exec`,
+# and only when its provider declares `supports_tools = true`. Without this role,
+# or without tool support, the run falls back to the deterministic checks and the
+# dossier records why no code ran. The sandbox prefers Docker (`--network=none`,
+# CPU/memory/PID limits); the process fallback is disclosed as not a security
+# boundary.
+# [roles.inspector]
+# provider_id = "openai"
+# model = "gpt-4o-mini"
 
 # Per-paper limits and preview bounds.
 [caps]
