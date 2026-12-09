@@ -44,10 +44,11 @@ class ExcludedFile(BaseModel):
 
 
 class PageQuality(BaseModel):
-    """Parse quality summary for a single page."""
+    """Parse quality summary for a single page of one PDF file."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    file: str
     page: int
     chars: int = 0
     tables: int = 0

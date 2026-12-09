@@ -199,8 +199,11 @@ class LLMCall(BaseModel):
     latency_ms: int = 0
     retry_count: int = 0
     http_status: int | None = None
-    cost_free_usd: float = 0.0
-    cost_paid_usd: float = 0.0
+    # ``None`` means "no price is known", never a measured zero. A zero means
+    # the call really cost nothing: a free tier, a cache hit, or zero usage.
+    cost_free_usd: float | None = None
+    cost_paid_usd: float | None = None
+    cache_hit: bool = False
     created_at: str
 
 

@@ -132,9 +132,10 @@ def test_plan_inventories_without_a_model(tmp_path: Path) -> None:
     assert paper.execution_available is False
     assert paper.estimated_calls == 3
     assert paper.estimated_tokens > 2000
+    assert paper.pages_by_file == {"paper.pdf": 3}
     assert report.estimated_calls == 3
     assert report.estimated_cost_usd is None
-    assert report.cost_note == "pricing deferred"
+    assert "cost unavailable" in report.cost_note
     assert any("instruction-like" in warning for warning in report.warnings)
 
 

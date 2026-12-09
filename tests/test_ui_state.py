@@ -1,0 +1,362 @@
+"""Offline tests for the browser UI view models.
+
+These tests use real ``RunResult``/``PaperResult`` values and temporary run
+directories. They never import NiceGUI, never call the pipeline, and never open
+SQLite: the UI's service-only boundary is what is under test.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from aivony.service import PaperResult, RunResult
+from aivony.ui.state import (
+    ErrorView,
+    RunOptions,
+    UiState,
+    build_run_view,
+    escape_markdown,
+    read_artifact,
+)
+
+
+def _write_dossier(
+    base: Path,
+    paper_id: str,
+    *,
+    markdown: str = "# Dossier\n\nReadable.\n",
+    data: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Write a dossier pair under the run directory and return its paths."""
+    paper_dir = base / paper_id
+    paper_dir.mkdir(parents=True)
+    markdown_path = paper_dir / "dossier.md"
+    json_path = paper_dir / "dossier.json"
+    _ = markdown_path.write_text(markdown, encoding="utf-8")
+    _ = json_path.write_text(json.dumps(data or {}), encoding="utf-8")
+    return {"markdown": str(markdown_path), "json": str(json_path)}
+
+
+def _paper(
+    paper_id: str,
+    *,
+    status: str = "ok",
+    validation_status: str = "ok",
+    dossier_paths: dict[str, str] | None = None,
+    error: str | None = None,
+) -> PaperResult:
+    """Build one paper result."""
+    return PaperResult(
+        paper_id=paper_id,
+        status=status,
+        validation_status=validation_status,
+        dossier_paths={} if dossier_paths is None else dossier_paths,
+        error=error,
+    )
+
+
+def _run(
+    out_dir: Path,
+    papers: list[PaperResult],
+    *,
+    exit_code: int = 0,
+    errors: list[str] | None = None,
+) -> RunResult:
+    """Build one run result."""
+    return RunResult(
+        run_id=out_dir.name,
+        out_dir=str(out_dir),
+        papers=papers,
+        exit_code=exit_code,
+        errors=[] if errors is None else errors,
+    )
+
+
+def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    first = _write_dossier(out, "alpha")
+    second = _write_dossier(out, "beta", markdown="# Beta\n\nAlso readable.\n")
+
+    view = build_run_view(
+        _run(out, [_paper("alpha", dossier_paths=first), _paper("beta", dossier_paths=second)])
+    )
+
+    assert view.status == "complete"
+    assert view.exit_code == 0
+    assert [paper.paper_id for paper in view.papers] == ["alpha", "beta"]
+    assert view.paper("alpha") is not None
+    assert view.paper("missing") is None
+    assert view.papers[0].markdown.available
+    assert "Readable" in (view.papers[0].markdown.text or "")
+    assert view.papers[1].json_artifact.available
+    assert view.errors == ()
+
+
+def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    good = _write_dossier(out, "good")
+    failed = _write_dossier(out, "bad", markdown="# Failed paper\n")
+
+    view = build_run_view(
+        _run(
+            out,
+            [
+                _paper("good", dossier_paths=good),
+                _paper(
+                    "bad",
+                    status="failed",
+                    validation_status="not_run",
+                    dossier_paths=failed,
+                    error="model_unavailable",
+                ),
+            ],
+            exit_code=3,
+            errors=["bad: model_unavailable"],
+        )
+    )
+
+    assert view.status == "partial"
+    assert view.errors == ("bad: model_unavailable",)
+    assert view.papers[0].markdown.available
+    bad = view.paper("bad")
+    assert bad is not None
+    assert bad.error == "model_unavailable"
+    assert bad.markdown.available
+
+
+def test_all_failed_run_is_failed(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    failed = _write_dossier(out, "bad", markdown="# Failed paper\n")
+
+    view = build_run_view(
+        _run(
+            out,
+            [
+                _paper(
+                    "bad",
+                    status="failed",
+                    validation_status="not_run",
+                    dossier_paths=failed,
+                    error="parse_failed",
+                )
+            ],
+            exit_code=3,
+            errors=["bad: parse_failed"],
+        )
+    )
+
+    assert view.status == "failed"
+    assert view.papers[0].status == "failed"
+
+
+def test_validation_failure_exposes_the_report(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    paper_dir = out / "paper"
+    paper_dir.mkdir(parents=True)
+    markdown = paper_dir / "dossier.md"
+    json_path = paper_dir / "dossier.json"
+    validation = paper_dir / "validation.json"
+    _ = markdown.write_text("# Failed validation\n", encoding="utf-8")
+    _ = json_path.write_text("{}", encoding="utf-8")
+    _ = validation.write_text('{"ok": false}', encoding="utf-8")
+    paths = {
+        "markdown": str(markdown),
+        "json": str(json_path),
+        "validation": str(validation),
+    }
+
+    view = build_run_view(
+        _run(
+            out,
+            [
+                _paper(
+                    "paper",
+                    status="failed",
+                    validation_status="validation_failed",
+                    dossier_paths=paths,
+                    error="validation_failed",
+                )
+            ],
+            exit_code=4,
+            errors=["paper: validation_failed"],
+        )
+    )
+
+    paper = view.paper("paper")
+    assert paper is not None
+    assert paper.validation_status == "validation_failed"
+    assert paper.validation.available
+    assert view.status == "failed"
+
+
+def test_missing_optional_artifacts_are_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert not view.index.available
+    assert not view.collection_summary.available
+    assert not view.run_log.available
+    assert "not available" in view.index.note
+    assert "not available" in view.collection_summary.note
+    assert "not available" in view.run_log.note
+    assert view.cost is None
+    assert view.vision is None
+
+
+def test_run_log_supplies_measured_cost_and_vision_when_recorded(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+    _ = (out / "run_log.json").write_text(
+        json.dumps({"cost_usd": 0.0, "vision_enabled": False}),
+        encoding="utf-8",
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert view.run_log.available
+    assert view.cost == "0.0000 USD"
+    assert view.vision == "disabled"
+
+
+def test_empty_checks_report_the_recorded_status_without_a_result(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(
+        out,
+        "paper",
+        data={
+            "data_code_check": {
+                "checks": [],
+                "execution_status": "execution_disabled",
+                "outcomes": ["Execution is disabled by the run manifest."],
+            }
+        },
+    )
+
+    paper = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)])).paper("paper")
+
+    assert paper is not None
+    assert paper.checks.status_text == "execution_disabled"
+    assert paper.checks.count_text == "none recorded"
+    assert "passed" not in paper.checks.count_text.lower()
+    assert paper.checks.outcomes == ("Execution is disabled by the run manifest.",)
+
+
+def test_checks_count_is_read_when_present(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(
+        out,
+        "paper",
+        data={
+            "data_code_check": {
+                "checks": [{"name": "one"}, {"name": "two"}],
+                "execution_status": "executed",
+            }
+        },
+    )
+
+    paper = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)])).paper("paper")
+
+    assert paper is not None
+    assert paper.checks.count_text == "2 recorded"
+
+
+def test_script_tags_are_escaped_before_markdown_rendering() -> None:
+    escaped = escape_markdown("<script>alert('x')</script> **safe**")
+
+    assert "<script>" not in escaped
+    assert "&lt;script&gt;" in escaped
+    assert "**safe**" in escaped
+
+
+def test_artifact_outside_the_run_directory_is_unavailable(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    outside = tmp_path / "secret.md"
+    _ = outside.write_text("do not read", encoding="utf-8")
+
+    artifact = read_artifact(outside, out, label="outside")
+
+    assert not artifact.available
+    assert "outside the run directory" in artifact.note
+    assert artifact.text is None
+
+
+def test_artifact_missing_file_is_unavailable(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+
+    artifact = read_artifact(out / "index.md", out, label="index")
+
+    assert not artifact.available
+    assert "not available" in artifact.note
+
+
+def test_error_view_keeps_problem_cause_and_fix_without_a_traceback() -> None:
+    class FakePreflightError(Exception):
+        problem = "missing API key for role 'reviewer'"
+        cause = "environment variable AIVONY_TEST_KEY is not set"
+        fix = "export AIVONY_TEST_KEY or run the review with --mock"
+        exit_code = 2
+
+    error = ErrorView.from_exception(FakePreflightError())
+
+    assert error.problem == "missing API key for role 'reviewer'"
+    assert "AIVONY_TEST_KEY" in error.cause
+    assert "--mock" in error.fix
+    assert error.exit_code == 2
+    assert "Traceback" not in error.problem
+    assert "Traceback" not in error.cause
+    assert "Traceback" not in error.fix
+
+
+def test_unexpected_error_view_has_no_traceback() -> None:
+    error = ErrorView.from_exception(ValueError("bad value"))
+
+    assert error.problem == "bad value"
+    assert error.cause == ""
+    assert error.fix == ""
+    assert error.exit_code is None
+
+
+def test_ui_state_tracks_running_and_finished_sessions(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    state = UiState()
+
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    assert session.status == "running"
+    assert state.get(session.ui_id) is session
+    assert state.all() == (session,)
+    assert len(state) == 1
+
+    session.finish(build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)])))
+    assert session.status == "complete"
+
+    other = state.create(folder="/tmp/other", options=RunOptions(), out_dir=str(out))
+    other.fail(ErrorView.from_exception(ValueError("boom")))
+    assert other.status == "error"
+    assert len(state) == 2
+
+
+def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+    _ = (out / "debug.json").write_text('{"events": ["secret paper text"]}', encoding="utf-8")
+    _ = (out / "debug.jsonl").write_text("", encoding="utf-8")
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert len(view.debug_paths) == 2
+    assert all("debug." in path for path in view.debug_paths)
+    assert all("secret paper text" not in path for path in view.debug_paths)

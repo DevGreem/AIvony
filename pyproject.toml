@@ -36,6 +36,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ui = [
+  "nicegui==4.1.0",
+]
 dev = [
   "pytest",
   "ruff",

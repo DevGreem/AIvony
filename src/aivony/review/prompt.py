@@ -9,7 +9,7 @@ provider through this module.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Final, Protocol
 
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
@@ -325,8 +325,13 @@ def _bounded(text: str, limit: int) -> str:
 
 
 def _safe_file(value: str) -> str:
-    """Return a paper-relative path, reducing any absolute path to its name."""
-    path = Path(value)
-    if path.is_absolute():
-        return path.name
+    """Return a paper-relative path, reducing any absolute path to its name.
+
+    Both POSIX and Windows absolute paths are detected regardless of the host
+    OS, so a dossier produced on one platform cannot leak host paths on another.
+    """
+    posix = PurePosixPath(value)
+    windows = PureWindowsPath(value)
+    if posix.is_absolute() or windows.drive or windows.root:
+        return windows.name
     return value

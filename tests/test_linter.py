@@ -265,7 +265,10 @@ def _clean_record() -> DossierRecord:
         ],
         questions=[Question(text="How were participants sampled?", basis_refs=["S2"])],
         recommendation=_recommendation(RecommendationDecision.MINOR_REVISION, Confidence.HIGH),
-        parse_quality=[PageQuality(page=1, chars=1200), PageQuality(page=2, chars=800)],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=1200),
+            PageQuality(file="paper.pdf", page=2, chars=800),
+        ],
     )
 
 
@@ -274,7 +277,10 @@ def _clean_resolver(*, spans: list[Span] | None = None) -> FakeResolver:
     return FakeResolver(
         spans=spans if spans is not None else default_spans,
         policy_version=POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=1200), PageQuality(page=2, chars=800)],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=1200),
+            PageQuality(file="paper.pdf", page=2, chars=800),
+        ],
     )
 
 
@@ -401,7 +407,10 @@ def test_derived_arithmetic_mismatch_fails() -> None:
         spans=[s1, s2],
         derived={"D1": derived},
         policy_version=POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=1200), PageQuality(page=2, chars=800)],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=1200),
+            PageQuality(file="paper.pdf", page=2, chars=800),
+        ],
     )
     record = _clean_record().model_copy(update={"summary": "The reported total is {{derived:D1}}."})
     _assert_rule(lint(record, resolver, RUN_ID), "placeholder_resolution")
@@ -752,7 +761,10 @@ def test_citation_to_quarantine_fails() -> None:
     resolver = FakeResolver(
         spans=list(_base_spans()),
         policy_version=POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=1200), PageQuality(page=2, chars=800)],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=1200),
+            PageQuality(file="paper.pdf", page=2, chars=800),
+        ],
         quarantined_span_ids={"S1"},
     )
     _assert_rule(lint(_clean_record(), resolver, RUN_ID), "quarantine")
@@ -762,7 +774,10 @@ def test_policy_version_drift_fails() -> None:
     resolver = FakeResolver(
         spans=list(_base_spans()),
         policy_version="2",
-        parse_quality=[PageQuality(page=1, chars=1200), PageQuality(page=2, chars=800)],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=1200),
+            PageQuality(file="paper.pdf", page=2, chars=800),
+        ],
     )
     _assert_rule(lint(_clean_record(), resolver, RUN_ID), "policy_version")
 
@@ -771,9 +786,58 @@ def test_parse_quality_mismatch_fails() -> None:
     resolver = FakeResolver(
         spans=list(_base_spans()),
         policy_version=POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=10)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=10)],
     )
     _assert_rule(lint(_clean_record(), resolver, RUN_ID), "parse_quality")
+
+
+def test_parse_quality_accepts_duplicate_page_across_files() -> None:
+    pages = [
+        PageQuality(file="paper.pdf", page=1, chars=1200),
+        PageQuality(
+            file="supplements/supplementary_information.pdf",
+            page=1,
+            chars=400,
+            tables=1,
+        ),
+    ]
+    resolver = FakeResolver(
+        spans=list(_base_spans()),
+        policy_version=POLICY_VERSION,
+        parse_quality=pages,
+    )
+    record = _clean_record().model_copy(update={"parse_quality": pages})
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert "parse_quality" not in _rule_names(report)
+
+
+def test_parse_quality_rejects_duplicate_page_in_one_file() -> None:
+    pages = [
+        PageQuality(file="paper.pdf", page=3, chars=1200),
+        PageQuality(file="paper.pdf", page=3, chars=800),
+    ]
+    resolver = FakeResolver(
+        spans=list(_base_spans()),
+        policy_version=POLICY_VERSION,
+        parse_quality=pages,
+    )
+    record = _clean_record().model_copy(update={"parse_quality": pages})
+
+    _assert_rule(lint(record, resolver, RUN_ID), "parse_quality")
+
+
+def test_parse_quality_page_is_one_based_per_file() -> None:
+    pages = [PageQuality(file="supplements/supplementary_information.pdf", page=0, chars=10)]
+    resolver = FakeResolver(
+        spans=list(_base_spans()),
+        policy_version=POLICY_VERSION,
+        parse_quality=pages,
+    )
+    record = _clean_record().model_copy(update={"parse_quality": pages})
+
+    _assert_rule(lint(record, resolver, RUN_ID), "parse_quality")
 
 
 def test_repair_expands_placeholders_and_normalizes_whitespace() -> None:

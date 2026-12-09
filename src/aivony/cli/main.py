@@ -24,6 +24,7 @@ from aivony.service import (
     plan,
     validate_app_config,
 )
+from aivony.ui import UiUnavailable, load_runner
 
 from .output import emit_json, print_error, progress
 
@@ -101,6 +102,7 @@ def plan_command(
         for paper in report.papers:
             typer.echo(f"paper: {paper.paper_id} ({paper.path})")
             typer.echo(f"  files: {len(paper.files)}")
+            typer.echo(f"  pages by file: {_pages_by_file(paper.pages_by_file)}")
             typer.echo(f"  missing: {_join(paper.missing)}")
             typer.echo(f"  quarantined: {_join(paper.quarantined)}")
             typer.echo(f"  held: {_join(paper.held)}")
@@ -108,9 +110,17 @@ def plan_command(
             typer.echo(f"  execution available: {'yes' if paper.execution_available else 'no'}")
             typer.echo(f"  estimated calls: {paper.estimated_calls}")
             typer.echo(f"  estimated tokens: {paper.estimated_tokens}")
+        note = report.cost_note
+        if report.estimated_cost_usd is None:
+            cost = "cost unavailable"
+            # Avoid repeating the prefix the service already put in the note.
+            if note.startswith("cost unavailable"):
+                note = note.removeprefix("cost unavailable").lstrip(": ")
+        else:
+            cost = f"estimated cost ${report.estimated_cost_usd:.4f}"
         typer.echo(
             f"total: {report.estimated_calls} calls, {report.estimated_tokens} tokens, "
-            f"cost unavailable ({report.cost_note})"
+            f"{cost} ({note})"
         )
         for warning in report.warnings:
             typer.echo(f"warning: {warning}", err=True)
@@ -211,6 +221,87 @@ def review_command(
     raise typer.Exit(code=result.exit_code)
 
 
+@app.command(name="ui")
+def ui_command(
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            help="Local port to bind; 0 chooses a free port.",
+        ),
+    ] = 0,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Start the server without opening a browser."),
+    ] = False,
+    host: Annotated[
+        str,
+        typer.Option(
+            "--host",
+            help="Bind address. Keep the default 127.0.0.1 for local-only use.",
+        ),
+    ] = "127.0.0.1",
+) -> None:
+    """Start the optional local browser UI and print its one-time URL."""
+    try:
+        runner = load_runner()
+    except UiUnavailable as error:
+        typer.echo(f"Problem: {error}", err=True)
+        typer.echo(
+            'Fix: install the optional UI extra with "uv sync --extra ui" '
+            "or \"pip install -e '.[ui]'\".",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+
+    if not host.strip():
+        typer.echo("Problem: --host cannot be empty", err=True)
+        typer.echo("Fix: keep 127.0.0.1 or pass a local bind address", err=True)
+        raise typer.Exit(code=2)
+    if port < 0 or port > 65535:
+        typer.echo(f"Problem: port {port} is out of range", err=True)
+        typer.echo("Fix: pass --port 0 for a free port or a value between 1 and 65535", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        config = load_app_config()
+    except AivonyError as error:
+        print_error(error)
+        raise typer.Exit(code=error.exit_code) from None
+
+    def factory(
+        *,
+        mock: bool,
+        allow_in_repo: bool,
+        manifest: str | Path | None,
+        out: str | Path | None,
+        debug: bool,
+    ) -> ReviewService:
+        """Build the service with the same constructor arguments as the CLI."""
+        return ReviewService(
+            config,
+            mock=mock,
+            allow_in_repo=allow_in_repo,
+            manifest=manifest,
+            out=out,
+            debug=debug,
+        )
+
+    try:
+        runner(
+            factory=factory,
+            host=host.strip(),
+            port=port,
+            open_browser=not no_open,
+        )
+    except KeyboardInterrupt:
+        raise typer.Exit(code=130) from None
+    except OSError as error:
+        typer.echo(f"Problem: cannot start the local UI: {error}", err=True)
+        typer.echo("Fix: choose another --port or --host", err=True)
+        raise typer.Exit(code=2) from None
+
+
 def _doctor_payload(report: DoctorReport) -> dict[str, Any]:
     """Serialize a doctor report for ``--json``."""
     return {
@@ -243,6 +334,8 @@ def _plan_payload(report: PlanReport) -> dict[str, Any]:
                 "execution_available": paper.execution_available,
                 "estimated_calls": paper.estimated_calls,
                 "estimated_tokens": paper.estimated_tokens,
+                "pages_by_file": paper.pages_by_file,
+                "estimated_cost_usd": paper.estimated_cost_usd,
             }
             for paper in report.papers
         ],
@@ -280,4 +373,11 @@ def _join(values: list[str]) -> str:
     return ", ".join(values) if values else "-"
 
 
-__all__ = ["app", "doctor_command", "plan_command", "review_command"]
+def _pages_by_file(pages: dict[str, int]) -> str:
+    """Show the page count per PDF for human output, or mark it empty."""
+    if not pages:
+        return "-"
+    return ", ".join(f"{name}: {count}" for name, count in sorted(pages.items()))
+
+
+__all__ = ["app", "doctor_command", "plan_command", "review_command", "ui_command"]

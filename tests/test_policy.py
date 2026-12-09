@@ -381,11 +381,38 @@ def test_recommendation_confidence_low_for_pipeline_error() -> None:
 def test_recommendation_confidence_low_for_degraded_parse() -> None:
     claims = [_claim("C1", main=True)]
     verdicts = {"C1": _verdict(VerdictValue.VERIFIED)}
-    skipped = PageQuality(page=2, chars=0, skipped_reason="no_text_layer")
+    skipped = PageQuality(file="paper.pdf", page=2, chars=0, skipped_reason="no_text_layer")
     assert recommendation_confidence(claims, verdicts, [skipped]) is Confidence.LOW
 
-    empty = PageQuality(page=3, chars=0)
+    empty = PageQuality(file="paper.pdf", page=3, chars=0)
     assert recommendation_confidence(claims, verdicts, [empty]) is Confidence.LOW
+
+
+def test_recommendation_confidence_caps_on_a_broken_supplement() -> None:
+    claims = [_claim("C1", main=True)]
+    verdicts = {"C1": _verdict(VerdictValue.VERIFIED)}
+    clean = [
+        PageQuality(file="paper.pdf", page=1, chars=1200),
+        PageQuality(file="supplements/supplementary_information.pdf", page=1, chars=400),
+    ]
+    assert recommendation_confidence(claims, verdicts, clean) is Confidence.HIGH
+
+    broken_supplement = [
+        PageQuality(file="paper.pdf", page=1, chars=1200),
+        PageQuality(
+            file="supplements/supplementary_information.pdf",
+            page=1,
+            chars=0,
+            skipped_reason="no_text_layer",
+        ),
+    ]
+    assert recommendation_confidence(claims, verdicts, broken_supplement) is Confidence.LOW
+
+    broken_article = [
+        PageQuality(file="paper.pdf", page=1, chars=0, skipped_reason="no_text_layer"),
+        PageQuality(file="supplements/supplementary_information.pdf", page=1, chars=400),
+    ]
+    assert recommendation_confidence(claims, verdicts, broken_article) is Confidence.LOW
 
 
 def test_recommendation_confidence_high_for_verified_author_data() -> None:

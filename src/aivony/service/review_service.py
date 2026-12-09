@@ -105,6 +105,43 @@ class RunResult:
     errors: list[str]
 
 
+class _CallRecorder:
+    """Persist each attempt with the run and paper it belongs to.
+
+    Pipeline requests do not always carry ``run_id`` or ``paper_id``. The
+    recorder stamps them before the store write so per-paper cost aggregation
+    and the run log can attribute every attempt. It is also the only model-call
+    sink, so the store row and the debug event cannot diverge.
+    """
+
+    def __init__(
+        self,
+        repository: Repository,
+        run_id: str,
+        debug_log: DebugLog | None = None,
+    ) -> None:
+        self._repository: Repository = repository
+        self._run_id: str = run_id
+        self._debug_log: DebugLog | None = debug_log
+        self._paper_id: str | None = None
+
+    def begin_paper(self, paper_id: str) -> None:
+        """Attribute calls emitted until the next paper to ``paper_id``."""
+        self._paper_id = paper_id
+
+    def __call__(self, call: LLMCall) -> None:
+        """Store one attempt with resolved identifiers and log it when enabled."""
+        stamped = call.model_copy(
+            update={
+                "run_id": call.run_id or self._run_id,
+                "paper_id": call.paper_id or self._paper_id,
+            }
+        )
+        self._repository.insert_model_call(stamped)
+        if self._debug_log is not None:
+            self._debug_log.write("model_call", stamped.paper_id, stamped.model_dump(mode="json"))
+
+
 class ReviewService:
     """Run the review pipeline for a collection or a single paper folder."""
 
@@ -196,8 +233,10 @@ class ReviewService:
                 "run_started",
                 {"papers": [paper.paper_id for paper in ingested.papers], "mock": self._mock},
             )
-            client = self._client(repository, debug_log)
+            recorder = _CallRecorder(repository, paths.run_id, debug_log)
+            client = self._client(recorder)
             for paper in ingested.papers:
+                recorder.begin_paper(paper.paper_id)
                 result, error = self._review_paper(
                     repository,
                     paths,
@@ -316,25 +355,15 @@ class ReviewService:
                     fix="assign the role to a configured provider or pass --mock",
                 ) from None
 
-    def _client(self, repository: Repository, debug_log: DebugLog | None = None) -> LLMClient:
-        """Build the injected, mock, or real client with a call sink."""
+    def _client(self, recorder: _CallRecorder) -> LLMClient:
+        """Build the injected, mock, or real client with the call recorder."""
         if self._llm is not None:
             return self._llm
-        sink = repository.insert_model_call
-        if debug_log is not None:
-            log = debug_log
-
-            def record(call: LLMCall) -> None:
-                """Keep the store row and also record the call in the debug log."""
-                repository.insert_model_call(call)
-                log.write("model_call", call.paper_id, call.model_dump(mode="json"))
-
-            sink = record
         return make_client(
             self._config,
             mock=self._mock,
             responses_path=self._mock_path if self._mock else None,
-            call_sink=sink,
+            call_sink=recorder,
         )
 
     def _review_paper(
@@ -623,7 +652,7 @@ class ReviewService:
         *,
         validation_status: str,
     ) -> None:
-        """Upsert the per-paper run record."""
+        """Upsert the per-paper run record with its aggregated paid cost."""
         repository.upsert_paper(
             PaperRecord(
                 run_id=run_id,
@@ -634,7 +663,7 @@ class ReviewService:
                 sections_not_assessed=list(dossier.sections_not_assessed),
                 started_at=started_at,
                 ended_at=_now(),
-                cost_usd=None,
+                cost_usd=repository.paper_cost_usd(run_id, dossier.paper_id),
                 validation_status=validation_status,
             )
         )

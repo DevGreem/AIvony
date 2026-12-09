@@ -246,7 +246,7 @@ def _parsed() -> ParsedDocument:
         tables=[table],
         figures=[figure],
         spans=spans,
-        parse_quality=[PageQuality(page=1, chars=len(ABSTRACT))],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=len(ABSTRACT))],
         data_documents=[sheet],
         text_docs=[],
     )
@@ -642,7 +642,7 @@ def test_failure_dossier_is_an_empty_failed_record() -> None:
         "mini_paper",
         "no_main_claims",
         policy.POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=10)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=10)],
         excluded_files=[
             ExcludedFile(
                 path="supplements/correction.pdf",
@@ -675,6 +675,16 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
         text="Extra",
         text_hash=_hash("Extra"),
     )
+    windows_absolute = Span(
+        span_id="S6",
+        file="C:\\Users\\private\\paper.pdf",
+        kind=LocatorKind.PAGE_SPAN,
+        page=10,
+        char_start=0,
+        char_end=5,
+        text="Extra",
+        text_hash=_hash("Extra"),
+    )
     quarantined = Span(
         span_id="S98",
         file="supplements/correction.pdf",
@@ -690,7 +700,7 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
 
     request = build_review_request(
         "mini_paper",
-        [*spans, absolute, quarantined],
+        [*spans, absolute, windows_absolute, quarantined],
         parsed.tables,
         parsed.figures,
         parsed.data_documents,
@@ -710,6 +720,8 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
     assert "not executed" in content
     assert "/srv/" not in content
     assert "private/paper.pdf" not in content
+    assert "C:\\Users" not in content
+    assert "private\\paper.pdf" not in content
     assert "CORRECTION-CANARY-BODY" not in content
     assert request.paper_id == "mini_paper"
     assert request.response_schema == review_response_schema()

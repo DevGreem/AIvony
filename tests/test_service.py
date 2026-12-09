@@ -219,7 +219,9 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert Path(paper.dossier_paths["markdown"]).is_file()
     assert not (out / "mini_paper" / "validation.json").exists()
 
-    dossier: dict[str, Any] = json.loads(Path(paper.dossier_paths["json"]).read_text())
+    dossier: dict[str, Any] = json.loads(
+        Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert dossier["paper_id"] == "mini_paper"
     assert dossier["policy_version"] == "1"
     assert len(dossier["main_claims"]) == 5
@@ -230,7 +232,7 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert dossier["metadata"]["warnings"] == sorted(set(dossier["metadata"]["warnings"]))
     assert "synthesis" not in dossier["metadata"]
 
-    markdown = Path(paper.dossier_paths["markdown"]).read_text()
+    markdown = Path(paper.dossier_paths["markdown"]).read_text(encoding="utf-8")
     assert "## Summary" in markdown
     assert "## Recommendation" in markdown
     assert "paper.pdf" in markdown
@@ -286,7 +288,9 @@ def test_service_isolates_a_failed_paper(tmp_path: Path, fixture_llm: LLMClient)
     assert Path(bad.dossier_paths["json"]).is_file()
     assert not (tmp_path / "run" / "bad" / "validation.json").exists()
 
-    failed_dossier: dict[str, Any] = json.loads(Path(bad.dossier_paths["json"]).read_text())
+    failed_dossier: dict[str, Any] = json.loads(
+        Path(bad.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert failed_dossier["status"] == "failed"
     assert failed_dossier["failure_reason"] == "model_unavailable"
     assert failed_dossier["main_claims"] == []
@@ -316,11 +320,13 @@ def test_service_lint_failure_writes_validation_and_exits_four(
     assert bad.status == PaperStatus.FAILED.value
     validation_path = Path(bad.dossier_paths["validation"])
     assert validation_path.is_file()
-    report: dict[str, Any] = json.loads(validation_path.read_text())
+    report: dict[str, Any] = json.loads(validation_path.read_text(encoding="utf-8"))
     assert report["paper_id"] == "bad"
     assert any(finding["rule"] == "recommendation" for finding in report["findings"])
 
-    failed_dossier: dict[str, Any] = json.loads(Path(bad.dossier_paths["json"]).read_text())
+    failed_dossier: dict[str, Any] = json.loads(
+        Path(bad.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert failed_dossier["status"] == "failed"
     assert failed_dossier["failure_reason"] == "validation_failed"
     assert failed_dossier["main_claims"] == []
@@ -352,7 +358,7 @@ def test_service_defaults_out_under_the_configured_out_root(
     assert out_dir.name.startswith("mini_paper-")
     assert _REPO_ROOT not in out_dir.parents
     assert (out_dir / "debug.jsonl").is_file()
-    dossier = json.loads(Path(result.papers[0].dossier_paths["json"]).read_text())
+    dossier = json.loads(Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8"))
     assert dossier["paper_id"] == "mini_paper"
 
 

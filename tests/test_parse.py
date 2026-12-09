@@ -274,6 +274,15 @@ def test_read_text_docs(tmp_path: Path) -> None:
     assert rd_result.text.startswith("\\name{toy}")
 
 
+def test_read_text_doc_normalizes_crlf(tmp_path: Path) -> None:
+    description = tmp_path / "DESCRIPTION"
+    description.write_bytes(b"Package: toy\r\nVersion: 0.1\r\n")
+
+    result = read_text_doc(description)
+
+    assert result.text == "Package: toy\nVersion: 0.1\n"
+
+
 def test_unsupported_file_returns_a_reason(tmp_path: Path) -> None:
     path = tmp_path / "archive.zip"
     path.write_bytes(b"not really a zip")
@@ -331,6 +340,7 @@ def test_parse_folder_builds_page_table_figure_and_section_spans() -> None:
     assert not any(span.file == "README.md" for span in doc.spans)
 
     assert [quality.skipped_reason for quality in doc.parse_quality] == [None, None, None]
+    assert {quality.file for quality in doc.parse_quality} == {"paper.pdf"}
     assert doc.parse_quality[0].tables == 1
     assert doc.parse_quality[1].figures == 1
     assert doc.parse_quality[1].figures_with_caption == 1
@@ -343,6 +353,7 @@ def test_parse_folder_reports_unparsable_page(tmp_path: Path) -> None:
     doc = parse_folder([_record("scan.pdf")], "scan", tmp_path)
 
     assert [quality.skipped_reason for quality in doc.parse_quality] == [None, "no_text_layer"]
+    assert [quality.file for quality in doc.parse_quality] == ["scan.pdf", "scan.pdf"]
     assert len([span for span in doc.spans if span.kind is LocatorKind.PAGE_SPAN]) == 1
 
 

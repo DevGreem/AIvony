@@ -172,7 +172,7 @@ def _record() -> DossierRecord:
                 kind="file",
             )
         ],
-        parse_quality=[PageQuality(page=1, chars=500)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=500)],
     )
 
 
@@ -187,6 +187,36 @@ def _resolver() -> FakeResolver:
         computed_output="999.00",
     )
     return FakeResolver(spans=[span, other], derived={"D1": derived})
+
+
+def test_parse_quality_section_adds_the_file_for_multiple_pdfs() -> None:
+    record = _record().model_copy(
+        update={
+            "parse_quality": [
+                PageQuality(file="paper.pdf", page=1, chars=500),
+                PageQuality(
+                    file="supplements/supplementary_information.pdf",
+                    page=1,
+                    chars=300,
+                    tables=1,
+                ),
+            ]
+        }
+    )
+
+    rendered = render_dossier(record, _resolver())
+
+    assert "| File | Page | Chars | Tables | Figures | Figures with caption | Skipped |" in rendered
+    assert "| `paper.pdf` | 1 | 500 |" not in rendered
+    assert "| paper.pdf | 1 | 500 |" in rendered
+    assert "| supplements/supplementary_information.pdf | 1 | 300 | 1 |" in rendered
+
+
+def test_parse_quality_section_stays_compact_for_one_pdf() -> None:
+    rendered = render_dossier(_record(), _resolver())
+
+    assert "| Page | Chars | Tables | Figures | Figures with caption | Skipped |" in rendered
+    assert "| File |" not in rendered
 
 
 def test_expand_text_resolves_span_and_derived() -> None:
@@ -276,7 +306,9 @@ def test_failed_record_renders_without_verdicts() -> None:
         paper_id="broken_paper",
         status=PaperStatus.FAILED,
         failure_reason="pipeline_error",
-        parse_quality=[PageQuality(page=1, chars=0, skipped_reason="no_text_layer")],
+        parse_quality=[
+            PageQuality(file="paper.pdf", page=1, chars=0, skipped_reason="no_text_layer")
+        ],
     )
     rendered = render_dossier(failed, FakeResolver())
     assert "failed" in rendered
@@ -350,7 +382,7 @@ def test_public_json_truncates_evidence_quotes_and_remains_lintable() -> None:
             rationale="All main claims are verified.",
             basis_refs=["C1"],
         ),
-        parse_quality=[PageQuality(page=1, chars=500)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=500)],
     )
 
     payload = dossier_dict(record)

@@ -1019,15 +1019,21 @@ def check_policy_version(context: RuleContext) -> list[ValidationFinding]:
 
 
 def check_parse_quality(context: RuleContext) -> list[ValidationFinding]:
-    """Check parse-quality pages are well formed and match the stored run data."""
+    """Check parse-quality file pages are well formed and match the stored data.
+
+    Duplicates are keyed by ``(file, page)``, so an article and a supplement
+    that both have a page 1 are distinct records. Every page must be 1-based
+    within its own file.
+    """
     record = context.record
     findings: list[ValidationFinding] = []
-    pages = [page.page for page in record.parse_quality]
-    for duplicate in _duplicates([str(page) for page in pages]):
+    keys = [(page.file, page.page) for page in record.parse_quality]
+    for duplicate in _duplicates(keys):
+        file, page = duplicate
         findings.append(
             _finding(
                 "parse_quality",
-                f"duplicate parse-quality page {duplicate}",
+                f"duplicate parse-quality page {page} for {file!r}",
                 context,
             )
         )
@@ -1036,7 +1042,7 @@ def check_parse_quality(context: RuleContext) -> list[ValidationFinding]:
             findings.append(
                 _finding(
                     "parse_quality",
-                    f"parse-quality page {page.page} must be 1-based",
+                    f"parse-quality page {page.page} for {page.file!r} must be 1-based",
                     context,
                 )
             )
@@ -1044,16 +1050,31 @@ def check_parse_quality(context: RuleContext) -> list[ValidationFinding]:
             findings.append(
                 _finding(
                     "parse_quality",
-                    f"page {page.page} has an empty skipped_reason",
+                    f"page {page.page} of {page.file!r} has an empty skipped_reason",
                     context,
                 )
             )
     stored = context.resolver.get_parse_quality(context.run_id, record.paper_id)
     if stored and record.parse_quality != stored:
+        stored_by_key = {(page.file, page.page): page for page in stored}
+        recorded_by_key = {(page.file, page.page): page for page in record.parse_quality}
+        missing = sorted(stored_by_key.keys() - recorded_by_key.keys())
+        extra = sorted(recorded_by_key.keys() - stored_by_key.keys())
+        changed = sorted(
+            key
+            for key in stored_by_key.keys() & recorded_by_key.keys()
+            if stored_by_key[key] != recorded_by_key[key]
+        )
+        details = [
+            *(f"missing {file!r} p. {page}" for file, page in missing),
+            *(f"unknown {file!r} p. {page}" for file, page in extra),
+            *(f"changed {file!r} p. {page}" for file, page in changed),
+        ]
         findings.append(
             _finding(
                 "parse_quality",
-                "record parse_quality does not match the stored parse quality",
+                "record parse_quality does not match the stored parse quality"
+                + (": " + ", ".join(details) if details else ""),
                 context,
             )
         )
@@ -1404,10 +1425,10 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _duplicates(values: list[str]) -> list[str]:
+def _duplicates[T](values: list[T]) -> list[T]:
     """Return repeated values once, preserving first-seen order."""
-    seen: set[str] = set()
-    duplicates: list[str] = []
+    seen: set[T] = set()
+    duplicates: list[T] = []
     for value in values:
         if value in seen and value not in duplicates:
             duplicates.append(value)

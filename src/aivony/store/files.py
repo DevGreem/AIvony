@@ -177,7 +177,7 @@ def acquire_lock(path: Path) -> None:
     except FileExistsError as exc:
         raise LockError(f"lock file already exists: {path}") from exc
     payload = json.dumps({"pid": os.getpid(), "created_at": datetime.now(UTC).isoformat()})
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
         _ = handle.write(payload + "\n")
 
 
