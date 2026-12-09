@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import aivony.ingest as ingest_module
 from aivony.classify import classify_pages
 from aivony.ingest import (
     FileManifest,
@@ -268,6 +269,50 @@ def test_load_manifest_requires_a_file_column(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="no 'file' column"):
         _ = load_manifest(manifest_path)
+
+
+def test_ingest_skips_a_symlinked_file_without_hashing_the_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paper_dir = _copy_paper(tmp_path / "mini")
+    outside = tmp_path / "outside.csv"
+    _ = outside.write_text("secret\n1\n", encoding="utf-8")
+    link = paper_dir / "data" / "linked.csv"
+    try:
+        _ = link.symlink_to(outside)
+    except OSError as error:
+        pytest.skip(f"symlinks are not supported: {error}")
+
+    hashed: list[Path] = []
+    original = ingest_module._sha256  # pyright: ignore[reportPrivateUsage]
+
+    def spy(path: Path) -> str:
+        hashed.append(path)
+        return original(path)
+
+    monkeypatch.setattr(ingest_module, "_sha256", spy)
+
+    manifest = ingest_files(paper_dir)
+
+    assert "data/linked.csv" not in _by_path(manifest)
+    assert any("symlink skipped: data/linked.csv" in warning for warning in manifest.warnings)
+    assert link not in hashed
+    assert outside not in hashed
+
+
+def test_ingest_ignores_a_symlinked_paper_directory(tmp_path: Path) -> None:
+    collection = tmp_path / "collection"
+    _ = _copy_paper(collection / "real")
+    outside = _copy_paper(tmp_path / "outside")
+    try:
+        _ = (collection / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlinks are not supported: {error}")
+
+    manifest = ingest_files(collection)
+
+    assert [paper.paper_id for paper in manifest.papers] == ["real"]
 
 
 def test_ingest_returns_typed_paper_folders(tmp_path: Path) -> None:

@@ -110,7 +110,7 @@ def cookie_matches(cookie_header: str | None, name: str, expected: str) -> bool:
     except CookieError:
         return False
     morsel = jar.get(name)
-    return morsel is not None and secrets.compare_digest(morsel.value, expected)
+    return morsel is not None and _secret_matches(morsel.value, expected)
 
 
 class LocalOnlyMiddleware:
@@ -164,7 +164,7 @@ class LocalOnlyMiddleware:
         if cookie_matches(_header(scope, "cookie"), self.cookie_name, self.token):
             return True
         header_token = _header(scope, "x-aivony-token")
-        return bool(header_token) and secrets.compare_digest(header_token, self.token)
+        return bool(header_token) and _secret_matches(header_token, self.token)
 
     async def _handle_auth(
         self,
@@ -183,7 +183,7 @@ class LocalOnlyMiddleware:
         raw_query = scope.get("query_string", b"")
         query = parse_qs(raw_query.decode("latin-1"), keep_blank_values=True)
         provided = query.get("token", [""])[0]
-        if not provided or not secrets.compare_digest(provided, self.token):
+        if not provided or not _secret_matches(provided, self.token):
             await self._send_http(
                 send,
                 403,
@@ -220,6 +220,16 @@ class LocalOnlyMiddleware:
         ]
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": body})
+
+
+def _secret_matches(provided: str, expected: str) -> bool:
+    """Compare a candidate token as bytes, so non-ASCII input is a mismatch.
+
+    ``secrets.compare_digest`` raises TypeError when two ``str`` values are not
+    ASCII-only; a request with a non-ASCII token must be rejected with 403, not
+    crash the server with a 500.
+    """
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _session_cookie(name: str, token: str) -> str:

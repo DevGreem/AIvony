@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
+import aivony.policy as policy_module
 from aivony.ingest import ingest_files
 from aivony.llm import (
     LLMClient,
@@ -24,15 +25,21 @@ from aivony.llm import (
     RateLimiter,
     ResponseCache,
 )
-from aivony.parse import parse_folder
+from aivony.parse import Figure, PageText, ParsedDocument, Table, parse_folder, text_hash
+from aivony.review import build_extract
+from aivony.review.too_long import _extract_request  # pyright: ignore[reportPrivateUsage]
 from aivony.service import PlanReport, PreflightError, ReviewService, doctor, plan
 from aivony.types import (
     AppConfig,
     Budget,
+    EvidenceTier,
+    FileRecord,
     LLMCall,
+    LocatorKind,
     ProviderConfig,
     Role,
     RoleConfig,
+    Span,
 )
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -238,6 +245,118 @@ def _fixture_files() -> list[Any]:
     return list(ingest_files(_FIXTURE).papers[0].files)
 
 
+def test_too_long_extract_skips_captions_from_quarantined_pages() -> None:
+    file = "paper.pdf"
+    visible_caption = "Figure 1: Visible synthetic result."
+    hidden_caption = "Figure 2: HIDDEN-CAPTION-ON-QUARANTINED-PAGE"
+    hidden_table_caption = "Table 2: HIDDEN-TABLE-CAPTION-ON-QUARANTINED-PAGE"
+    abstract_text = "Abstract\nWe measured the visible synthetic result."
+    page_one_text = f"{visible_caption}\n{abstract_text}"
+    page_two_text = f"{hidden_caption}\n{hidden_table_caption}"
+
+    def span(
+        span_id: str,
+        kind: LocatorKind,
+        page: int,
+        text: str,
+        **fields: Any,
+    ) -> Span:
+        return Span(
+            span_id=span_id,
+            file=file,
+            kind=kind,
+            page=page,
+            char_start=0,
+            char_end=len(text),
+            text=text,
+            text_hash=text_hash(text),
+            **fields,
+        )
+
+    abstract_span = span("S1", LocatorKind.SECTION_SPAN, 1, abstract_text, section="Abstract")
+    visible_figure_span = span("S2", LocatorKind.FIGURE_CAPTION, 1, visible_caption, figure_id="F1")
+    hidden_figure_span = span("S3", LocatorKind.FIGURE_CAPTION, 2, hidden_caption, figure_id="F2")
+    visible_cell = span(
+        "S4", LocatorKind.TABLE_CELL, 1, "visible cell", table_id="T1", row=2, col=1
+    )
+    hidden_cell = span(
+        "S5",
+        LocatorKind.TABLE_CELL,
+        2,
+        "hidden cell",
+        table_id="T2",
+        row=2,
+        col=1,
+    )
+    parsed = ParsedDocument(
+        paper_id="crafted",
+        files=[
+            FileRecord(
+                path=file,
+                name=file,
+                sha256="0" * 64,
+                label="paper",
+                tier=EvidenceTier.PAPER_TABLE,
+            )
+        ],
+        pages=[
+            PageText(page=1, text=page_one_text),
+            PageText(page=2, text=page_two_text),
+        ],
+        tables=[
+            Table(
+                table_id="T1",
+                page=1,
+                caption="Table 1: Visible synthetic table",
+                cell_spans=[visible_cell],
+            ),
+            Table(
+                table_id="T2",
+                page=2,
+                caption=hidden_table_caption,
+                cell_spans=[hidden_cell],
+            ),
+        ],
+        figures=[
+            Figure(
+                figure_id="F1",
+                page=1,
+                caption=visible_caption,
+                caption_span=visible_figure_span,
+                has_caption=True,
+            ),
+            Figure(
+                figure_id="F2",
+                page=2,
+                caption=hidden_caption,
+                caption_span=hidden_figure_span,
+                has_caption=True,
+            ),
+        ],
+        spans=[abstract_span, visible_figure_span, hidden_figure_span, visible_cell, hidden_cell],
+        parse_quality=[],
+        data_documents=[],
+        text_docs=[],
+        warnings=[],
+    )
+    visible_spans = [abstract_span, visible_figure_span, visible_cell]
+
+    extract = build_extract(parsed, visible_spans)
+
+    assert any("Table 1" in caption for caption in extract.table_captions)
+    assert any(visible_caption in caption for caption in extract.figure_captions)
+    assert all("HIDDEN" not in caption for caption in extract.table_captions)
+    assert all("HIDDEN" not in caption for caption in extract.figure_captions)
+
+    request = _extract_request(parsed, extract, policy_module, visible_spans)
+    prompt = "\n".join(message.content for message in request.messages)
+
+    assert hidden_caption not in prompt
+    assert hidden_table_caption not in prompt
+    assert visible_caption in prompt
+    assert "Table 1: Visible synthetic table" in prompt
+
+
 def test_too_long_continues_with_other_papers(
     tmp_path: Path,
     fixture_llm: LLMClient,
@@ -396,6 +515,22 @@ def test_unknown_cost_is_not_assumed_to_fit_a_budget(
     assert result.stop_reason == "stopped_by_budget"
     # The fixture records no measured cost; the run must not treat it as zero.
     assert len(recorder.calls) <= 1
+
+
+@pytest.mark.parametrize("budget_usd", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_budget_is_rejected_before_any_call(
+    tmp_path: Path,
+    budget_usd: float,
+) -> None:
+    with pytest.raises(PreflightError) as raised:
+        ReviewService(
+            _config(tmp_path),
+            llm=cast(LLMClient, object()),
+            budget_usd=budget_usd,
+        ).start(_FIXTURE)
+
+    assert raised.value.exit_code == 2
+    assert "finite" in raised.value.problem
 
 
 def test_limiter_waits_for_rpm_and_refuses_exhausted_rpd(tmp_path: Path) -> None:
