@@ -159,9 +159,11 @@ class ScriptedClient(LLMClient):
     ) -> None:
         self._steps = steps
         self.requests: list[LLMRequest] = []
+        self.roles: list[Role] = []
 
     def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
         self.requests.append(request)
+        self.roles.append(role)
         index = len(self.requests) - 1
         step = self._steps[min(index, len(self._steps) - 1)]
         output = step(request)
@@ -214,6 +216,8 @@ def _run(
     caps: Caps | None = None,
     claims: list[Claim] | None = None,
     allow_exec: bool = True,
+    role: Role = Role.INSPECTOR,
+    max_calls: int | None = None,
     quarantined_files: frozenset[str] = frozenset(),
 ):
     return run_inspector(
@@ -228,6 +232,8 @@ def _run(
         caps=caps or Caps(),
         sandbox=Sandbox(root=paper.root, prefer_docker=False, timeout_seconds=5),
         allow_exec=allow_exec,
+        role=role,
+        max_calls=max_calls,
         quarantined_files=quarantined_files,
     )
 
@@ -552,6 +558,49 @@ def test_inspector_tool_cap_stops_the_loop(tmp_path: Path) -> None:
 
     assert len(outcome.audit) == 2
     assert outcome.reason == "tool_cap"
+
+
+def test_inspector_uses_the_reviewer_fallback_with_its_own_cap(tmp_path: Path) -> None:
+    paper = _Paper(tmp_path)
+    counter = {"value": 0}
+
+    def next_tool(request: LLMRequest) -> LLMResponse | list[LLMToolCall]:
+        if counter["value"] >= 3:
+            return _final([], "stopped")(request)
+        counter["value"] += 1
+        return [
+            _tool_call(
+                "run_code",
+                {"file": "analysis.py"},
+                f"t{counter['value']}",
+            )
+        ]
+
+    client = ScriptedClient([next_tool])
+    outcome = _run(
+        paper,
+        client,
+        caps=Caps(inspector_tool_calls=12, reviewer_tool_calls=1),
+        role=Role.REVIEWER,
+    )
+
+    assert set(client.roles) == {Role.REVIEWER}
+    assert len(outcome.audit) == 1
+    assert outcome.reason == "tool_cap"
+    context = json.loads(client.requests[0].messages[1].content)
+    assert context["caps"]["tool_calls"] == 1
+
+
+def test_inspector_default_role_keeps_the_inspector_cap(tmp_path: Path) -> None:
+    paper = _Paper(tmp_path)
+    client = ScriptedClient([_final([])])
+
+    outcome = _run(paper, client, caps=Caps(inspector_tool_calls=7, reviewer_tool_calls=2))
+
+    assert set(client.roles) == {Role.INSPECTOR}
+    assert outcome.used_tools is False
+    context = json.loads(client.requests[0].messages[1].content)
+    assert context["caps"]["tool_calls"] == 7
 
 
 def test_inspector_check_cap_is_enforced(tmp_path: Path) -> None:

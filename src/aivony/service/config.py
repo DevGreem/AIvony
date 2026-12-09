@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from aivony.llm import ProviderConfigError, load_provider_section
 from aivony.llm.providers import ENV_CONFIG
+from aivony.review.extract import MIN_CLAIMS
 from aivony.types import AppConfig, Budget, Caps
 
 from .errors import ConfigError
@@ -99,8 +100,9 @@ def validate_app_config(config: AppConfig) -> list[str]:
     """Return actionable configuration problems; an empty list means valid.
 
     The checks cover the three contract invariants: every role (and the
-    default) names a known provider, every cap is positive, and every
-    configured root can be created or read.
+    default) names a known provider, every cap is positive (and
+    ``claims_per_paper`` is at least the extractor's five-claim floor), and
+    every configured root can be created or read.
     """
     messages: list[str] = []
     provider_ids = {provider.id for provider in config.providers}
@@ -127,6 +129,15 @@ def validate_app_config(config: AppConfig) -> list[str]:
     for name, value in _caps_values(config.caps):
         if value <= 0:
             messages.append(f"caps.{name} is {value}; every cap must be greater than zero")
+
+    # The extractor enforces a five-claim floor in code; a lower cap could never
+    # be satisfied, so it is a configuration problem, not a per-paper failure.
+    claims_cap = config.caps.claims_per_paper
+    if 0 < claims_cap < MIN_CLAIMS:
+        messages.append(
+            f"caps.claims_per_paper is {claims_cap}; the extractor requires at "
+            f"least {MIN_CLAIMS} claims per paper"
+        )
 
     for field_name, label in _ROOT_FIELDS:
         value = getattr(config, field_name)

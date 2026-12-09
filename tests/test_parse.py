@@ -27,7 +27,9 @@ from aivony.parse import (
     read_xlsx,
     text_hash,
 )
+from aivony.parse.spreadsheets import PreviewLimits
 from aivony.types import (
+    Caps,
     FigureCaption,
     FileLine,
     FileRecord,
@@ -178,6 +180,63 @@ def test_read_csv_bounds_the_preview(tmp_path: Path) -> None:
     assert sheet.row_count == 2
     assert sheet.rows == []
     assert sheet.preview_chars == 0
+
+
+def test_read_csv_honors_the_preview_row_limit(tmp_path: Path) -> None:
+    path = tmp_path / "rows.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    sheet = read_csv(path, limits=PreviewLimits(rows=2, chars=2000))[0]
+
+    assert sheet.row_count == 7
+    assert sheet.rows == [["1", "value1"], ["2", "value2"]]
+    assert sheet.preview_chars > 0
+
+
+def test_read_csv_honors_the_preview_char_limit(tmp_path: Path) -> None:
+    path = tmp_path / "chars.csv"
+    path.write_text("id,label\n1,abc\n2,def\n3,ghi\n", encoding="utf-8")
+
+    sheet = read_csv(path, limits=PreviewLimits(rows=5, chars=5))[0]
+
+    assert sheet.row_count == 3
+    assert sheet.rows == [["1", "abc"]]
+    assert sheet.preview_chars == 5
+
+
+def test_read_csv_keeps_the_default_preview_limits(tmp_path: Path) -> None:
+    path = tmp_path / "default.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 9))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    sheet = read_csv(path)[0]
+
+    assert sheet.row_count == 8
+    assert len(sheet.rows) == 5
+    assert sheet.preview_chars <= 2000
+
+
+def test_parse_folder_applies_the_preview_caps(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    doc = parse_folder([_record("data.csv")], "paper", tmp_path, caps=Caps(preview_rows=2))
+
+    sheet = doc.data_documents[0]
+    assert sheet.row_count == 7
+    assert sheet.rows == [["1", "value1"], ["2", "value2"]]
+
+
+def test_parse_folder_default_preview_matches_five_rows(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    doc = parse_folder([_record("data.csv")], "paper", tmp_path)
+
+    assert len(doc.data_documents[0].rows) == 5
 
 
 def test_read_xlsx_describes_sheets(tmp_path: Path) -> None:

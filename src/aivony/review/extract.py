@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from aivony.llm import LLMClient, LLMError, LLMResponse
 from aivony.parse import ParsedDocument
 from aivony.types import (
+    Caps,
     Claim,
     LocatorKind,
     QuantitativeClaim,
@@ -85,13 +86,19 @@ def extract_claims(
     visible_spans: list[Span],
     llm: LLMClient,
     policy: PolicyModule,
+    caps: Caps | None = None,
 ) -> list[Claim]:
     """Extract verified claims from the abstract and results of one paper.
+
+    ``caps.claims_per_paper`` bounds how many verified claims are accepted,
+    never above the extractor's own ``MAX_CLAIMS`` ceiling. The main-claim band
+    shrinks with that bound but still requires one central main claim.
 
     Raises:
         ClaimExtractionError: when the response is invalid or no main claim
             survives, so the paper is marked failed.
     """
+    max_claims, max_main_claims = _claim_limits(caps)
     candidates = _candidate_spans(visible_spans)
     request = build_extraction_request(parsed, candidates, policy, EXTRACTION_SCHEMA)
     try:
@@ -122,7 +129,7 @@ def extract_claims(
                 quantitative=item.quantitative,
             )
         )
-        if len(accepted) == MAX_CLAIMS:
+        if len(accepted) >= max_claims:
             break
 
     if len(accepted) < MIN_CLAIMS:
@@ -133,7 +140,7 @@ def extract_claims(
         )
 
     main_indices = [index for index, claim in enumerate(accepted) if claim.is_main]
-    main_indices = main_indices[:MAX_MAIN_CLAIMS]
+    main_indices = main_indices[:max_main_claims]
     if not main_indices:
         raise ClaimExtractionError("no_main_claims", "the extractor returned no main claim")
     if len(main_indices) < MIN_MAIN_CLAIMS:
@@ -163,6 +170,17 @@ def extract_claims(
             )
         )
     return claims
+
+
+def _claim_limits(caps: Caps | None) -> tuple[int, int]:
+    """Resolve the accepted-claim and main-claim limits from the run caps.
+
+    A cap below the five-claim floor cannot satisfy the extractor minimum, so
+    the caller must have rejected it in configuration validation.
+    """
+    effective = caps or Caps()
+    max_claims = min(max(effective.claims_per_paper, 0), MAX_CLAIMS)
+    return max_claims, min(MAX_MAIN_CLAIMS, max_claims)
 
 
 def _candidate_spans(visible_spans: list[Span]) -> list[Span]:

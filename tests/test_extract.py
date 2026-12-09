@@ -11,7 +11,7 @@ from aivony import policy
 from aivony.llm import LLMError, LLMResponse
 from aivony.parse import ParsedDocument
 from aivony.review import ClaimExtractionError, extract_claims
-from aivony.types import LLMCall, LLMRequest, LocatorKind, Role, Span
+from aivony.types import Caps, LLMCall, LLMRequest, LocatorKind, Role, Span
 
 FIVE_CLAIMS = (
     "The mean primary score was 12.4 in the intervention group.",
@@ -205,6 +205,75 @@ def test_extract_caps_claims_at_twelve() -> None:
     assert len(claims) == 12
     assert claims[-1].id == "C12"
     assert all(claim.text != "Finding number 13 was observed." for claim in claims)
+
+
+def test_extract_honors_the_claims_per_paper_cap() -> None:
+    text = "\n".join(f"Finding number {index} was observed." for index in range(1, 14))
+    spans = [_span("S1", text, section="Results")]
+    payload = {
+        "claims": [
+            _item(f"Finding number {index} was observed.", "S1", is_main=True)
+            for index in range(1, 14)
+        ]
+    }
+
+    claims = extract_claims(
+        _parsed(),
+        spans,
+        FakeLLM(payload),
+        policy,
+        Caps(claims_per_paper=6),
+    )
+
+    assert len(claims) == 6
+    assert claims[-1].id == "C6"
+    assert all(claim.is_main for claim in claims)
+    assert all(claim.text != "Finding number 7 was observed." for claim in claims)
+
+
+def test_extract_honors_the_minimum_cap_of_five() -> None:
+    text = "\n".join(f"Finding number {index} was observed." for index in range(1, 8))
+    spans = [_span("S1", text, section="Results")]
+    payload = {
+        "claims": [
+            _item(f"Finding number {index} was observed.", "S1", is_main=True)
+            for index in range(1, 8)
+        ]
+    }
+
+    claims = extract_claims(
+        _parsed(),
+        spans,
+        FakeLLM(payload),
+        policy,
+        Caps(claims_per_paper=5),
+    )
+
+    assert len(claims) == 5
+    assert sum(claim.is_main for claim in claims) == 5
+    assert [claim.id for claim in claims] == ["C1", "C2", "C3", "C4", "C5"]
+
+
+def test_extract_below_the_minimum_cap_fails_as_too_few_claims() -> None:
+    text = "\n".join(f"Finding number {index} was observed." for index in range(1, 8))
+    spans = [_span("S1", text, section="Results")]
+    payload = {
+        "claims": [
+            _item(f"Finding number {index} was observed.", "S1", is_main=True)
+            for index in range(1, 8)
+        ]
+    }
+
+    with pytest.raises(ClaimExtractionError) as error:
+        extract_claims(
+            _parsed(),
+            spans,
+            FakeLLM(payload),
+            policy,
+            Caps(claims_per_paper=3),
+        )
+
+    assert error.value.failure_class == "too_few_claims"
 
 
 def test_extract_limits_main_claims_to_eight() -> None:
