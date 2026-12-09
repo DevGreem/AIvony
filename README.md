@@ -343,13 +343,15 @@ in an escaped code block that can be selected and copied. The run page shows the
 summarizer's text in a **Collection summary reasoning** panel with the same
 treatment.
 
-Reasoning is stored only when the text is non-empty: `reasoning/<paper_id>.json`
-per paper and `reasoning/collection.json` for the collection summary, under the
-run directory. Resume keeps the files. Each call is capped at 64,000 characters
-and marked `[reasoning truncated]`; an artifact is capped at 1,000,000
-characters, after which no more calls are added and the artifact is marked
-truncated. Writes are atomic and best-effort, so a write failure does not fail
-the run.
+Reasoning is stored only when the text is non-empty:
+`.reasoning/papers/<paper_id>.json` per paper and `.reasoning/collection.json`
+for the collection summary, under the run directory. The directory is hidden
+(`.reasoning/papers`) so a paper named `reasoning` or `collection` cannot
+collide with the artifacts, and the UI shows “not available” if they do not
+exist. Resume keeps the files. Each call is capped at 64,000 characters and
+marked `[reasoning truncated]`; an artifact is capped at 1,000,000 characters,
+after which no more calls are added and the artifact is marked truncated.
+Writes are atomic and best-effort, so a write failure does not fail the run.
 
 Reasoning is the model's narration, not evidence. It does not enter the dossier,
 the dossier JSON, the run log, validation, verdicts, confidence, or the
