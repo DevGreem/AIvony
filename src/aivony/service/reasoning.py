@@ -4,8 +4,10 @@ The gateway captures the normalized reasoning of every call, but the run's
 result must not depend on it: this recorder is a side channel around the
 client. It delegates the completion unchanged, attributes the response to a
 paper or to the run scope, and appends the trace to one artifact under
-``<out_dir>/reasoning``. A resumable run keeps the calls already written, and
-any filesystem failure is swallowed so an optional trace can never fail a run.
+``<out_dir>/.reasoning``: per-paper files live under ``papers/`` and the run
+summary in ``collection.json``. A resumable run keeps the calls already
+written, and any filesystem failure is swallowed so an optional trace can
+never fail a run.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Final
 
 from aivony.llm import LLMClient
+from aivony.llm.reasoning import truncate_reasoning
 from aivony.types import (
     MAX_REASONING_CHARS_PER_ARTIFACT,
     LLMRequest,
@@ -27,9 +30,13 @@ from aivony.types import (
     Role,
 )
 
-_REASONING_DIRNAME: Final[str] = "reasoning"
+_REASONING_DIRNAME: Final[str] = ".reasoning"
+_PAPERS_DIRNAME: Final[str] = "papers"
 _COLLECTION_FILENAME: Final[str] = "collection.json"
-_TRUNCATION_MARKER: Final[str] = "\n[reasoning truncated]"
+# Paper identifiers that would alias the recorder's own directory or resolve
+# outside ``papers/``. ``collection`` and ``reasoning`` are safe: they live
+# under ``papers/`` and cannot collide with the run collection.
+_UNSAFE_PAPER_SCOPES: Final[frozenset[str]] = frozenset({".", "..", _REASONING_DIRNAME})
 
 
 class ReasoningRecorder:
@@ -38,7 +45,7 @@ class ReasoningRecorder:
     Attribution follows the request first and the current scope second:
     ``request.paper_id`` wins when set, otherwise the last ``begin_paper`` or
     ``begin_run_scope`` decides. The initial scope is run-level, so a call
-    emitted before any scope switch lands in ``reasoning/collection.json``.
+    emitted before any scope switch lands in ``.reasoning/collection.json``.
     """
 
     def __init__(self, delegate: LLMClient, out_dir: Path, run_id: str) -> None:
@@ -70,11 +77,19 @@ class ReasoningRecorder:
         return response
 
     def _record(self, request: LLMRequest, response: LLMResponse) -> None:
-        """Append one non-empty reasoning trace to its scope's artifact."""
-        reasoning = response.reasoning
+        """Append one bounded reasoning trace to its scope's artifact.
+
+        The service bounds every trace itself, so an injected or mocked client
+        cannot bypass the per-call cap that the gateway also enforces. A paper
+        scope that could escape its own file name is skipped without failing
+        the run.
+        """
+        reasoning, truncated = truncate_reasoning(response.reasoning)
         if not reasoning.strip():
             return
         scope = request.paper_id if request.paper_id is not None else self._paper_id
+        if scope is not None and not _is_safe_scope(scope):
+            return
         artifact = self._artifacts.get(scope)
         if artifact is None:
             artifact = self._load(scope)
@@ -98,7 +113,7 @@ class ReasoningRecorder:
             created_at=response.call.created_at or datetime.now(UTC).isoformat(),
             reasoning=reasoning,
             reasoning_tokens=response.reasoning_tokens,
-            truncated=reasoning.endswith(_TRUNCATION_MARKER),
+            truncated=truncated,
         )
         updated = artifact.model_copy(update={"calls": [*artifact.calls, call]})
         self._write(scope, updated)
@@ -125,8 +140,10 @@ class ReasoningRecorder:
 
     def _path(self, scope: str | None) -> Path:
         """Return the artifact path for a paper scope or the run scope."""
-        name = _COLLECTION_FILENAME if scope is None else f"{scope}.json"
-        return self._out_dir / _REASONING_DIRNAME / name
+        base = self._out_dir / _REASONING_DIRNAME
+        if scope is None:
+            return base / _COLLECTION_FILENAME
+        return base / _PAPERS_DIRNAME / f"{scope}.json"
 
     def _write(self, scope: str | None, artifact: ReasoningArtifact) -> None:
         """Write the artifact atomically, ignoring every write failure."""
@@ -157,6 +174,13 @@ class ReasoningRecorder:
             # An optional artifact must not change the run's outcome, errors,
             # cost, or exit code. The next call rewrites the full artifact.
             return
+
+
+def _is_safe_scope(scope: str) -> bool:
+    """Return whether a paper identifier can name one file under ``papers/``."""
+    if not scope or "/" in scope or "\\" in scope:
+        return False
+    return scope not in _UNSAFE_PAPER_SCOPES
 
 
 def _discard(path: Path) -> None:
