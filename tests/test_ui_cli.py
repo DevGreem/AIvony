@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 import aivony.cli.main as main_module
 from aivony.cli.main import app
-from aivony.service import ReviewService
+from aivony.service import DefaultRunHistory, ReviewService
 from aivony.types import AppConfig
 from aivony.ui import UiRunner, UiUnavailable
 
@@ -86,6 +86,7 @@ def test_runner_receives_host_port_and_open_flag(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         calls.append(
             {
@@ -122,6 +123,7 @@ def test_factory_builds_the_real_service(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del host, port, open_browser
         captured.append(
@@ -157,6 +159,7 @@ def test_factory_reloads_the_configuration_for_each_run(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del host, port, open_browser, config_store
         for _ in range(2):
@@ -218,6 +221,7 @@ def test_runner_receives_the_injected_config_store(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         captured.append(config_store)
@@ -248,9 +252,68 @@ def test_missing_config_backend_passes_no_store(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         captured.append(config_store)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert captured == [None]
+
+
+def test_runner_receives_the_injected_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    captured: list[Any] = []
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser, config_store
+        captured.append(history)
+
+    monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
+
+    result = _invoke(["ui", "--no-open"])
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+    assert isinstance(captured[0], DefaultRunHistory)
+
+
+def test_missing_history_backend_passes_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(tmp_path / "missing.toml"))
+    module = types.ModuleType("aivony.service.history")
+    captured: list[Any] = []
+
+    monkeypatch.setitem(sys.modules, "aivony.service.history", module)
+
+    def fake_runner(
+        *,
+        factory: Any,
+        host: str,
+        port: int,
+        open_browser: bool,
+        config_store: Any = None,
+        history: Any = None,
+    ) -> None:
+        del factory, host, port, open_browser, config_store
+        captured.append(history)
 
     monkeypatch.setattr(main_module, "load_runner", lambda: fake_runner)
 
@@ -274,6 +337,7 @@ def test_browser_opens_by_default(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port
         opened.append(open_browser)
@@ -300,6 +364,7 @@ def test_out_of_range_port_is_rejected_before_starting(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         nonlocal started
         del factory, host, port, open_browser
@@ -327,6 +392,7 @@ def test_empty_host_is_rejected(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
 
@@ -353,6 +419,7 @@ def test_bad_configuration_exits_two(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
 
@@ -377,6 +444,7 @@ def test_bind_error_exits_two_without_a_traceback(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         raise OSError("address already in use")
@@ -404,6 +472,7 @@ def test_keyboard_interrupt_exits_130(
         port: int,
         open_browser: bool,
         config_store: Any = None,
+        history: Any = None,
     ) -> None:
         del factory, host, port, open_browser
         raise KeyboardInterrupt

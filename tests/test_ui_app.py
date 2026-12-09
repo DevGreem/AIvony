@@ -99,6 +99,7 @@ def test_run_ui_opens_the_tokenized_path(
     assert captured["port"] == 12345
     assert captured["reload"] is False
     assert page_calls[0]["config_store"] is None
+    assert page_calls[0]["history"] is None
     output = capsys.readouterr().out
     assert "AIvony UI: http://127.0.0.1:12345/__aivony/auth?token=fixed-token" in output
 
@@ -139,3 +140,52 @@ def test_run_ui_forwards_the_config_store(
     )
 
     assert page_calls[0]["config_store"] is store
+
+
+class FakeHistory:
+    """A structural RunHistory stand-in for the startup wiring test."""
+
+    def list_runs(self) -> list[Any]:
+        return []
+
+    def load_run(self, out_dir: str) -> Any:
+        del out_dir
+        return None
+
+
+def test_run_ui_forwards_the_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("nicegui")
+    app_module: Any = __import__("aivony.ui.app", fromlist=["run_ui"])
+    history = FakeHistory()
+    page_calls: list[dict[str, Any]] = []
+
+    def choose_port(host: str, port: int) -> int:
+        del host, port
+        return 12345
+
+    def build_pages(**kwargs: Any) -> None:
+        page_calls.append(kwargs)
+
+    def ui_run(**kwargs: Any) -> None:
+        del kwargs
+
+    def factory(**kwargs: Any) -> None:
+        del kwargs
+        raise AssertionError("the factory is not used at startup")
+
+    monkeypatch.setattr(app_module, "choose_port", choose_port)
+    monkeypatch.setattr(app_module, "build_pages", build_pages)
+    monkeypatch.setattr(app_module, "app", FakeApp())
+    monkeypatch.setattr(app_module.ui, "run", ui_run)
+
+    app_module.run_ui(
+        factory=factory,
+        history=history,
+        host="127.0.0.1",
+        port=0,
+        open_browser=False,
+    )
+
+    assert page_calls[0]["history"] is history

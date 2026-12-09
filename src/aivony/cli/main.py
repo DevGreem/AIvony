@@ -38,7 +38,7 @@ from aivony.ui import (
 from .output import emit_json, print_error, progress
 
 if TYPE_CHECKING:
-    from aivony.ui.state import ConfigStore
+    from aivony.ui.state import ConfigStore, RunHistory
 
 DEFAULT_OUT_ROOT: Path = Path.home() / ".aivony" / "out"
 
@@ -491,6 +491,26 @@ def _load_config_store() -> ConfigStore | None:
     return store
 
 
+def _load_history() -> RunHistory | None:
+    """Import the published-run reader for the Runs page.
+
+    The reader lives in the service package and never opens SQLite. As with the
+    settings backend, the import is lazy so the UI can start without it and
+    fall back to the runs started in this process only.
+    """
+    try:
+        module = importlib.import_module("aivony.service.history")
+    except ModuleNotFoundError as error:
+        if error.name != "aivony.service.history":
+            raise
+        return None
+    history_factory = getattr(module, "DefaultRunHistory", None)
+    if history_factory is None:
+        return None
+    history: RunHistory = history_factory()
+    return history
+
+
 @app.command(name="ui")
 def ui_command(
     port: Annotated[
@@ -540,6 +560,7 @@ def ui_command(
         raise typer.Exit(code=error.exit_code) from None
 
     config_store: ConfigStore | None = _load_config_store()
+    history: RunHistory | None = _load_history()
 
     def factory(
         *,
@@ -567,6 +588,7 @@ def ui_command(
         runner(
             factory=factory,
             config_store=config_store,
+            history=history,
             host=host.strip(),
             port=port,
             open_browser=not no_open,

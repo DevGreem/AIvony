@@ -20,7 +20,7 @@ from .security import (
     choose_port,
     is_loopback_bind,
 )
-from .state import ConfigStore, ServiceFactory, UiState
+from .state import ConfigStore, RunHistory, ServiceFactory, UiState
 
 # NiceGUI is optional; the dynamic import lets pyright analyze the core install.
 _nicegui: Any = __import__("nicegui")
@@ -32,6 +32,7 @@ def run_ui(
     *,
     factory: ServiceFactory,
     config_store: ConfigStore | None = None,
+    history: RunHistory | None = None,
     host: str = "127.0.0.1",
     port: int = 0,
     open_browser: bool = True,
@@ -42,12 +43,19 @@ def run_ui(
     HttpOnly SameSite=Strict cookie by ``LocalOnlyMiddleware``. Defaults bind
     to loopback and choose a free port when ``port`` is zero. ``config_store``
     is injected into the Settings page; ``None`` renders an unavailable state
-    and leaves every other page working.
+    and leaves every other page working. ``history`` lists and loads previous
+    runs published under the output root; ``None`` keeps the UI limited to the
+    runs started in this process.
     """
     chosen_port = choose_port(host, port)
     token = secrets.token_urlsafe(32)
     state = UiState()
-    build_pages(factory=factory, state=state, config_store=config_store)
+    build_pages(
+        factory=factory,
+        state=state,
+        config_store=config_store,
+        history=history,
+    )
     app.add_middleware(
         LocalOnlyMiddleware,
         token=token,

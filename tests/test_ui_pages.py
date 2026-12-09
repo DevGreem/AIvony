@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 
 from aivony.service import PaperResult, RunResult
+from aivony.service.history import DefaultRunHistory
+from aivony.types import RunHistoryEntry
 from aivony.ui.state import RunOptions, UiState, build_run_view
 
 
@@ -87,12 +89,36 @@ class FakePreflightError(Exception):
     exit_code = 2
 
 
+class FakeHistory:
+    """A published-run backend double backed by prepared entries and results."""
+
+    def __init__(
+        self,
+        *,
+        entries: list[RunHistoryEntry],
+        results: dict[str, RunResult],
+    ) -> None:
+        self.entries: list[RunHistoryEntry] = entries
+        self.results: dict[str, RunResult] = results
+        self.loaded: list[str] = []
+
+    def list_runs(self) -> list[RunHistoryEntry]:
+        """Return the prepared entries."""
+        return list(self.entries)
+
+    def load_run(self, out_dir: str) -> RunResult | None:
+        """Return the prepared result for one output directory."""
+        self.loaded.append(out_dir)
+        return self.results.get(out_dir)
+
+
 @asynccontextmanager
 async def _user(
     *,
     factory: Any,
     state: UiState,
     build_pages: Any,
+    history: Any = None,
 ) -> AsyncGenerator[Any]:
     """Run an isolated NiceGUI simulation with page decorators registered."""
     nicegui: Any = __import__("nicegui")
@@ -106,7 +132,7 @@ async def _user(
     try:
         with general.nicegui_reset_globals():
             general.prepare_simulation()
-            build_pages(factory=factory, state=state)
+            build_pages(factory=factory, state=state, history=history)
             # Page decorators require script mode off; pytest already reports
             # false, but setting it keeps the harness usable outside pytest too.
             nicegui.core.script_mode = False
@@ -406,5 +432,232 @@ def test_unknown_run_is_not_found(tmp_path: Path, ui_api: tuple[Any, Any]) -> No
         async with _user(factory=factory, state=state, build_pages=build_pages) as user:
             await user.open("/runs/does-not-exist")
             await user.should_see("Not found")
+
+    asyncio.run(scenario())
+
+
+def _history_entry(out: Path, *, status: str = "complete") -> RunHistoryEntry:
+    """Build a published-run entry for the page tests."""
+    return RunHistoryEntry(
+        run_id=out.name,
+        out_dir=str(out),
+        status=status,
+        paper_count=1,
+        created_at="2026-12-09T10:00:00+00:00",
+        has_run_log=True,
+    )
+
+
+def test_runs_page_lists_previous_runs_from_history(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "previous-run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    entry = _history_entry(out)
+    history = FakeHistory(entries=[entry], results={str(out): result})
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open("/")
+            await user.should_see("Previous runs")
+            await user.should_see("previous-run")
+            await user.should_see("1 paper(s)")
+            await user.should_see("Open run")
+            assert state.history()
+            assert state.history()[0].status_hint == "complete"
+
+    asyncio.run(scenario())
+
+
+def test_opening_a_history_run_loads_the_view_and_the_dossier(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "previous-run"
+    dossier = _write_dossier(
+        out,
+        "paper",
+        markdown="# Dossier\n\nSelectable dossier text.\n",
+    )
+    _ = (out / "index.md").write_text("# Index\n\nSelectable index text.\n", encoding="utf-8")
+    _ = (out / "collection_summary.md").write_text(
+        "# Summary\n\nSelectable summary text.\n",
+        encoding="utf-8",
+    )
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    entry = _history_entry(out)
+    history = FakeHistory(entries=[entry], results={str(out): result})
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+    session = state.register_history(entry)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Selectable index text.", retries=40)
+            await user.should_see("1 paper(s)")
+            markdowns = [
+                element
+                for element in user.client.elements.values()
+                if isinstance(element, ui.markdown)
+            ]
+            rendered = {
+                "index": next(
+                    element
+                    for element in markdowns
+                    if "Selectable index text" in str(element._props.get("innerHTML", ""))
+                ),
+                "summary": next(
+                    element
+                    for element in markdowns
+                    if "Selectable summary text" in str(element._props.get("innerHTML", ""))
+                ),
+            }
+            assert all("aivony-selectable" in element._classes for element in rendered.values())
+            user.find(marker="ui-dossier-link").click()
+            await user.should_see("Dossier (Markdown)", retries=40)
+            await user.should_see("Selectable dossier text.")
+            dossier_markdown = next(
+                element
+                for element in user.client.elements.values()
+                if isinstance(element, ui.markdown)
+                and "Selectable dossier text" in str(element._props.get("innerHTML", ""))
+            )
+            assert "aivony-selectable" in dossier_markdown._classes
+            _ = user.find(marker="ui-dossier-markdown")
+            _ = user.find(marker="ui-copy-dossier")
+            _ = user.find(marker="ui-copy-status")
+
+    asyncio.run(scenario())
+
+    assert history.loaded == [str(out)]
+    assert session.view is not None
+    assert session.status == "complete"
+
+
+def test_history_does_not_duplicate_a_live_run(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "live-run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    state = UiState()
+    live = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    live.finish(build_run_view(result))
+    history = FakeHistory(entries=[_history_entry(out)], results={str(out): result})
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open("/")
+            await user.should_see("Runs in this session")
+            await user.should_see("No previous runs were found under the output root.")
+            assert len(state.all()) == 1
+            assert state.history() == ()
+
+    asyncio.run(scenario())
+
+
+def test_history_load_failure_shows_an_error(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "missing-run"
+    entry = _history_entry(out)
+    history = FakeHistory(entries=[entry], results={})
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+    session = state.register_history(entry)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("could not be loaded", retries=40)
+            await user.should_see("Problem:")
+            await user.should_see("check the configured out_root")
+
+    asyncio.run(scenario())
+
+
+def test_the_real_history_reader_backs_the_runs_and_dossier_pages(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    root = tmp_path / "out"
+    out = root / "stored-run"
+    dossier = _write_dossier(out, "paper", markdown="# Stored\n\nStored dossier text.\n")
+    _ = (out / "run_log.json").write_text(
+        json.dumps(
+            {
+                "run_id": "stored-run",
+                "status": "complete",
+                "started_at": "2026-12-09T10:00:00+00:00",
+                "papers": [
+                    {
+                        "paper_id": "paper",
+                        "status": "ok",
+                        "failure_reason": None,
+                        "validation_status": "ok",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    history = DefaultRunHistory(root=root)
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open("/")
+            await user.should_see("stored-run")
+            await user.should_see("1 paper(s)")
+            sessions = state.history()
+            assert len(sessions) == 1
+            await user.open(f"/runs/{sessions[0].ui_id}")
+            await user.should_see("1 paper(s)", retries=40)
+            user.find(marker="ui-dossier-link").click()
+            await user.should_see("Stored dossier text.", retries=40)
+            assert dossier["markdown"].endswith("dossier.md")
 
     asyncio.run(scenario())
