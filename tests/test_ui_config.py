@@ -126,6 +126,7 @@ class FakeConfigStore:
         self.exported: list[str] = []
         self.saved_documents: list[dict[str, Any]] = []
         self.exported_documents: list[dict[str, Any]] = []
+        self.validated_documents: list[dict[str, Any]] = []
         self.resets: int = 0
         self.error: BaseException | None = None
 
@@ -148,6 +149,11 @@ class FakeConfigStore:
     def load_document(self) -> dict[str, Any]:
         self._raise_if_error()
         return copy.deepcopy(self._document)
+
+    def validate_document(self, document: dict[str, Any]) -> list[str]:
+        self._raise_if_error()
+        self.validated_documents.append(copy.deepcopy(document))
+        return _fake_problems(document)
 
     def example_document(self) -> dict[str, Any]:
         self._raise_if_error()
@@ -298,6 +304,36 @@ def _roles(document: Mapping[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
 
 
+def _fake_problems(document: Mapping[str, Any]) -> list[str]:
+    """Stand-in for the service validator, kept on the UI side of the boundary."""
+    provider_ids: set[str] = {
+        provider_id
+        for provider in _providers(document)
+        if isinstance((provider_id := provider.get("id")), str)
+    }
+    problems: list[str] = []
+    default = document.get("default_provider")
+    if isinstance(default, str) and default.strip() and default not in provider_ids:
+        problems.append(f"default_provider '{default}' is not a configured provider")
+    for role, raw in _roles(document).items():
+        if isinstance(raw, Mapping):
+            role_entry = cast(Mapping[str, Any], raw)
+            provider_id = role_entry.get("provider_id")
+            if (
+                isinstance(provider_id, str)
+                and provider_id.strip()
+                and provider_id not in provider_ids
+            ):
+                problems.append(f"role '{role}' references unknown provider '{provider_id}'")
+    raw_caps = document.get("caps")
+    if isinstance(raw_caps, Mapping):
+        caps_entry = cast(Mapping[str, Any], raw_caps)
+        for name, value in caps_entry.items():
+            if isinstance(value, int) and not isinstance(value, bool) and value <= 0:
+                problems.append(f"caps.{name} is {value}; every cap must be greater than zero")
+    return problems
+
+
 def _two_provider_store(tmp_path: Path) -> FakeConfigStore:
     """Build a store whose document has two providers."""
     document = _parsed(_CONFIG_TEXT)
@@ -346,7 +382,11 @@ def test_settings_page_renders_the_structured_form(
             assert _element(user, "ui-config-data-root").value == "~/.aivony"
             assert _element(user, "ui-config-out-root").value == "~/.aivony/out"
             assert _element(user, "ui-config-manifest-path").value == ""
-            assert _element(user, "ui-config-execution-policy").value == "disabled"
+            assert not _has_marker(user, "ui-config-execution-policy")
+            await user.should_see("execution_policy lives in Advanced TOML")
+            await user.should_see("These are maximums; the pipeline may use fewer.")
+            await user.should_see("Required roles")
+            await user.should_see("Optional roles")
             assert _element(user, "ui-config-vision-enabled").value is False
             assert not _has_marker(user, "ui-config-resolve-enabled")
             assert _element(user, "ui-config-too-long-threshold").value == 0.9
@@ -982,5 +1022,276 @@ def test_missing_store_renders_unavailable_and_keeps_other_pages(
             await user.should_see("settings backend not available")
             await user.open("/")
             await user.should_see("No runs in this session yet.")
+
+    asyncio.run(scenario())
+
+
+def _vision_store(tmp_path: Path, *, ready: bool) -> FakeConfigStore:
+    """Build a store whose vision role is either ready or below the context bound."""
+    document = _parsed(_CONFIG_TEXT)
+    provider_list = cast(list[dict[str, Any]], document["providers"])
+    provider_list[0]["supports_vision"] = True
+    provider_list[0]["supports_json"] = True
+    provider_list[0]["max_context"] = 128000 if ready else 2048
+    document["roles"]["vision"] = {"provider_id": "openrouter", "model": "vision-model"}
+    return FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text=document_to_toml(document),
+        document=document,
+    )
+
+
+def test_roles_are_split_into_required_and_optional_sections(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            await user.should_see("Required roles")
+            await user.should_see("Optional roles")
+            for role in ("classifier", "extractor", "reviewer"):
+                assert _has_marker(user, f"ui-config-role-provider-{role}")
+            for role in ("summarizer", "inspector", "vision"):
+                assert _has_marker(user, f"ui-config-role-provider-{role}")
+            await user.should_see("collection summary prose")
+            await user.should_see("tool loop with --allow-exec")
+            await user.should_see("figure transcription with --vision")
+
+    asyncio.run(scenario())
+
+
+def test_removing_a_provider_updates_role_options_and_warns(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = _two_provider_store(tmp_path)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-role-provider-reviewer", "openai")
+            assert _element(user, "ui-config-role-provider-reviewer").value == "openai"
+
+            _click(user, "ui-config-provider-remove-1")
+
+            select = _element(user, "ui-config-role-provider-reviewer")
+            assert "openai" not in list(select.options)
+            await user.should_see("provider 'openai' no longer exists; choose another")
+            await user.should_see(
+                "role 'reviewer' references unknown provider 'openai'",
+                retries=20,
+            )
+            assert store.validated_documents, "the live panel must validate on change"
+            assert store.validated_documents[-1]["roles"]["reviewer"]["provider_id"] == "openai"
+            assert store.saved_documents == []
+
+    asyncio.run(scenario())
+
+
+def test_adding_a_provider_updates_the_role_options(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _click(user, "ui-config-provider-add")
+            _set_value(user, "ui-config-provider-id-1", "local")
+
+            assert "local" in list(_element(user, "ui-config-role-provider-reviewer").options)
+            assert "local" in list(_element(user, "ui-config-default-provider").options)
+
+    asyncio.run(scenario())
+
+
+def test_live_validation_reports_a_non_positive_cap_without_saving(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            _set_value(user, "ui-config-cap-data_checks_per_paper", 0)
+            await user.should_see(
+                "caps.data_checks_per_paper must be at least 1",
+                retries=20,
+            )
+            await user.should_see("Fix these before saving:", retries=2)
+            assert store.saved_documents == []
+
+    asyncio.run(scenario())
+
+
+def test_all_caps_stay_editable_and_execution_policy_leaves_the_form(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            for name in (
+                "claims_per_paper",
+                "vision_calls_per_paper",
+                "reviewer_tool_calls",
+                "inspector_tool_calls",
+                "data_checks_per_paper",
+                "preview_rows",
+                "preview_chars",
+            ):
+                assert _has_marker(user, f"ui-config-cap-{name}")
+                assert _element(user, f"ui-config-cap-{name}").enabled
+            await user.should_see("These are maximums; the pipeline may use fewer.")
+            assert not _has_marker(user, "ui-config-execution-policy")
+            await user.should_see("execution_policy lives in Advanced TOML")
+
+    asyncio.run(scenario())
+
+
+def test_new_run_warns_when_vision_has_no_configured_role(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/new-run")
+            _click(user, "ui-vision-enabled")
+            await user.should_see(
+                "Vision is enabled but no vision role/provider is configured",
+                retries=2,
+            )
+            await user.should_see("no vision role is configured", retries=2)
+
+    asyncio.run(scenario())
+
+
+def test_new_run_stays_quiet_when_vision_is_ready(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = _vision_store(tmp_path, ready=True)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/new-run")
+            _click(user, "ui-vision-enabled")
+            await asyncio.sleep(0.1)
+            assert _element(user, "ui-vision-warning").text == ""
+
+    asyncio.run(scenario())
+
+
+def test_new_run_warns_when_vision_provider_is_too_small(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = _vision_store(tmp_path, ready=False)
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/new-run")
+            _click(user, "ui-vision-enabled")
+            await user.should_see("max_context below the 4096", retries=2)
+
+    asyncio.run(scenario())
+
+
+def test_new_run_says_vision_cannot_be_verified_without_a_store(
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=None,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/new-run")
+            _click(user, "ui-vision-enabled")
+            await user.should_see("cannot verify vision configuration", retries=2)
+
+    asyncio.run(scenario())
+
+
+def test_header_title_links_back_to_runs(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            home: Any = _element(user, "ui-home-link")
+            assert home.text == "AIvony"
+            assert home._props["href"] == "/"
+            _click(user, "ui-home-link")
+            await user.should_see("No runs in this session yet.", retries=20)
 
     asyncio.run(scenario())
