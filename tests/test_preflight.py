@@ -14,7 +14,12 @@ _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
 _KEY_VAR = "AIVONY_TEST_KEY"
 
 
-def _config(tmp_path: Path) -> AppConfig:
+def _config(
+    tmp_path: Path,
+    *,
+    supports_json: bool = True,
+    supports_json_schema: bool = False,
+) -> AppConfig:
     """A provider/role configuration whose endpoint is deliberately unreachable."""
     return AppConfig(
         providers=[
@@ -22,7 +27,8 @@ def _config(tmp_path: Path) -> AppConfig:
                 id="local",
                 base_url="http://127.0.0.1:9/v1",
                 api_key_env=_KEY_VAR,
-                supports_json=True,
+                supports_json=supports_json,
+                supports_json_schema=supports_json_schema,
                 max_context=8192,
             )
         ],
@@ -102,6 +108,59 @@ def test_doctor_reports_missing_key(
     assert keys.ok is False
     assert _KEY_VAR in keys.detail
     assert keys.fix
+
+
+def test_doctor_reports_json_object_mode_per_role(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_KEY_VAR, "test-value")
+
+    report = doctor(_config(tmp_path), tmp_path / "out", no_probe=True)
+
+    capabilities = next(check for check in report.checks if check.name == "capabilities")
+    assert capabilities.ok is True
+    assert "json_object" in capabilities.detail
+    assert "strict json_schema" not in capabilities.detail
+    for role in (Role.EXTRACTOR, Role.CLASSIFIER, Role.REVIEWER):
+        assert f"role '{role.value}'" in capabilities.detail
+
+
+def test_doctor_reports_strict_mode_per_role(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_KEY_VAR, "test-value")
+
+    report = doctor(
+        _config(tmp_path, supports_json_schema=True),
+        tmp_path / "out",
+        no_probe=True,
+    )
+
+    capabilities = next(check for check in report.checks if check.name == "capabilities")
+    assert report.ok
+    assert capabilities.ok is True
+    assert "strict json_schema" in capabilities.detail
+    assert "json_object" not in capabilities.detail
+
+
+def test_doctor_still_fails_without_json_support(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_KEY_VAR, "test-value")
+
+    report = doctor(
+        _config(tmp_path, supports_json=False, supports_json_schema=True),
+        tmp_path / "out",
+        no_probe=True,
+    )
+
+    capabilities = next(check for check in report.checks if check.name == "capabilities")
+    assert report.ok is False
+    assert capabilities.ok is False
+    assert "supports_json" in capabilities.detail
 
 
 def test_doctor_reports_unwritable_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
