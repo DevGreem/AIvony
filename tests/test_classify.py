@@ -540,6 +540,41 @@ def test_classify_pages_quarantines_a_prohibited_span() -> None:
     assert any(item.kind == "span" and item.span_id == "S2" for item in manifests.excluded_files)
 
 
+def test_classify_pages_excludes_the_page_span_that_contains_a_prohibited_span() -> None:
+    child_text = "Replication of genome-wide association studies in type 2 diabetes."
+    filler = "Synthetic filler sentence. " * 30
+    page_text = f"Results\n{filler}\n{child_text}\nDiscussion\nThe synthetic cohort was small.\n"
+    other_text = "Discussion\nThe synthetic cohort was small."
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, child_text),
+            _section_span("S3", file, 1, other_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    manifests = classify_pages(parsed)
+
+    visible_ids = [span.span_id for span in manifests.visible_spans]
+    assert "S2" not in visible_ids
+    assert "S1" not in visible_ids
+    assert visible_ids == ["S3"]
+    assert manifests.visible_pages == [(file, 1)]
+    assert not any(record.span_id == "S1" for record in manifests.quarantine)
+    assert any(
+        item.kind == "span"
+        and item.span_id == "S1"
+        and item.page == 1
+        and item.label == "replication study"
+        and item.reason == "page_span_contains_quarantined_span"
+        for item in manifests.excluded_files
+    )
+    assert any(warning.startswith("excluded page span S1") for warning in manifests.warnings)
+
+
 def test_classify_pages_does_not_treat_a_data_cell_as_a_header() -> None:
     file = "data/table.csv"
     cell_text = "correction"
@@ -657,6 +692,42 @@ def test_classify_pages_records_a_held_span_with_its_id() -> None:
     assert any(
         item.kind == "span" and item.span_id == "S2" and item.reason == "ambiguous_header"
         for item in manifests.excluded_files
+    )
+
+
+def test_classify_pages_excludes_the_page_span_of_a_held_span_and_release_restores_it() -> None:
+    held_text = "Corrections\nThe following correction is ambiguous."
+    page_text = f"Abstract\nA visible page header.\n{held_text}\n"
+    file = "paper.pdf"
+    parsed = _parsed(
+        pages=[PageText(page=1, text=page_text)],
+        spans=[
+            _page_span("S1", file, 1, page_text),
+            _section_span("S2", file, 1, held_text),
+        ],
+        files=[_visible_record(file)],
+    )
+
+    held = classify_pages(parsed)
+
+    assert [record.span_id for record in held.held] == ["S2"]
+    assert [span.span_id for span in held.visible_spans] == []
+    assert not any(record.span_id == "S1" for record in held.quarantine)
+    assert any(
+        item.kind == "span"
+        and item.span_id == "S1"
+        and item.page == 1
+        and item.reason == "page_span_contains_held_span"
+        for item in held.excluded_files
+    )
+
+    released = classify_pages(parsed, released_spans=frozenset({"S2"}))
+
+    assert [span.span_id for span in released.visible_spans] == ["S1", "S2"]
+    assert released.held == []
+    assert released.visible_pages == [(file, 1)]
+    assert not any(
+        item.reason == "page_span_contains_held_span" for item in released.excluded_files
     )
 
 
