@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from aivony.service import PaperResult, RunResult
-from aivony.types import RunHistoryEntry
+from aivony.types import ReasoningCall, ReasoningProgress, RunHistoryEntry
 from aivony.ui.state import (
+    LIVE_EVENT_CAP,
     ErrorView,
     RunOptions,
     UiState,
@@ -126,6 +127,33 @@ def _write_reasoning(out: Path, name: str, payload: dict[str, Any] | str) -> Pat
     text = payload if isinstance(payload, str) else json.dumps(payload)
     _ = path.write_text(text, encoding="utf-8")
     return path
+
+
+def _progress(
+    call_id: str,
+    *,
+    paper_id: str | None = "paper",
+    role: str = "reviewer",
+    model: str | None = "model-a",
+    reasoning: str = "thought",
+    reasoning_tokens: int = 0,
+    truncated: bool = False,
+) -> ReasoningProgress:
+    """Build one live reasoning event."""
+    return ReasoningProgress(
+        run_id="run",
+        paper_id=paper_id,
+        call=ReasoningCall(
+            call_id=call_id,
+            role=role,
+            provider_id="provider-a",
+            model=model,
+            created_at="2026-12-09T10:00:00+00:00",
+            reasoning=reasoning,
+            reasoning_tokens=reasoning_tokens,
+            truncated=truncated,
+        ),
+    )
 
 
 def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
@@ -475,6 +503,57 @@ def test_ui_state_history_does_not_duplicate_a_live_run(tmp_path: Path) -> None:
     assert state.history() == ()
     assert state.all() == (live,)
     assert len(state) == 1
+
+
+def test_run_session_drains_progress_in_order(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    first = _progress("call-1")
+    second = _progress("call-2", paper_id=None)
+
+    assert session.live == []
+
+    session.push_progress(first)
+    session.push_progress(second)
+
+    # The worker only enqueues; nothing is visible until the UI thread drains.
+    assert session.live == []
+
+    session.drain_progress()
+
+    assert session.live == [first, second]
+
+    # An empty queue is a no-op and keeps the already drained events.
+    session.drain_progress()
+
+    assert session.live == [first, second]
+
+
+def test_run_session_keeps_only_the_newest_live_events(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+
+    for index in range(120):
+        session.push_progress(_progress(f"call-{index}"))
+    session.drain_progress()
+    total = LIVE_EVENT_CAP + 50
+    for index in range(120, total):
+        session.push_progress(_progress(f"call-{index}"))
+    session.drain_progress()
+
+    assert len(session.live) == LIVE_EVENT_CAP
+    assert session.live[0].call.call_id == f"call-{total - LIVE_EVENT_CAP}"
+    assert session.live[-1].call.call_id == f"call-{total - 1}"
 
 
 def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:

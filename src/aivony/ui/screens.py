@@ -38,7 +38,7 @@ _nicegui: Any = __import__("nicegui")
 ui: Any = _nicegui.ui
 
 if TYPE_CHECKING:
-    from aivony.types import RunHistoryEntry
+    from aivony.types import ReasoningProgress, RunHistoryEntry
 
     from .state import ReviewServiceLike, RunHistory, ServiceFactory
 
@@ -138,6 +138,11 @@ _PROVIDER_LIMIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
 )
 _DEFAULT_MAX_CONTEXT = 128000
 _DEFAULT_THRESHOLD = 0.9
+
+# The live panel shows only the newest events and caps one event's text so a
+# single long narration cannot freeze the running page.
+_LIVE_EVENTS_SHOWN = 20
+LIVE_DISPLAY_CHARS = 20_000
 
 
 class _ConfigFormError(Exception):
@@ -367,6 +372,7 @@ def build_pages(
 
                 def refresh() -> None:
                     """Re-render until the background run publishes its result."""
+                    session.drain_progress()
                     _render_run(body, session)
                     if session.status != "running" and timer is not None:
                         timer.active = False
@@ -467,7 +473,11 @@ async def _execute_run(
 ) -> None:
     """Run the blocking service call in a worker thread and store the result."""
     try:
-        result = await asyncio.to_thread(service.start, folder)
+        result = await asyncio.to_thread(
+            service.start,
+            folder,
+            progress=session.push_progress,
+        )
         view = await asyncio.to_thread(build_run_view, result)
     except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
         session.fail(ErrorView.from_exception(error))
@@ -1401,16 +1411,45 @@ def _render_run(container: Any, session: RunSession) -> None:
             _error_card(session.error)
             return
         if session.view is None:
-            with ui.card().classes("w-full"):
-                with ui.row().classes("items-center gap-3"):
-                    ui.spinner()
-                    ui.label("Running...")
-                ui.label(
-                    "The service does not stream per-paper progress yet; the papers "
-                    "appear here when start() returns."
-                ).classes("text-sm text-grey-7")
+            session.drain_progress()
+            if session.live:
+                _live_reasoning_card(session.live)
+            else:
+                with ui.card().classes("w-full"):
+                    with ui.row().classes("items-center gap-3"):
+                        ui.spinner()
+                        ui.label("Running...")
+                    ui.label("Waiting for the first model call…").classes("text-sm text-grey-7")
             return
         _render_view(session, session.view)
+
+
+def _live_reasoning_card(events: list[ReasoningProgress]) -> None:
+    """Render the newest live events as escaped plain text, never as evidence."""
+    with ui.card().classes("w-full").mark("ui-live-reasoning"):
+        ui.label("Live model reasoning (not evidence)").classes("text-lg font-semibold")
+        ui.label(
+            "The model's own narration. It is not evidence and did not decide any verdict."
+        ).classes("text-xs text-grey-7")
+        for index, event in enumerate(reversed(events[-_LIVE_EVENTS_SHOWN:])):
+            metadata = [event.paper_id or "Collection summary", event.call.role]
+            if event.call.model is not None:
+                metadata.append(event.call.model)
+            metadata.append(f"{event.call.reasoning_tokens} tokens")
+            if event.call.truncated:
+                metadata.append("truncated")
+            ui.label(" · ".join(metadata)).classes("text-xs text-grey-7")
+            ui.code(_live_text(event), language="text").classes(
+                "w-full max-h-64 overflow-auto"
+            ).mark(f"ui-live-reasoning-call-{index}")
+
+
+def _live_text(event: ReasoningProgress) -> str:
+    """Cap one live event's text and mark the displayed truncation."""
+    text = event.call.reasoning
+    if len(text) > LIVE_DISPLAY_CHARS:
+        return text[:LIVE_DISPLAY_CHARS] + "\n[truncated for display]"
+    return text
 
 
 def _render_view(session: RunSession, view: RunView) -> None:

@@ -19,8 +19,21 @@ import pytest
 
 from aivony.service import PaperResult, RunResult
 from aivony.service.history import DefaultRunHistory
-from aivony.types import ReasoningArtifact, RunHistoryEntry
-from aivony.ui.state import RunOptions, UiState, build_run_view
+from aivony.types import (
+    ProgressSink,
+    ReasoningArtifact,
+    ReasoningCall,
+    ReasoningProgress,
+    RunHistoryEntry,
+)
+from aivony.ui.state import (
+    Artifact,
+    ReasoningView,
+    RunOptions,
+    RunView,
+    UiState,
+    build_run_view,
+)
 
 
 class FakeService:
@@ -32,20 +45,32 @@ class FakeService:
         out: Path,
         result: RunResult | None = None,
         error: BaseException | None = None,
+        progress_events: tuple[ReasoningProgress, ...] = (),
     ) -> None:
         self.out: Path = out
         self.result: RunResult | None = result
         self.error: BaseException | None = error
+        self.progress_events: tuple[ReasoningProgress, ...] = progress_events
         self.started_with: str | None = None
+        self.progress: ProgressSink | None = None
 
     def resolve_out(self, folder: str | Path) -> Path:
         """Return the prepared output directory."""
         del folder
         return self.out
 
-    def start(self, folder: str | Path) -> RunResult:
+    def start(
+        self,
+        folder: str | Path,
+        *,
+        progress: ProgressSink | None = None,
+    ) -> RunResult:
         """Return the prepared result or raise the prepared error."""
         self.started_with = str(folder)
+        self.progress = progress
+        if progress is not None:
+            for event in self.progress_events:
+                progress(event)
         if self.error is not None:
             raise self.error
         assert self.result is not None
@@ -217,6 +242,38 @@ def _result(
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
     )
+
+
+def _progress_event(
+    call_id: str,
+    *,
+    paper_id: str | None = "paper",
+    role: str = "reviewer",
+    model: str | None = "model-a",
+    text: str = "Live thought.",
+    reasoning_tokens: int = 0,
+    truncated: bool = False,
+) -> ReasoningProgress:
+    """Build one live reasoning event that the page can render."""
+    return ReasoningProgress(
+        run_id="run",
+        paper_id=paper_id,
+        call=ReasoningCall(
+            call_id=call_id,
+            role=role,
+            provider_id="stub",
+            model=model,
+            created_at="2026-12-09T10:00:00+00:00",
+            reasoning=text,
+            reasoning_tokens=reasoning_tokens,
+            truncated=truncated,
+        ),
+    )
+
+
+def _live_codes(user: Any, ui: Any) -> list[Any]:
+    """Return the rendered ``ui.code`` elements of one simulated page."""
+    return [element for element in user.client.elements.values() if isinstance(element, ui.code)]
 
 
 def test_empty_run_list_renders(ui_api: tuple[Any, Any]) -> None:
@@ -1094,3 +1151,215 @@ def test_run_page_collection_reasoning_reports_not_available(
             await user.should_see("not available: collection.json was not published")
 
     asyncio.run(scenario())
+
+
+def test_run_page_streams_the_live_reasoning_panel(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "run"
+    out.mkdir()
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.push_progress(
+        _progress_event(
+            "call-1",
+            paper_id="paper-1",
+            role="reviewer",
+            model="model-a",
+            text="First live thought.",
+            reasoning_tokens=11,
+        )
+    )
+    session.push_progress(
+        _progress_event(
+            "call-2",
+            paper_id=None,
+            role="summarizer",
+            model=None,
+            text="Collection live thought.",
+            reasoning_tokens=7,
+            truncated=True,
+        )
+    )
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Live model reasoning (not evidence)")
+            await user.should_see(
+                "The model's own narration. It is not evidence and did not decide any verdict."
+            )
+            await user.should_see("paper-1")
+            await user.should_see("Collection summary")
+            await user.should_see("reviewer · model-a · 11 tokens")
+            await user.should_see("summarizer · 7 tokens · truncated")
+            await user.should_see("First live thought.")
+            await user.should_see("Collection live thought.")
+            _ = user.find(marker="ui-live-reasoning")
+            _ = user.find(marker="ui-live-reasoning-call-0")
+            _ = user.find(marker="ui-live-reasoning-call-1")
+            codes = _live_codes(user, ui)
+            # Newest first: the collection event was pushed last.
+            assert len(codes) == 2
+            assert "Collection live thought." in codes[0].content
+            assert "First live thought." in codes[1].content
+
+    asyncio.run(scenario())
+
+
+def test_run_page_waits_for_the_first_model_call(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    out.mkdir()
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Running...")
+            await user.should_see("Waiting for the first model call…")
+            await user.should_not_see("Live model reasoning (not evidence)")
+
+    asyncio.run(scenario())
+
+
+def test_finished_run_hides_the_live_panel_and_shows_the_final_view(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.push_progress(_progress_event("call-1", text="Late live thought."))
+    session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Papers")
+            await user.should_see("Open Dossier")
+            await user.should_not_see("Live model reasoning (not evidence)")
+            await user.should_not_see("Late live thought.")
+
+    asyncio.run(scenario())
+
+
+def test_live_reasoning_text_is_escaped_plain_text(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "run"
+    out.mkdir()
+    script = "<script>alert('x')</script>"
+    text = f"Checked `the` table.\n{script}\nInvestigated **not bold**."
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.push_progress(_progress_event("call-1", text=text))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see(script)
+            await user.should_see("Checked `the` table.")
+            codes = _live_codes(user, ui)
+            code = next(element for element in codes if script in element.content)
+            rendered = str(code.markdown._props.get("innerHTML", ""))
+            assert "&lt;script&gt;" in rendered
+            assert "<script>" not in rendered.lower()
+
+    asyncio.run(scenario())
+
+
+def test_execute_run_forwards_the_progress_sink(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ui, _build_pages = ui_api
+    screens: Any = __import__("aivony.ui.screens", fromlist=["_execute_run"])
+    out = tmp_path / "run"
+    out.mkdir()
+    event = _progress_event("call-1", text="Live wiring thought.")
+    service = FakeService(
+        out=out,
+        result=_result(out, []),
+        progress_events=(event,),
+    )
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    view = RunView(
+        run_id="run",
+        out_dir=str(out),
+        exit_code=0,
+        status="complete",
+        errors=(),
+        papers=(),
+        index=Artifact.unavailable("Collection index"),
+        collection_summary=Artifact.unavailable("Collection summary"),
+        run_log=Artifact.unavailable("Run log"),
+        cost=None,
+        vision=None,
+        cache_hits=0,
+        debug_paths=(),
+        collection_reasoning=ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available",
+            path="",
+        ),
+    )
+
+    def fake_build_run_view(result: RunResult) -> RunView:
+        del result
+        return view
+
+    monkeypatch.setattr(screens, "build_run_view", fake_build_run_view)
+
+    asyncio.run(
+        screens._execute_run(
+            session=session,
+            service=service,
+            folder=str(tmp_path / "collection"),
+        )
+    )
+
+    assert service.started_with == str(tmp_path / "collection")
+    assert service.progress is not None
+    assert session.view is view
+    assert session.status == "complete"
+    session.drain_progress()
+    assert [item.call.call_id for item in session.live] == ["call-1"]

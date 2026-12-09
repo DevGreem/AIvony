@@ -17,12 +17,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
 
-from aivony.types import ReasoningArtifact, RunHistoryEntry
+from aivony.types import ProgressSink, ReasoningArtifact, ReasoningProgress, RunHistoryEntry
 
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
@@ -31,13 +32,23 @@ if TYPE_CHECKING:
 # stops one pathological artifact from freezing the browser.
 _MAX_ARTIFACT_CHARS = 2_000_000
 
+# The run session keeps at most this many live reasoning events so a long run
+# cannot grow the UI memory without bound. Older events are dropped in favour
+# of the newest ones.
+LIVE_EVENT_CAP = 200
+
 
 class ReviewServiceLike(Protocol):
     """The two public service methods the UI needs."""
 
     def resolve_out(self, folder: str | Path) -> Path: ...
 
-    def start(self, folder: str | Path) -> RunResult: ...
+    def start(
+        self,
+        folder: str | Path,
+        *,
+        progress: ProgressSink | None = None,
+    ) -> RunResult: ...
 
 
 class ServiceFactory(Protocol):
@@ -338,6 +349,16 @@ class RunOptions:
     resolve_enabled: bool = False
 
 
+def _empty_progress_queue() -> SimpleQueue[ReasoningProgress]:
+    """Typed factory for the thread-safe live event queue."""
+    return SimpleQueue()
+
+
+def _empty_live_events() -> list[ReasoningProgress]:
+    """Typed factory for the UI-side live event history."""
+    return []
+
+
 @dataclass(slots=True)
 class RunSession:
     """One run known to this UI process.
@@ -346,6 +367,10 @@ class RunSession:
     history session is a published run discovered under the output root; it has
     no in-memory result until the run page loads it, so ``status_hint`` carries
     the status recorded in ``run_log.json`` (or ``published`` for older runs).
+
+    ``progress`` is the thread-safe queue the worker writes to through
+    ``push_progress``; ``live`` is the UI-side bounded history filled by
+    ``drain_progress`` on the browser thread.
     """
 
     ui_id: str
@@ -357,6 +382,8 @@ class RunSession:
     error: ErrorView | None = None
     history: bool = False
     status_hint: str | None = None
+    progress: SimpleQueue[ReasoningProgress] = field(default_factory=_empty_progress_queue)
+    live: list[ReasoningProgress] = field(default_factory=_empty_live_events)
 
     @property
     def status(self) -> str:
@@ -379,6 +406,22 @@ class RunSession:
     def fail(self, error: ErrorView) -> None:
         """Attach a start or load failure; the run never produced a view."""
         self.error = error
+
+    def push_progress(self, event: ReasoningProgress) -> None:
+        """Queue one live event from the run thread; the UI drains it later."""
+        self.progress.put(event)
+
+    def drain_progress(self) -> None:
+        """Move queued events into ``live`` on the UI thread, keeping the newest."""
+        while True:
+            try:
+                event = self.progress.get_nowait()
+            except Empty:
+                break
+            self.live.append(event)
+        overflow = len(self.live) - LIVE_EVENT_CAP
+        if overflow > 0:
+            del self.live[:overflow]
 
 
 def _empty_runs() -> dict[str, RunSession]:
@@ -879,6 +922,7 @@ def _text_attribute(error: BaseException, name: str) -> str:
 
 
 __all__ = [
+    "LIVE_EVENT_CAP",
     "Artifact",
     "ChecksView",
     "ConfigField",
