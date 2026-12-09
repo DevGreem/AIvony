@@ -84,9 +84,11 @@ class ReasoningRecorder:
         scope that could escape its own file name is skipped without failing
         the run.
         """
-        reasoning, truncated = truncate_reasoning(response.reasoning)
-        if not reasoning.strip():
+        # Check the original text: truncating first would turn a huge
+        # whitespace-only trace into a bounded, non-empty artifact.
+        if not response.reasoning.strip():
             return
+        reasoning, truncated = truncate_reasoning(response.reasoning)
         scope = request.paper_id if request.paper_id is not None else self._paper_id
         if scope is not None and not _is_safe_scope(scope):
             return

@@ -164,6 +164,22 @@ def test_empty_reasoning_writes_nothing(tmp_path: Path) -> None:
     assert not (out / ".reasoning" / "papers" / "paper-1.json").exists()
 
 
+def test_oversized_whitespace_reasoning_writes_nothing(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    # Checking the bound text would turn this trace into 64k spaces plus a
+    # marker; the original text must be rejected before truncation.
+    recorder = ReasoningRecorder(
+        _FakeClient([_response(reasoning=" " * 100_000)]),
+        out,
+        "run-1",
+    )
+
+    _ = recorder.complete(Role.REVIEWER, _request(paper_id="paper-1"))
+
+    assert not (out / ".reasoning").exists()
+    assert list(tmp_path.rglob("*.json")) == []
+
+
 def test_existing_reasoning_paper_directory_is_untouched(tmp_path: Path) -> None:
     out = tmp_path / "run"
     # A paper whose identifier is ``reasoning`` owns this directory; the

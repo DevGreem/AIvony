@@ -623,10 +623,12 @@ def build_reasoning_view(
 
     A missing, out-of-tree, malformed, or empty artifact degrades to an
     unavailable view with an explicit note; this function never raises. When
-    ``expected_run_id`` or ``expected_paper_id`` are given, an artifact that
-    belongs to another run or paper also degrades to an unavailable view, so a
-    copied file is never shown under the wrong run or paper. A collection
-    artifact (``expected_paper_id`` is ``None``) must not carry a paper id.
+    ``expected_run_id`` is given, an artifact that belongs to another run also
+    degrades to an unavailable view, so a copied file is never shown under the
+    wrong run. ``expected_paper_id=None`` selects a collection artifact and
+    requires the artifact to carry no paper id; to read a paper artifact, pass
+    that paper's identifier, and an artifact whose paper id differs degrades to
+    an unavailable view as well.
     """
     artifact = read_artifact(path, base, label=label)
     artifact_path = artifact.path or str(path)
