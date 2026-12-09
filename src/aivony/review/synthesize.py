@@ -29,6 +29,7 @@ from aivony.types import (
     GapType,
     PageQuality,
     PaperStatus,
+    Question,
     Recommendation,
     RecommendationDecision,
     ReportingGap,
@@ -212,7 +213,9 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             gaps.append(gap)
             new_gaps.append(gap)
 
-    if not changes:
+    new_questions = _questions_from_gaps(gaps, record.questions)
+    questions = [*record.questions, *(question for _, question in new_questions)]
+    if not changes and not new_questions:
         return record
 
     changed_ids = {change.claim_id for change in changes}
@@ -259,6 +262,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
         ],
         "summary_regenerated": main_changed,
         "recommendation_recomputed": recommendation_recomputed,
+        "questions_added": [gap_id for gap_id, _ in new_questions],
     }
 
     return record.model_copy(
@@ -266,6 +270,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             "summary": summary,
             "evidence_check": entries,
             "reporting_gaps": gaps,
+            "questions": questions,
             "recommendation": recommendation,
             "metadata": metadata,
         }
@@ -395,6 +400,35 @@ def _next_gap_id(gaps: list[ReportingGap]) -> str:
     while f"GS{index}" in used:
         index += 1
     return f"GS{index}"
+
+
+def _questions_from_gaps(
+    gaps: list[ReportingGap],
+    existing: list[Question],
+) -> list[tuple[str, Question]]:
+    """Derive one author question per missing-information gap.
+
+    A question already referencing the gap id is reused. The returned pairs
+    carry the gap id for the synthesis audit. Only missing-information gaps
+    produce questions; documented problems are not questions.
+    """
+    referenced = {ref for question in existing for ref in question.basis_refs}
+    added: list[tuple[str, Question]] = []
+    for gap in gaps:
+        if gap.gap_type is not GapType.MISSING_INFORMATION:
+            continue
+        if gap.id in referenced:
+            continue
+        question = Question(
+            text=(
+                "Can the authors provide the evidence described in reporting gap "
+                f"{gap.id}? {gap.text}"
+            ),
+            basis_refs=list(dict.fromkeys([gap.id, *gap.basis_refs])),
+            inference=False,
+        )
+        added.append((gap.id, question))
+    return added
 
 
 def _recompute_recommendation(

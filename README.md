@@ -201,15 +201,19 @@ it does not have the last word. After the review and before lint,
   `policy.recommendation_for` and `policy.recommendation_confidence`, the summary
   is replaced with a deterministic policy summary, and each downgraded claim gets
   a `missing_information` reporting gap. A new gap alone can also move an
-  all-verified paper from `Accept` to `Minor revision`.
+  all-verified paper from `Accept` to `Minor revision`;
+- every `missing_information` gap produces one question for the authors, with
+  `basis_refs` to the gap, claim, and evidence spans. Existing questions that
+  already reference the gap are reused, and a second pass adds nothing.
 
 The linter then validates the synthesized record. Synthesis never adds evidence,
 changes a claim type, touches checks, or repairs non-policy failures such as an
 unknown placeholder. Every change is recorded in `metadata.synthesis` (policy
 version, prior and new verdict and confidence per claim, whether the summary was
-regenerated, and whether the recommendation was recomputed), so the audit is in
-the dossier itself. A second pass makes no changes, and the committed mock
-dossier is unchanged because its claims already satisfy the matrix.
+regenerated, whether the recommendation was recomputed, and the gap ids whose
+author questions were added), so the audit is in the dossier itself. A second
+pass makes no changes, and the committed mock dossier is unchanged because its
+claims already satisfy the matrix and it has no gaps.
 
 ## Exit codes
 

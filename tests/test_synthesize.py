@@ -23,6 +23,7 @@ from aivony.types import (
     GapType,
     LocatorKind,
     PageQuality,
+    Question,
     Recommendation,
     RecommendationDecision,
     ReportingGap,
@@ -418,6 +419,7 @@ def test_metadata_records_the_policy_changes() -> None:
         ],
         "summary_regenerated": True,
         "recommendation_recomputed": True,
+        "questions_added": ["GS1"],
     }
 
 
@@ -553,3 +555,85 @@ def test_synthesis_keeps_other_metadata() -> None:
     assert synthesized.metadata["prompt_version"] == "1"
     assert synthesized.metadata["vision_enabled"] is False
     assert "synthesis" in synthesized.metadata
+
+
+def test_missing_information_gap_adds_an_author_question() -> None:
+    span = _span("S14", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report held-out validation of the prediction.",
+        basis_refs=["C1", "S14"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.MINOR_REVISION,
+            Confidence.MEDIUM,
+            basis_refs=["G1"],
+        ),
+        gaps=[gap],
+    )
+
+    synthesized = synthesize(record)
+
+    assert len(synthesized.questions) == 1
+    question = synthesized.questions[0]
+    assert question.basis_refs == ["G1", "C1", "S14"]
+    assert question.inference is False
+    assert "reporting gap G1" in question.text
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["questions_added"] == ["G1"]
+    assert audit["changed_claims"] == []
+    assert _report(synthesized, _Resolver([span])) == []
+    assert synthesize(synthesized) is synthesized
+
+
+def test_existing_question_for_a_gap_is_not_duplicated() -> None:
+    span = _span("S15", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report held-out validation of the prediction.",
+        basis_refs=["C1", "S15"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.MINOR_REVISION,
+            Confidence.MEDIUM,
+            basis_refs=["G1"],
+        ),
+        gaps=[gap],
+    ).model_copy(
+        update={
+            "questions": [
+                Question(
+                    text="Can the authors provide held-out validation?",
+                    basis_refs=["G1", "C1"],
+                    inference=False,
+                )
+            ]
+        }
+    )
+
+    assert synthesize(record) is record
