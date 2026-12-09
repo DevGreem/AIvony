@@ -1183,8 +1183,11 @@ class Resolver:
         sha256: str | None,
         failure_class: str | None,
     ) -> FetchRecord:
-        """Build one deterministic fetch record for the audit tables."""
-        fetch_id = hashlib.sha256(f"{run_id}\x1f{paper_id}\x1f{identifier}".encode()).hexdigest()
+        """Build one fetch record per attempt for the audit tables."""
+        created_at = datetime.now(UTC).isoformat()
+        fetch_id = hashlib.sha256(
+            f"{run_id}\x1f{paper_id}\x1f{identifier}\x1f{created_at}".encode()
+        ).hexdigest()
         return FetchRecord(
             fetch_id=fetch_id,
             run_id=run_id,
@@ -1199,7 +1202,7 @@ class Resolver:
             http_status=http_status,
             sha256=sha256,
             failure_class=failure_class,
-            created_at=datetime.now(UTC).isoformat(),
+            created_at=created_at,
         )
 
     def _outcome(
