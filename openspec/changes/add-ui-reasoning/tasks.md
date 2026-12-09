@@ -94,20 +94,20 @@
 
 ## 7. Review fixes
 
-- [ ] 7.1 Move the artifact directory from `reasoning/` to the hidden
+- [x] 7.1 Move the artifact directory from `reasoning/` to the hidden
   `.reasoning/papers/` in the service, the UI, the tests, the docs, and the
   specification, so a paper directory named `reasoning` or `collection` cannot
   collide; skip an unsafe paper scope instead of writing outside the run
   directory.
-- [ ] 7.2 Apply the 64,000-character per-call cap in the service recorder as
+- [x] 7.2 Apply the 64,000-character per-call cap in the service recorder as
   well, so an injected or mock client cannot bypass it; add the test.
-- [ ] 7.3 Validate the artifact's `run_id` and `paper_id` in the UI and show a
+- [x] 7.3 Validate the artifact's `run_id` and `paper_id` in the UI and show a
   foreign artifact as not available.
-- [ ] 7.4 Fix the double `·` separator in the truncation metadata and assert the
+- [x] 7.4 Fix the double `·` separator in the truncation metadata and assert the
   full line; strengthen the escaping test to inspect the rendered HTML
   (`&lt;script&gt;` present, `<script>` absent).
-- [ ] 7.5 Widen the gateway cache write guard so a serialization or encoding
+- [x] 7.5 Widen the gateway cache write guard so a serialization or encoding
   error cannot fail a successful completion; update the spec wording that
   allowed the cache.
-- [ ] 7.6 Re-run the full suite, ruff, pyright, and
+- [x] 7.6 Re-run the full suite, ruff, pyright, and
   `openspec validate add-ui-reasoning --strict`; re-review the diff.
