@@ -168,11 +168,16 @@ type RuleFunction = Callable[[RuleContext], list[ValidationFinding]]
 
 @dataclass(frozen=True, slots=True)
 class _ProseField:
-    """A model-authored prose field scanned for placeholders and literals."""
+    """A model-authored prose field scanned for placeholders and literals.
+
+    ``source_texts`` holds the stored claim and evidence text the field is
+    allowed to quote verbatim; an empty tuple keeps the field conservative.
+    """
 
     label: str
     text: str
     claim_id: str | None = None
+    source_texts: tuple[str, ...] = ()
 
 
 def check_schema(context: RuleContext) -> list[ValidationFinding]:
@@ -461,7 +466,7 @@ def check_placeholder_resolution(context: RuleContext) -> list[ValidationFinding
     """Expand every placeholder and verify derived arithmetic against the record."""
     record = context.record
     findings: list[ValidationFinding] = []
-    for field in _prose_fields(record):
+    for field in _prose_fields(record, context.resolver):
         try:
             expand_text(field.text, record, context.resolver)
         except PlaceholderError as error:
@@ -502,10 +507,18 @@ def check_placeholder_resolution(context: RuleContext) -> list[ValidationFinding
 
 
 def check_no_raw_numeric_literals(context: RuleContext) -> list[ValidationFinding]:
-    """Reject reported numbers outside placeholders, except allowed references."""
+    """Reject reported numbers outside placeholders, except allowed or cited ones.
+
+    A literal is allowed when the policy allowlist covers it (years, table or
+    figure references, citation brackets, small counts) or when the exact token
+    appears in the claim or the evidence text the prose field cites. Model-authored
+    prose with no cited source stays conservative: every non-allowlisted literal
+    is a finding.
+    """
     findings: list[ValidationFinding] = []
-    for field in _prose_fields(context.record):
+    for field in _prose_fields(context.record, context.resolver):
         without_placeholders = _PLACEHOLDER_ID_RE.sub("", field.text)
+        cited = _numeric_tokens(field.source_texts)
         seen: set[str] = set()
         for match in _NUMERIC_LITERAL_RE.finditer(without_placeholders):
             token = match.group(0)
@@ -513,6 +526,8 @@ def check_no_raw_numeric_literals(context: RuleContext) -> list[ValidationFindin
                 continue
             seen.add(token)
             if policy.is_allowed_numeric_literal(token):
+                continue
+            if token in cited:
                 continue
             findings.append(
                 _finding(
@@ -1311,7 +1326,7 @@ def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
                     span_id=check.evidence_ref.span_id,
                 )
             )
-    for field in _prose_fields(record):
+    for field in _prose_fields(record, context.resolver):
         for match in _PLACEHOLDER_ID_RE.finditer(field.text):
             if match.group("kind") != "span":
                 continue
@@ -2078,24 +2093,89 @@ def _strongest_tier(references: list[EvidenceRef]) -> EvidenceTier | None:
     return None
 
 
-def _prose_fields(record: DossierRecord) -> list[_ProseField]:
-    """Model-authored prose fields the linter scans."""
+def _prose_fields(record: DossierRecord, resolver: SpanResolver) -> list[_ProseField]:
+    """Model-authored prose fields the linter scans with their cited sources."""
     fields: list[_ProseField] = [_ProseField("summary", record.summary)]
+    claims = {claim.id: claim for claim in record.main_claims}
     for entry in record.evidence_check:
+        verdict = entry.verdict
+        sources: list[str] = []
+        claim = claims.get(entry.claim_id)
+        if claim is not None:
+            sources.extend(_claim_source_texts(claim, resolver))
+        for reference in verdict.evidence_refs:
+            sources.append(reference.text)
+            span = resolver.get_span(reference.span_id)
+            if span is not None:
+                sources.append(span.text)
+        sources.extend(_reference_source_texts(verdict.basis_refs, claims, resolver))
         fields.append(
             _ProseField(
                 "evidence_confidence_rationale",
-                entry.verdict.evidence_confidence_rationale,
+                verdict.evidence_confidence_rationale,
                 entry.claim_id,
+                tuple(sources),
             )
         )
     for gap in record.reporting_gaps:
         fields.append(_ProseField(f"reporting gap {gap.id}", gap.text))
     for index, question in enumerate(record.questions, start=1):
         fields.append(_ProseField(f"question {index}", question.text))
-    if record.recommendation is not None:
-        fields.append(_ProseField("recommendation rationale", record.recommendation.rationale))
+    recommendation = record.recommendation
+    if recommendation is not None:
+        fields.append(
+            _ProseField(
+                "recommendation rationale",
+                recommendation.rationale,
+                None,
+                tuple(_reference_source_texts(recommendation.basis_refs, claims, resolver)),
+            )
+        )
     return fields
+
+
+def _claim_source_texts(claim: Claim, resolver: SpanResolver) -> list[str]:
+    """Return the claim text and its stored source span text."""
+    texts = [claim.text]
+    if claim.span_id is not None:
+        span = resolver.get_span(claim.span_id)
+        if span is not None:
+            texts.append(span.text)
+    return texts
+
+
+def _reference_source_texts(
+    references: list[str],
+    claims: dict[str, Claim],
+    resolver: SpanResolver,
+) -> list[str]:
+    """Return the stored text behind claim, span, or derived basis references.
+
+    Gap references are skipped on purpose: a gap is model-authored prose, not a
+    source, so it must not launder a number into another field.
+    """
+    texts: list[str] = []
+    for reference in references:
+        claim = claims.get(reference)
+        if claim is not None:
+            texts.extend(_claim_source_texts(claim, resolver))
+            continue
+        span = resolver.get_span(reference)
+        if span is not None:
+            texts.append(span.text)
+            continue
+        derived = resolver.get_derived_value(reference)
+        if derived is not None and derived.computed_output is not None:
+            texts.append(derived.computed_output)
+    return texts
+
+
+def _numeric_tokens(texts: tuple[str, ...]) -> set[str]:
+    """Return the numeric tokens present in the cited source texts."""
+    tokens: set[str] = set()
+    for text in texts:
+        tokens.update(match.group(0) for match in _NUMERIC_LITERAL_RE.finditer(text))
+    return tokens
 
 
 def _expanded_or_raw(text: str, context: RuleContext) -> str:

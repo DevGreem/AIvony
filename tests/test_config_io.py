@@ -26,6 +26,7 @@ from aivony.service.config_io import (
     resolve_config_file,
     save_config_text,
     save_document,
+    validate_document,
 )
 from aivony.types import AppConfig, Budget, Caps, ProviderConfig, Role, RoleConfig
 
@@ -334,6 +335,58 @@ def test_export_is_canonical_and_does_not_write(
     assert export_config_text(exported) == exported
 
 
+def test_validate_document_returns_no_problems_and_does_not_write(
+    config_path: Path,
+    tmp_path: Path,
+) -> None:
+    document = _full_document(tmp_path)
+
+    assert validate_document(document) == []
+    assert not config_path.exists()
+
+    _ = save_config_text(_VALID_TEXT)
+    before = config_path.read_bytes()
+
+    assert validate_document(document) == []
+    assert config_path.read_bytes() == before
+
+
+def test_validate_document_reports_an_unknown_role_provider(config_path: Path) -> None:
+    assert not config_path.exists()
+    document = tomllib.loads(_VALID_TEXT)
+    roles = document["roles"]
+    assert isinstance(roles, dict)
+    roles["reviewer"]["provider_id"] = "missing"
+
+    problems = validate_document(document)
+
+    assert any(
+        "role 'reviewer' references unknown provider 'missing'" in problem for problem in problems
+    )
+    assert not config_path.exists()
+
+
+def test_validate_document_reports_a_non_positive_cap(config_path: Path) -> None:
+    document = tomllib.loads(_VALID_TEXT)
+    caps = document["caps"]
+    assert isinstance(caps, dict)
+    caps["claims_per_paper"] = 0
+
+    problems = validate_document(document)
+
+    assert any("caps.claims_per_paper is 0" in problem for problem in problems)
+    assert not config_path.exists()
+
+
+def test_validate_document_reports_a_bad_section_shape(config_path: Path) -> None:
+    problems = validate_document({"caps": "nope"})
+
+    assert len(problems) == 1
+    assert "'caps'" in problems[0]
+    assert "must be a table" in problems[0]
+    assert not config_path.exists()
+
+
 def test_reset_backs_up_the_previous_document(config_path: Path) -> None:
     _ = save_config_text(_VALID_TEXT)
     previous = config_path.read_text(encoding="utf-8")
@@ -382,6 +435,7 @@ def test_default_config_store_delegates(config_path: Path) -> None:
     assert store.save_text(_VALID_TEXT) is None
     assert store.load_text() == _VALID_TEXT
     assert store.export_text(_VALID_TEXT) == config_to_toml(parse_config_text(_VALID_TEXT))
+    assert store.validate_document(tomllib.loads(_VALID_TEXT)) == []
     assert store.import_text(_VALID_TEXT) is None
     assert store.load_text() == _VALID_TEXT
 

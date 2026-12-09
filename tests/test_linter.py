@@ -527,6 +527,159 @@ def test_allowed_numeric_literals_pass() -> None:
     assert "numeric_literals" not in _rule_names(report)
 
 
+def _cited_numeric_record() -> tuple[DossierRecord, FakeResolver]:
+    """A record whose claim and evidence report 12% and 1.12 verbatim."""
+    source = _span(
+        "S1",
+        "The sex-adjusted odds ratio for diabetes was 1.12 per risk allele; "
+        "diabetes increased by 12% per risk allele.",
+    )
+    _, s2 = _base_spans()
+    c1 = _claim(
+        "C1",
+        "diabetes increased by 12% per risk allele",
+        ClaimType.CAUSAL,
+        span=source,
+        central=True,
+    )
+    c2 = _claim(
+        "C2",
+        "Table 1 lists the baseline characteristics of both groups.",
+        ClaimType.DESCRIPTIVE,
+        span=s2,
+    )
+    verdict = _verified(
+        source,
+        EvidenceTier.AUTHOR_DATA,
+        BasisCode.RANDOMIZED,
+    ).model_copy(
+        update={
+            "evidence_confidence_rationale": (
+                "The 12% per-allele increase is the adjusted association reported by "
+                "the authors, with odds ratio 1.12."
+            )
+        }
+    )
+    record = _clean_record()
+    record = record.model_copy(
+        update={
+            "main_claims": [c1, c2],
+            "evidence_check": [
+                ClaimVerdict(claim_id="C1", verdict=verdict),
+                record.evidence_check[1],
+            ],
+        }
+    )
+    return record, _clean_resolver(spans=[source, s2])
+
+
+def test_cited_numeric_literals_in_confidence_rationale_pass() -> None:
+    record, resolver = _cited_numeric_record()
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert report.findings == []
+
+
+def test_uncited_numeric_literal_in_confidence_rationale_fails() -> None:
+    record, resolver = _cited_numeric_record()
+    verdict = record.evidence_check[0].verdict
+    rationale = verdict.evidence_confidence_rationale + " A 999 threshold is also reported."
+    record = _replace_verdict(
+        record,
+        "C1",
+        verdict.model_copy(update={"evidence_confidence_rationale": rationale}),
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+    messages = [
+        finding.message for finding in report.findings if finding.rule == "numeric_literals"
+    ]
+    assert any("'999'" in message for message in messages)
+    assert not any("'12%'" in message or "'1.12'" in message for message in messages)
+
+
+def test_allowlisted_numeric_literal_in_confidence_rationale_passes() -> None:
+    record, resolver = _cited_numeric_record()
+    verdict = record.evidence_check[0].verdict
+    record = _replace_verdict(
+        record,
+        "C1",
+        verdict.model_copy(
+            update={"evidence_confidence_rationale": "Table 2 in the 2024 update agrees."}
+        ),
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert "numeric_literals" not in _rule_names(report)
+
+
+def test_cited_numeric_literal_in_recommendation_rationale_passes() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={"rationale": "The 12% effect and the 1.12 odds ratio follow the policy."}
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert "numeric_literals" not in _rule_names(report)
+
+
+def test_uncited_numeric_literal_in_recommendation_rationale_fails() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={"rationale": "The 999 effect follows the policy."}
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+
+
+def test_rationale_without_cited_sources_stays_conservative() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={
+                    "rationale": "The 12% effect follows the policy.",
+                    "basis_refs": [],
+                }
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+
+
+def test_numeric_literal_rule_does_not_change_the_record() -> None:
+    record, resolver = _cited_numeric_record()
+    before = record.model_dump()
+
+    lint(record, resolver, RUN_ID)
+
+    assert record.model_dump() == before
+
+
 def test_fourth_verdict_fails() -> None:
     bad_verdict = VerdictRecord.model_construct(
         value="Supported",

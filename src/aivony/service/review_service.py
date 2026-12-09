@@ -171,9 +171,9 @@ from .executions import (
 from .preflight import (
     REQUIRED_ROLES,
     VISION_MIN_CONTEXT,
-    inspector_available,
     mock_responses_path,
     summarizer_configured,
+    tool_loop_role,
     vision_role_configured,
 )
 from .reasoning import ReasoningRecorder
@@ -1188,7 +1188,12 @@ class ReviewService:
             )
             if parsed is None:
                 phase = "parse"
-                parsed = parse_folder(paper.files, paper.paper_id, paper.path)
+                parsed = parse_folder(
+                    paper.files,
+                    paper.paper_id,
+                    paper.path,
+                    caps=self._config.caps,
+                )
             log_event(
                 "parse",
                 {
@@ -1275,7 +1280,13 @@ class ReviewService:
                     },
                 )
             phase = "extract"
-            claims = extract_claims(parsed, manifests.visible_spans, paper_client, policy_module)
+            claims = extract_claims(
+                parsed,
+                manifests.visible_spans,
+                paper_client,
+                policy_module,
+                self._config.caps,
+            )
             log_event(
                 "claims_extracted",
                 {"claims": [claim.model_dump(mode="json") for claim in claims]},
@@ -2204,23 +2215,27 @@ class ReviewService:
         resolver_enabled: bool = False,
         resource_slices: dict[str, ResourceSlice] | None = None,
     ) -> InspectorOutcome:
-        """Run the optional inspector loop or record why it fell back.
+        """Run the optional tool loop or record why it fell back.
 
-        The capability check happens before the first inspector token: a missing
-        role, a mock transport, or a provider without ``supports_tools`` returns
-        a fallback outcome and the deterministic checks stay the only path.
+        The capability check happens before the first model token: a missing
+        tool-capable role, a mock transport, or an unusable provider returns a
+        fallback outcome and the deterministic checks stay the only path. The
+        dedicated ``inspector`` role is preferred; with consent, the
+        ``reviewer`` can act as the tool model instead.
         """
-        ready, reason = inspector_available(self._config, allow_exec=True, mock=self._mock)
-        if ready and self._llm is None:
-            # The inspector key is checked before spend; a missing key is a
-            # fallback, never a half-run or a failed paper.
+        role, reason = tool_loop_role(self._config, allow_exec=True, mock=self._mock)
+        if role is not None and self._llm is None:
+            # The role key is checked before spend; a missing key is a fallback,
+            # never a half-run or a failed paper.
             try:
-                _ = resolve_provider(self._config, Role.INSPECTOR)
+                _ = resolve_provider(self._config, role)
             except ProviderKeyError:
-                ready, reason = False, "inspector_key_unavailable"
+                reason = f"{role.value}_key_unavailable"
+                role = None
             except ProviderConfigError:
-                ready, reason = False, "inspector_provider_not_configured"
-        if not ready:
+                reason = f"{role.value}_provider_not_configured"
+                role = None
+        if role is None:
             outcome = InspectorOutcome(status=CheckStatus.NOT_RUN, reason=reason)
             log_event("inspection", {"status": outcome.status.value, "reason": reason})
             repository.insert_event(
@@ -2230,6 +2245,11 @@ class ReviewService:
             )
             return outcome
 
+        cap = (
+            self._config.caps.inspector_tool_calls
+            if role is Role.INSPECTOR
+            else self._config.caps.reviewer_tool_calls
+        )
         sandbox_root = paths.staging_dir / "sandbox"
         sandbox_root.mkdir(parents=True, exist_ok=True)
         outcome = run_inspector(
@@ -2244,6 +2264,8 @@ class ReviewService:
             caps=self._config.caps,
             sandbox=Sandbox(root=sandbox_root),
             allow_exec=True,
+            role=role,
+            max_calls=cap,
             quarantined_files=frozenset(record.file for record in manifests.quarantine),
             resolver_enabled=resolver_enabled,
             resource_slices=resource_slices,
@@ -2278,6 +2300,7 @@ class ReviewService:
         log_event(
             "inspection",
             {
+                "role": role.value,
                 "status": outcome.status.value,
                 "reason": outcome.reason,
                 "isolation_tier": outcome.isolation_tier.value,

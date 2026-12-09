@@ -18,6 +18,7 @@ from aivony.types import (
     locator_human,
 )
 
+from .confidence import confidence_label
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
 _MAX_QUOTE_WORDS = 25
@@ -83,7 +84,7 @@ def _main_claims_section(record: DossierRecord, resolver: PlaceholderResolver) -
                 verdict.value.value,
                 verdict.reason_code.value,
                 verdict.basis_code.value,
-                verdict.evidence_confidence.value,
+                confidence_label(verdict.evidence_confidence),
             )
         cells = [
             claim.id,
@@ -116,7 +117,7 @@ def _evidence_section(record: DossierRecord, resolver: PlaceholderResolver) -> l
                 f"- **Basis:** {entry.verdict.basis_code.value}",
                 (
                     "- **Evidence confidence:** "
-                    f"{entry.verdict.evidence_confidence.value} — "
+                    f"{confidence_label(entry.verdict.evidence_confidence)} — "
                     f"{_inline(entry.verdict.evidence_confidence_rationale, record, resolver)}"
                 ),
             ]
@@ -357,7 +358,7 @@ def _recommendation_section(record: DossierRecord, resolver: PlaceholderResolver
     lines.extend(
         [
             f"- **Decision:** {recommendation.decision.value}",
-            f"- **Confidence:** {recommendation.confidence.value}",
+            f"- **Confidence:** {confidence_label(recommendation.confidence)}",
             f"- **Rationale:** {_inline(recommendation.rationale, record, resolver)}",
         ]
     )

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -28,6 +29,7 @@ from .state import (
     UiState,
     build_run_view,
     escape_markdown,
+    vision_configuration_problem,
 )
 
 # NiceGUI is an optional dependency. Importing it dynamically keeps this module
@@ -105,6 +107,7 @@ _STATUS_COLORS: dict[str, str] = {
     "complete": "green",
     "ok": "green",
     "partial": "orange",
+    "too_long": "orange",
     "failed": "red",
     "error": "red",
     "validation_failed": "red",
@@ -115,6 +118,7 @@ _STATUS_COLORS: dict[str, str] = {
 
 # Form defaults mirror the documented AppConfig/Caps defaults. They are only
 # used to prefill a missing value; a saved document always carries the value.
+# Every cap stays editable: they are upper bounds, so the pipeline may use fewer.
 _CAP_FIELDS: tuple[tuple[str, int], ...] = (
     ("claims_per_paper", 12),
     ("vision_calls_per_paper", 3),
@@ -124,20 +128,26 @@ _CAP_FIELDS: tuple[tuple[str, int], ...] = (
     ("preview_rows", 5),
     ("preview_chars", 2000),
 )
+_CAPS_NOTE = "These are maximums; the pipeline may use fewer."
 _BUDGET_FIELDS: tuple[tuple[str, str], ...] = (
     ("max_requests", "Max requests"),
     ("budget_usd", "Budget (USD)"),
     ("deadline_seconds", "Deadline (seconds)"),
 )
-_ROLE_NAMES: tuple[str, ...] = (
-    "classifier",
-    "extractor",
-    "reviewer",
-    "summarizer",
-    "inspector",
-    "vision",
-)
-_EXECUTION_POLICIES: tuple[str, ...] = ("disabled", "allowed", "refused")
+_REQUIRED_ROLES: tuple[str, ...] = ("classifier", "extractor", "reviewer")
+_OPTIONAL_ROLES: tuple[str, ...] = ("summarizer", "inspector", "vision")
+_ROLE_NAMES: tuple[str, ...] = (*_REQUIRED_ROLES, *_OPTIONAL_ROLES)
+_OPTIONAL_ROLE_NOTES: dict[str, str] = {
+    "summarizer": "collection summary prose; deterministic prose is used when absent",
+    "inspector": "tool loop with --allow-exec; requires a provider with supports_tools",
+    "vision": "figure transcription with --vision; requires a provider with supports_vision",
+}
+# The browser offers only the two non-interactive policies; ``ask`` belongs to
+# the CLI, where a terminal can actually answer the prompt.
+_TOO_LONG_OPTIONS: dict[str, str] = {
+    "stop": "Stop (default)",
+    "summarize": "Deterministic summary",
+}
 _PROVIDER_TIERS: tuple[str, ...] = ("free", "paid")
 # ``(long key written to TOML, short alias read from older files, label, marker)``
 _PROVIDER_LIMIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
@@ -283,16 +293,49 @@ def build_pages(
                     "sandbox. The process isolation tier is not a security boundary; leave "
                     "it off unless the sandbox is configured for the paper."
                 ).classes("text-xs text-orange-8 whitespace-pre-wrap")
-            vision = ui.switch(
-                "Enable vision (requires a vision-capable provider)",
-                value=False,
-            )
-            vision.mark("ui-vision-enabled")
+            with ui.column().classes("w-full gap-1"):
+                vision = ui.switch(
+                    "Enable vision (requires a vision-capable provider)",
+                    value=False,
+                )
+                vision.mark("ui-vision-enabled")
+                vision_warning = (
+                    ui.label("")
+                    .classes("text-xs text-orange-8 whitespace-pre-wrap")
+                    .mark("ui-vision-warning")
+                )
+                ui.label(
+                    "The check reads the saved configuration; the real preflight "
+                    "still decides before an image is sent."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+
+                def update_vision_warning() -> None:
+                    """Warn immediately when vision is on without a usable role."""
+                    if not bool(vision.value):
+                        vision_warning.set_text("")
+                        return
+                    vision_warning.set_text(_vision_warning_text(config_store))
+
+                vision.on_value_change(update_vision_warning)
             resolve = ui.switch(
                 "Resolve cited resources (network; allowlisted)",
                 value=False,
             )
             resolve.mark("ui-resolve-enabled")
+            too_long_policy = (
+                ui.select(
+                    _TOO_LONG_OPTIONS,
+                    label="If a paper exceeds the model context",
+                    value="stop",
+                )
+                .classes("w-full")
+                .mark("ui-too-long-policy")
+            )
+            ui.label(
+                "Stop (the default) publishes the too-long record and exits 3. "
+                "Deterministic summary uses the no-model fallback. The browser never "
+                "uses the CLI's interactive ask prompt."
+            ).classes("text-xs text-grey-7 whitespace-pre-wrap")
             out = ui.input(
                 "Output directory (optional)",
                 placeholder="Leave empty for <out_root>/<folder>-<timestamp>-<hex>",
@@ -331,6 +374,7 @@ def build_pages(
                     execution_consent=("allowed" if bool(allow_execution.value) else "disabled"),
                     vision_enabled=bool(vision.value),
                     resolve_enabled=bool(resolve.value),
+                    too_long_policy=_ui_too_long_policy(too_long_policy.value),
                 )
                 try:
                     service = factory(
@@ -343,6 +387,7 @@ def build_pages(
                         execution_consent=options.execution_consent,
                         vision_enabled=options.vision_enabled,
                         resolve_enabled=options.resolve_enabled,
+                        too_long_policy=options.too_long_policy,
                     )
                     resolved = await asyncio.to_thread(service.resolve_out, folder_value)
                 except Exception as error:  # noqa: BLE001 - the page reports it
@@ -753,6 +798,19 @@ def _settings_body(config_store: ConfigStore) -> None:
     panels = ui.tab_panels(tabs, value=form_tab).classes("w-full")
     with panels:
         with ui.tab_panel(form_tab):
+            with ui.card().classes("w-full"):
+                ui.label("Live validation").classes("text-lg font-semibold")
+                live_status = (
+                    ui.label("")
+                    .classes("text-sm whitespace-pre-wrap")
+                    .mark("ui-config-live-status")
+                )
+                live_issues = ui.column().classes("w-full gap-1").mark("ui-config-live-issues")
+                ui.label(
+                    "Checks the current form with the same loader and validator as the "
+                    "CLI. Warnings never block editing; Save refuses an invalid document."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+            timer_holder = ui.column().classes("hidden")
             form_holder = ui.column().classes("w-full gap-4")
         with ui.tab_panel(advanced_tab), ui.card().classes("w-full"):
             ui.label("Document (TOML)").classes("text-lg font-semibold")
@@ -777,9 +835,117 @@ def _settings_body(config_store: ConfigStore) -> None:
             return "advanced"
         return "form"
 
+    role_warnings: dict[str, Any] = {}
+    role_values: dict[str, str] = {}
+    live_pending: dict[str, bool] = {"pending": False}
+    live_timer: Any = None
+    refresh_state: dict[str, bool] = {"active": False}
+
+    def current_provider_ids() -> list[str]:
+        """Return the provider ids currently typed in the form, in card order."""
+        ids = [_widget_text(card.provider_id) for card in provider_cards]
+        return list(dict.fromkeys(provider_id for provider_id in ids if provider_id))
+
+    def role_provider_id(role: str) -> str:
+        """Return the role value, including one the select had to drop from its options."""
+        return _widget_text(widgets[f"role_provider_{role}"]) or role_values.get(role, "")
+
+    def refresh_role_warnings() -> None:
+        """Flag every role whose provider is no longer in the form, without deleting it."""
+        known = set(current_provider_ids())
+        for role, warning in role_warnings.items():
+            provider_id = role_provider_id(role)
+            if provider_id and provider_id not in known:
+                warning.set_text(f"provider '{provider_id}' no longer exists; choose another")
+                warning.set_visibility(True)
+            else:
+                warning.set_text("")
+                warning.set_visibility(False)
+
+    def refresh_provider_choices() -> None:
+        """Apply the live provider ids to every combobox, keeping stale role values."""
+        ids = current_provider_ids()
+        default_widget = widgets["default_provider"]
+        default_widget.set_options(_provider_options(ids, _widget_text(default_widget)))
+        refresh_state["active"] = True
+        try:
+            for role in _ROLE_NAMES:
+                # NiceGUI clears a value that is no longer an option, so the role's
+                # intended provider is kept in ``role_values`` until the user picks
+                # another one; the warning row and live validation report it.
+                widgets[f"role_provider_{role}"].set_options(ids)
+        finally:
+            refresh_state["active"] = False
+        refresh_role_warnings()
+
+    def cancel_live_validation() -> None:
+        """Drop a pending check without deleting the shared timer.
+
+        NiceGUI removes a one-shot timer element by itself after it runs, so
+        calling ``delete()`` on a stored reference raises ``ValueError``. The
+        page keeps one recurring timer for its whole lifetime and only toggles
+        its active flag and pending marker.
+        """
+        live_pending["pending"] = False
+        if live_timer is not None:
+            live_timer.deactivate()
+
+    def run_live_validation() -> None:
+        """Validate the current form through the injected store, without writing."""
+        live_pending["pending"] = False
+        if live_timer is not None:
+            live_timer.deactivate()
+        live_issues.clear()
+        try:
+            problems = config_store.validate_document(collect_document())
+        except _ConfigFormError as error:
+            problems = [error.problem]
+        except Exception as error:  # noqa: BLE001 - the live panel reports it
+            problems = [ErrorView.from_exception(error).problem]
+        if not problems:
+            live_status.set_text("The current form is valid.")
+            live_status.classes(remove="text-negative", add="text-positive")
+            return
+        live_status.set_text("Fix these before saving:")
+        live_status.classes(remove="text-positive", add="text-negative")
+        with live_issues:
+            for problem in problems:
+                ui.label(problem).classes("text-sm text-negative whitespace-pre-wrap")
+
+    def on_live_tick() -> None:
+        """Run one scheduled validation, or idle until the next edit."""
+        if live_pending["pending"]:
+            run_live_validation()
+        elif live_timer is not None:
+            live_timer.deactivate()
+
+    def schedule_live_validation() -> None:
+        """Mark the form dirty and let the shared timer validate after a pause."""
+        live_pending["pending"] = True
+        if live_timer is not None:
+            # Reactivate the persistent timer; never create or delete one per
+            # keystroke, because NiceGUI manages timer element lifetimes.
+            live_timer.deactivate()
+            live_timer.activate()
+
+    def on_provider_change() -> None:
+        """Refresh the dependent role options before scheduling the live check."""
+        refresh_provider_choices()
+        schedule_live_validation()
+
+    def on_role_change(role: str) -> None:
+        """Update the per-role warning and schedule the live check."""
+        if not refresh_state["active"]:
+            role_values[role] = _widget_text(widgets[f"role_provider_{role}"])
+        refresh_role_warnings()
+        schedule_live_validation()
+
     def render_form() -> None:
         """Rebuild the form from the current document mapping."""
         nonlocal provider_cards, widgets
+        cancel_live_validation()
+        role_warnings.clear()
+        role_values.clear()
         form_holder.clear()
         provider_cards = []
         widgets = {}
@@ -791,7 +957,53 @@ def _settings_body(config_store: ConfigStore) -> None:
 
         def add_provider() -> None:
             """Append a blank provider card without touching the file."""
-            _add_provider_card(providers_container, {}, provider_cards)
+            _add_provider_card(
+                providers_container,
+                {},
+                provider_cards,
+                on_change=on_provider_change,
+                on_edit=schedule_live_validation,
+            )
+
+        def add_role_rows(roles: tuple[str, ...]) -> None:
+            """Render one role row per name, including its live provider warning."""
+            roles_table = _document_table(document, "roles")
+            for role in roles:
+                raw_role = roles_table.get(role)
+                role_table = cast(dict[str, Any], raw_role) if isinstance(raw_role, dict) else {}
+                current_provider = _document_text(role_table, "provider_id")
+                current_model = _document_text(role_table, "model")
+                role_values[role] = current_provider
+                with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                    ui.label(role).classes("w-24 font-medium")
+                    role_select = (
+                        ui.select(
+                            _provider_options(provider_ids, current_provider),
+                            label="provider",
+                            value=current_provider or None,
+                            clearable=True,
+                            with_input=True,
+                            new_value_mode="add-unique",
+                        )
+                        .classes("min-w-48")
+                        .mark(f"ui-config-role-provider-{role}")
+                    )
+                    widgets[f"role_provider_{role}"] = role_select
+                    widgets[f"role_model_{role}"] = (
+                        ui.input("model", value=current_model)
+                        .classes("min-w-48")
+                        .mark(f"ui-config-role-model-{role}")
+                    )
+                    role_warnings[role] = (
+                        ui.label("")
+                        .classes("text-xs text-negative whitespace-pre-wrap")
+                        .mark(f"ui-config-role-warning-{role}")
+                    )
+                role_select.on_value_change(partial(on_role_change, role))
+                if role in _OPTIONAL_ROLE_NOTES:
+                    ui.label(_OPTIONAL_ROLE_NOTES[role]).classes(
+                        "text-xs text-grey-7 whitespace-pre-wrap"
+                    )
 
         with form_holder:
             with ui.card().classes("w-full"):
@@ -838,17 +1050,6 @@ def _settings_body(config_store: ConfigStore) -> None:
                     .mark("ui-config-manifest-path")
                 )
                 with ui.row().classes("w-full gap-3 flex-wrap"):
-                    current_policy = _document_text(document, "execution_policy") or "disabled"
-                    policy_options = list(dict.fromkeys([*_EXECUTION_POLICIES, current_policy]))
-                    widgets["execution_policy"] = (
-                        ui.select(
-                            policy_options,
-                            label="execution_policy",
-                            value=current_policy,
-                        )
-                        .classes("min-w-48")
-                        .mark("ui-config-execution-policy")
-                    )
                     widgets["too_long_threshold"] = (
                         ui.number(
                             "too_long_threshold (0-1)",
@@ -865,6 +1066,13 @@ def _settings_body(config_store: ConfigStore) -> None:
                         .classes("min-w-48")
                         .mark("ui-config-too-long-threshold")
                     )
+                ui.label(
+                    "execution_policy lives in Advanced TOML and only feeds the plan "
+                    "display. The real consent is the New run switch (--allow-exec / "
+                    "--no-exec)."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap").mark(
+                    "ui-config-execution-note"
+                )
                 with ui.row().classes("items-center gap-6"):
                     widgets["vision_enabled"] = ui.switch(
                         "vision_enabled",
@@ -886,45 +1094,40 @@ def _settings_body(config_store: ConfigStore) -> None:
                 ).classes("text-xs text-grey-7 whitespace-pre-wrap")
                 providers_container = ui.column().classes("w-full gap-2")
             for provider in _document_providers(document):
-                _add_provider_card(providers_container, provider, provider_cards)
+                _add_provider_card(
+                    providers_container,
+                    provider,
+                    provider_cards,
+                    on_change=on_provider_change,
+                    on_edit=schedule_live_validation,
+                )
 
             with ui.card().classes("w-full"):
                 ui.label("Roles").classes("text-lg font-semibold")
                 ui.label(
                     "Pick a provider and an optional model. An empty provider leaves the role "
-                    "unassigned; the form never invents a provider."
+                    "unassigned; the form never invents a provider. Removing a provider keeps "
+                    "the existing role value and flags it until you choose another."
                 ).classes("text-xs text-grey-7 whitespace-pre-wrap")
-                roles_table = _document_table(document, "roles")
-                for role in _ROLE_NAMES:
-                    raw_role = roles_table.get(role)
-                    role_table = (
-                        cast(dict[str, Any], raw_role) if isinstance(raw_role, dict) else {}
-                    )
-                    current_provider = _document_text(role_table, "provider_id")
-                    current_model = _document_text(role_table, "model")
-                    with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                        ui.label(role).classes("w-24 font-medium")
-                        widgets[f"role_provider_{role}"] = (
-                            ui.select(
-                                _provider_options(provider_ids, current_provider),
-                                label="provider",
-                                value=current_provider or None,
-                                clearable=True,
-                                with_input=True,
-                                new_value_mode="add-unique",
-                            )
-                            .classes("min-w-48")
-                            .mark(f"ui-config-role-provider-{role}")
-                        )
-                        widgets[f"role_model_{role}"] = (
-                            ui.input("model", value=current_model)
-                            .classes("min-w-48")
-                            .mark(f"ui-config-role-model-{role}")
-                        )
+                ui.label("Required roles").classes("font-semibold").mark("ui-config-roles-required")
+                ui.label(
+                    "Every run resolves these three roles; missing or unknown assignments "
+                    "are rejected before any spend."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+                add_role_rows(_REQUIRED_ROLES)
+                ui.label("Optional roles").classes("font-semibold mt-2").mark(
+                    "ui-config-roles-optional"
+                )
+                ui.label(
+                    "These add a stage only when its flag is on; when absent, the pipeline "
+                    "degrades honestly instead of inventing a result."
+                ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+                add_role_rows(_OPTIONAL_ROLES)
 
             with ui.card().classes("w-full"):
                 ui.label("Caps").classes("text-lg font-semibold")
                 ui.label("Every cap must be a positive integer.").classes("text-xs text-grey-7")
+                ui.label(_CAPS_NOTE).classes("text-xs text-grey-7").mark("ui-config-caps-note")
                 caps_table = _document_table(document, "caps")
                 with ui.row().classes("w-full gap-3 flex-wrap"):
                     for name, default in _CAP_FIELDS:
@@ -961,13 +1164,22 @@ def _settings_body(config_store: ConfigStore) -> None:
                             .mark(f"ui-config-budget-{name}")
                         )
 
+        # Every other widget revalidates after a short debounce; provider and role
+        # comboboxes also refresh the dependent option lists and row warnings.
+        for name, widget in widgets.items():
+            if name.startswith("role_provider_"):
+                continue
+            widget.on_value_change(schedule_live_validation)
+        refresh_provider_choices()
+        run_live_validation()
+
     def collect_document() -> dict[str, Any]:
         """Build a typed document mapping from the current form widgets."""
         providers = [_read_provider_card(card) for card in provider_cards]
 
         roles: dict[str, Any] = {}
         for role in _ROLE_NAMES:
-            provider_id = _widget_text(widgets[f"role_provider_{role}"])
+            provider_id = role_provider_id(role)
             model = _widget_text(widgets[f"role_model_{role}"])
             if provider_id:
                 role_entry: dict[str, Any] = {"provider_id": provider_id}
@@ -1008,7 +1220,6 @@ def _settings_body(config_store: ConfigStore) -> None:
             "data_root": _widget_text(widgets["data_root"]) or None,
             "out_root": _widget_text(widgets["out_root"]) or None,
             "manifest_path": _widget_text(widgets["manifest_path"]) or None,
-            "execution_policy": _widget_text(widgets["execution_policy"]) or "disabled",
             "vision_enabled": _widget_bool(widgets["vision_enabled"]),
             "too_long_threshold": _threshold_value(widgets["too_long_threshold"]),
             "providers": providers,
@@ -1016,6 +1227,10 @@ def _settings_body(config_store: ConfigStore) -> None:
             "caps": caps,
             "budget": budget,
         }
+        # The form does not expose execution_policy; keep the saved value instead
+        # of resetting or dropping it when the document is exported or saved.
+        if "execution_policy" in document:
+            collected["execution_policy"] = document["execution_policy"]
         if has_resolve_enabled:
             collected["resolve_enabled"] = _widget_bool(widgets["resolve_enabled"])
         return collected
@@ -1157,6 +1372,11 @@ def _settings_body(config_store: ConfigStore) -> None:
         auto_upload=True,
     ).props("accept=.toml").classes("w-full").mark("ui-config-import")
 
+    # One recurring timer per Settings page. It lives in the stable holder and
+    # is only activated or deactivated; NiceGUI owns its element lifetime, so
+    # no handler ever deletes it.
+    with timer_holder:
+        live_timer = ui.timer(0.3, on_live_tick, active=False)
     render_form()
 
 
@@ -1164,8 +1384,16 @@ def _add_provider_card(
     container: Any,
     provider: Mapping[str, Any],
     cards: list[_ProviderCard],
+    *,
+    on_change: Callable[[], None] | None = None,
+    on_edit: Callable[[], None] | None = None,
 ) -> None:
-    """Append one editable provider card to the providers container."""
+    """Append one editable provider card to the providers container.
+
+    ``on_change`` runs when the id changes (it refreshes the role comboboxes);
+    ``on_edit`` schedules the live validation for every other field that feeds
+    the document.
+    """
     index = max((card.index for card in cards), default=-1) + 1
     provider_id = _document_text(provider, "id")
     tier = _document_text(provider, "tier") or "free"
@@ -1176,6 +1404,10 @@ def _add_provider_card(
         """Drop this card from the form without writing the file."""
         card = card_holder[0]
         cards.remove(card)
+        if on_change is not None:
+            # Refresh dependent widgets while this card's slot is still alive;
+            # the handler schedules the shared live-validation timer.
+            on_change()
         card.container.delete()
 
     with container, ui.card().classes("w-full") as card_container:
@@ -1291,6 +1523,24 @@ def _add_provider_card(
     )
     card_holder.append(card)
     cards.append(card)
+    if on_change is not None:
+        id_input.on_value_change(on_change)
+    if on_edit is not None:
+        # Every provider field feeds collect_document(); without these handlers
+        # the live panel keeps the result from when the card was empty.
+        for widget in (
+            base_url,
+            api_key_env,
+            tier_select,
+            max_context,
+            max_output_tokens,
+            supports_json,
+            supports_json_schema,
+            supports_vision,
+            supports_tools,
+            *limits.values(),
+        ):
+            widget.on_value_change(on_edit)
 
 
 def _read_provider_card(card: _ProviderCard) -> dict[str, Any]:
@@ -1357,7 +1607,9 @@ def _header() -> None:
         "items-center justify-between bg-primary text-white px-4"
     ):
         with ui.row().classes("items-center gap-4"):
-            ui.label("AIvony").classes("text-xl font-bold")
+            ui.link("AIvony", "/").classes("text-xl font-bold text-white no-underline").mark(
+                "ui-home-link"
+            )
             ui.label("local review console").classes("text-sm opacity-80")
         with ui.row().classes("items-center gap-4"):
             ui.link("Runs", "/").classes("text-white no-underline")
@@ -1585,6 +1837,10 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
             ui.label(paper.error).classes(
                 "text-negative whitespace-pre-wrap aivony-selectable aivony-wrap"
             )
+        if paper.sections_not_assessed:
+            ui.label("Sections not assessed: " + ", ".join(paper.sections_not_assessed)).classes(
+                "text-xs text-orange-8 whitespace-pre-wrap aivony-wrap"
+            ).mark(f"ui-paper-sections-{paper.paper_id}")
         with ui.row().classes("items-center gap-4 flex-wrap"):
             if paper.markdown.available:
                 ui.button(
@@ -1847,12 +2103,51 @@ def _format_error(error: ErrorView) -> str:
     return "\n".join(lines)
 
 
+_VISION_WARNING = (
+    "Vision is enabled but no vision role/provider is configured; "
+    "configure it in Settings or disable vision."
+)
+
+
+def _vision_warning_text(config_store: ConfigStore | None) -> str:
+    """Describe why the saved configuration cannot serve vision, if it cannot.
+
+    The switch is never blocked: this only surfaces the saved document, and the
+    real ``ReviewService`` preflight keeps the final decision. Without a store
+    the page cannot read the document, so it says so instead of guessing.
+    """
+    if config_store is None:
+        return (
+            "Vision is enabled; cannot verify vision configuration without a "
+            "settings backend. The preflight will decide."
+        )
+    try:
+        document = config_store.load_document()
+    except Exception as error:  # noqa: BLE001 - the label reports the problem
+        problem = ErrorView.from_exception(error).problem
+        return f"{_VISION_WARNING} (cannot read the saved configuration: {problem})"
+    problem = vision_configuration_problem(document)
+    if problem is None:
+        return ""
+    return f"{_VISION_WARNING} ({problem})"
+
+
 def _optional_text(value: str | None) -> str | None:
     """Trim a form field and turn an empty value into ``None``."""
     if value is None:
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def _ui_too_long_policy(value: object) -> str:
+    """Map the New run select to a non-interactive service policy.
+
+    ``ask`` is never offered or forwarded from the browser: the service would
+    read stdin and the page would look stuck. Any unknown value falls back to
+    the safe default instead of being passed through.
+    """
+    return "summarize" if value == "summarize" else "stop"
 
 
 __all__ = ["build_pages"]

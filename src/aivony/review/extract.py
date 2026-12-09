@@ -1,8 +1,10 @@
 """Deterministic claim extraction with exact-substring verification.
 
 The extractor model may only quote text that already exists in a visible span.
-Anything that looks like a paraphrase is dropped, then the 5-12 claim band,
-the 5-8 main-claim band, and the single central claim are enforced in code.
+Anything that looks like a paraphrase is dropped, then the configured claim cap
+(up to 12), the 8 main-claim band, the single central claim, and the presence of
+at least one claim are enforced in code. A verified claim that the model did not
+mark as main is never invented or discarded: the first one is promoted.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from aivony.llm import LLMClient, LLMError, LLMResponse
 from aivony.parse import ParsedDocument
 from aivony.types import (
+    Caps,
     Claim,
     LocatorKind,
     QuantitativeClaim,
@@ -26,9 +29,9 @@ from aivony.types import (
 
 from .prompt import PolicyModule, build_extraction_request
 
-MIN_CLAIMS: Final[int] = 5
+MIN_CLAIMS: Final[int] = 1
 MAX_CLAIMS: Final[int] = 12
-MIN_MAIN_CLAIMS: Final[int] = 5
+MIN_MAIN_CLAIMS: Final[int] = 1
 MAX_MAIN_CLAIMS: Final[int] = 8
 _MAX_CANDIDATE_SPANS: Final[int] = 8
 
@@ -85,13 +88,21 @@ def extract_claims(
     visible_spans: list[Span],
     llm: LLMClient,
     policy: PolicyModule,
+    caps: Caps | None = None,
 ) -> list[Claim]:
     """Extract verified claims from the abstract and results of one paper.
 
+    ``caps.claims_per_paper`` bounds how many verified claims are accepted,
+    never above the extractor's own ``MAX_CLAIMS`` ceiling. Any positive number
+    of claims is valid: when the model marks none as main, the first accepted
+    claim is promoted to main and central instead of failing the paper. Zero
+    verified claims fail with ``no_main_claims``; none is ever invented.
+
     Raises:
-        ClaimExtractionError: when the response is invalid or no main claim
-            survives, so the paper is marked failed.
+        ClaimExtractionError: when the response is invalid or no claim survives
+            exact verification, so the paper is marked failed.
     """
+    max_claims, max_main_claims = _claim_limits(caps)
     candidates = _candidate_spans(visible_spans)
     request = build_extraction_request(parsed, candidates, policy, EXTRACTION_SCHEMA)
     try:
@@ -105,6 +116,8 @@ def extract_claims(
     seen: set[tuple[str, str]] = set()
     seen_texts: set[str] = set()
     for item in payload.claims:
+        if len(accepted) >= max_claims:
+            break
         span = spans_by_id.get(item.span_id)
         if span is None or not span.visible or not _is_verbatim(item.text, span):
             continue
@@ -122,26 +135,19 @@ def extract_claims(
                 quantitative=item.quantitative,
             )
         )
-        if len(accepted) == MAX_CLAIMS:
-            break
 
     if len(accepted) < MIN_CLAIMS:
         raise ClaimExtractionError(
-            "too_few_claims",
-            f"only {len(accepted)} claims survived exact verification; "
-            f"at least {MIN_CLAIMS} are required",
+            "no_main_claims",
+            "no claim survived exact verification; at least one is required",
         )
 
     main_indices = [index for index, claim in enumerate(accepted) if claim.is_main]
-    main_indices = main_indices[:MAX_MAIN_CLAIMS]
-    if not main_indices:
-        raise ClaimExtractionError("no_main_claims", "the extractor returned no main claim")
+    main_indices = main_indices[:max_main_claims]
     if len(main_indices) < MIN_MAIN_CLAIMS:
-        raise ClaimExtractionError(
-            "too_few_claims",
-            f"only {len(main_indices)} main claims survived; "
-            f"at least {MIN_MAIN_CLAIMS} are required",
-        )
+        # Deterministic promotion: a paper with verified claims always has a
+        # main claim, so the first accepted claim becomes main and central.
+        main_indices = [0]
 
     central_index = _central_index(accepted, main_indices, visible_spans)
 
@@ -163,6 +169,17 @@ def extract_claims(
             )
         )
     return claims
+
+
+def _claim_limits(caps: Caps | None) -> tuple[int, int]:
+    """Resolve the accepted-claim and main-claim limits from the run caps.
+
+    A non-positive cap is a configuration error; it still accepts no claim, so
+    the paper fails honestly with ``no_main_claims`` instead of inventing one.
+    """
+    effective = caps or Caps()
+    max_claims = min(max(effective.claims_per_paper, 0), MAX_CLAIMS)
+    return max_claims, min(MAX_MAIN_CLAIMS, max_claims)
 
 
 def _candidate_spans(visible_spans: list[Span]) -> list[Span]:

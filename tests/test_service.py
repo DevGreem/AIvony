@@ -19,7 +19,7 @@ from aivony.inspect import InspectorOutcome
 from aivony.llm import LLMClient, LLMError
 from aivony.parse import ParsedDocument, parse_folder
 from aivony.policy import POLICY_VERSION
-from aivony.review import failure_dossier
+from aivony.review import PolicyModule, failure_dossier
 from aivony.service import (
     PreflightError,
     ReviewService,
@@ -33,6 +33,7 @@ from aivony.service.review_service import (
 from aivony.store import Database, Repository, RunPaths
 from aivony.types import (
     AppConfig,
+    Caps,
     CheckStatus,
     DerivedValue,
     ExecutionRecord,
@@ -248,8 +249,10 @@ def _patch_span_texts(monkeypatch: pytest.MonkeyPatch, texts: dict[str, str]) ->
         files: list[FileRecord],
         paper_id: str,
         folder: Path | str | None = None,
+        *,
+        caps: Caps | None = None,
     ) -> ParsedDocument:
-        parsed = parse_folder(files, paper_id, folder)
+        parsed = parse_folder(files, paper_id, folder, caps=caps)
         spans = [
             span if span.span_id not in texts else _with_span_text(span, texts[span.span_id])
             for span in parsed.spans
@@ -501,6 +504,88 @@ def test_republish_without_executions_drops_the_previous_artifact(tmp_path: Path
     assert not artifact.exists()
     assert Path(published["json"]).is_file()
     assert Path(published["markdown"]).is_file()
+
+
+def test_service_passes_the_configured_caps_to_parse_and_extract(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caps = Caps(claims_per_paper=6, preview_rows=4, preview_chars=1500)
+    seen_parse: list[Caps | None] = []
+    seen_extract: list[Caps | None] = []
+
+    def patched_parse(
+        files: list[FileRecord],
+        paper_id: str,
+        folder: Path | str | None = None,
+        *,
+        caps: Caps | None = None,
+    ) -> ParsedDocument:
+        seen_parse.append(caps)
+        return parse_folder(files, paper_id, folder, caps=caps)
+
+    original_extract = review_service_module.extract_claims
+
+    def patched_extract(
+        parsed: ParsedDocument,
+        visible_spans: list[Span],
+        llm: LLMClient,
+        policy: PolicyModule,
+        extract_caps: Caps | None = None,
+    ):
+        seen_extract.append(extract_caps)
+        return original_extract(parsed, visible_spans, llm, policy, extract_caps)
+
+    monkeypatch.setattr(review_service_module, "parse_folder", patched_parse)
+    monkeypatch.setattr(review_service_module, "extract_claims", patched_extract)
+    config = _config(tmp_path).model_copy(update={"caps": caps})
+
+    result = ReviewService(config, out=tmp_path / "run", llm=fixture_llm).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert seen_parse == [caps]
+    assert seen_extract == [caps]
+
+
+def test_service_uses_the_reviewer_as_the_tool_model(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=True,
+            )
+        ],
+        roles={
+            Role.REVIEWER: RoleConfig(provider_id="local", model="test-model"),
+        },
+        caps=Caps(reviewer_tool_calls=3),
+    )
+    captured: dict[str, object] = {}
+
+    def fake_inspector(*_args: object, **kwargs: object) -> InspectorOutcome:
+        captured.update(kwargs)
+        return InspectorOutcome(reason="completed")
+
+    monkeypatch.setattr(review_service_module, "run_inspector", fake_inspector)
+
+    result = ReviewService(
+        config,
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert captured["role"] is Role.REVIEWER
+    assert captured["max_calls"] == 3
 
 
 def test_service_no_exec_records_refusal(
