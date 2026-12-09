@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from aivony.render import check_run_log_schema, write_run_log_schema
 from aivony.types.schema import check_schema, dossier_json_schema, write_schema
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "schemas" / "dossier.schema.json"
+RUN_LOG_SCHEMA_PATH = Path(__file__).resolve().parents[1] / "schemas" / "run_log.schema.json"
 
 
 def test_committed_schema_matches_generated_bytes(tmp_path: Path) -> None:
@@ -37,3 +39,28 @@ def test_schema_documents_both_records_and_policy_version() -> None:
     assert "CollectionSummaryRecord" in text
     assert "policy_version" in text
     assert '"schema_version"' in text
+
+
+def test_committed_run_log_schema_matches_generated_bytes(tmp_path: Path) -> None:
+    generated = tmp_path / "run_log.schema.json"
+    write_run_log_schema(generated)
+    assert generated.read_bytes() == RUN_LOG_SCHEMA_PATH.read_bytes()
+
+
+def test_run_log_schema_check_detects_drift(tmp_path: Path) -> None:
+    path = tmp_path / "run_log.schema.json"
+    write_run_log_schema(path)
+    assert check_run_log_schema(path) is True
+
+    path.write_text("{}\n", encoding="utf-8")
+    assert check_run_log_schema(path) is False
+    assert check_run_log_schema(tmp_path / "missing.json") is False
+
+
+def test_run_log_schema_documents_calls_papers_and_totals() -> None:
+    schema = RUN_LOG_SCHEMA_PATH.read_text(encoding="utf-8")
+    for definition in ("RunLog", "RunLogCall", "RunLogPaper", "RunLogTotals"):
+        assert definition in schema
+    for field in ("prompt_hash", "latency_ms", "cost_free_usd", "cost_paid_usd"):
+        assert field in schema
+    assert "api_key" not in schema

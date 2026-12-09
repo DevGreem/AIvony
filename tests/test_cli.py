@@ -238,6 +238,10 @@ def test_review_json_publishes_dossiers(
     assert payload["exit_code"] == 0
     assert payload["papers"][0]["status"] == "ok"
     assert Path(payload["papers"][0]["dossier_paths"]["json"]).is_file()
+    artifacts = payload["artifacts"]
+    assert set(artifacts) == {"index", "collection_summary", "run_log"}
+    for artifact_path in artifacts.values():
+        assert Path(artifact_path).is_file()
     assert "reviewing" in result.stderr
 
 
@@ -313,6 +317,7 @@ def test_review_json_reports_a_failed_paper(
     assert payload["exit_code"] == 3
     assert payload["papers"][0]["status"] == "failed"
     assert payload["errors"] == ["mini_paper: model_unavailable"]
+    assert set(payload["artifacts"]) == {"index", "collection_summary", "run_log"}
 
 
 def test_review_json_reports_a_validation_failure(
@@ -396,3 +401,23 @@ def test_review_json_refuses_a_non_empty_out(
     assert payload["ok"] is False
     assert payload["error"]["exit_code"] == 2
     assert "--allow-in-repo" in payload["error"]["fix"] or "empty" in payload["error"]["fix"]
+
+
+def test_review_text_names_the_collection_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out)])
+
+    assert result.exit_code == 0
+    assert f"index: {out / 'index.md'}" in result.stdout
+    assert f"collection summary: {out / 'collection_summary.md'}" in result.stdout
+    assert f"run log: {out / 'run_log.json'}" in result.stdout
+    assert (out / "index.md").is_file()
+    assert (out / "collection_summary.md").is_file()
+    assert (out / "run_log.json").is_file()

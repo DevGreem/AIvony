@@ -4,7 +4,8 @@
 exact paper, page, table, file, and line behind it.
 
 > Status: core review slice (M0–M1). The offline mock path needs no provider
-> key. Only the mock dossier is committed as an expected artifact.
+> key. The mock dossier, paper index, collection summary, and run log are
+> committed as expected artifacts.
 
 ## Install
 
@@ -46,6 +47,8 @@ uv run aivony review examples/mini_paper --mock
   model; otherwise the report names the unpriced roles and marks cost
   unavailable.
 - `review` publishes one dossier pair per paper under `<out_root>/<paper_id>/`.
+  After the paper loop it also writes `index.md`, `collection_summary.md`, and
+  `run_log.json` at the run root, including for partial runs.
   `--out` is optional: without it the run directory is
   `<out_root>/<folder>-<YYYYmmdd-HHMMSS>-<hex>` (for example
   `~/.aivony/out/mini_paper-20261208-153012-a1b2/`). `out_root` comes from the
@@ -61,7 +64,11 @@ uv run aivony review examples/mini_paper --mock
 The committed result of the mock run is
 [`examples/expected_out/mini_paper/dossier.md`](examples/expected_out/mini_paper/dossier.md)
 and its canonical
-[`dossier.json`](examples/expected_out/mini_paper/dossier.json). The mock
+[`dossier.json`](examples/expected_out/mini_paper/dossier.json), together with
+the run-level
+[`index.md`](examples/expected_out/index.md),
+[`collection_summary.md`](examples/expected_out/collection_summary.md), and
+[`run_log.json`](examples/expected_out/run_log.json). The mock
 responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
 can point `--mock` at another recording.
 
@@ -89,7 +96,7 @@ the raw `dossier.json` is collapsible and read-only. The UI calls
 `ReviewService` only; it never reads the SQLite store or imports the pipeline.
 
 Features the UI does not read yet are shown as “not available” instead of a
-fabricated value: collection index and summary, `run_log.json`, checks,
+fabricated value: the collection index and summary, `run_log.json`, checks,
 per-run cost, and vision. Per-paper progress is coarse by design: the result
 appears when `start()` returns. A separate index/failure/settings screen is
 deferred.
@@ -243,8 +250,8 @@ as current.
 Paper records store the sum of `cost_paid_usd` in `papers.cost_usd`. If one call
 in the paper is unpriced, the paper total is `null` (partial) instead of a
 misleading sum; the per-call rows keep the known free and paid values. The run
-database is the machine-readable surface; the index and run log build on the
-same rows in a later change.
+database is the machine-readable surface; `index.md` and `run_log.json` are
+projections of the same rows.
 
 To price a different model, add a row with its public per-million prices, source
 URL, and retrieval date, then point the role at that model. The example
@@ -281,6 +288,9 @@ Names only; see [`.env.example`](.env.example).
     dossier.md
     dossier.json                          # canonical artifact
     validation.json                       # only when the linter rejects the dossier
+  index.md                                # one row per input paper
+  collection_summary.md                   # conflicts, shared data, further evidence
+  run_log.json                            # store projection of models, tokens, cost
   debug.json                              # only with --debug; indented for reading
   debug.jsonl                             # only with --debug; one event per line
 ```
@@ -293,6 +303,38 @@ verdicts while the other papers are still published. The linter validates the
 raw record with placeholders intact before publication; repair only expands
 those placeholders for the published JSON and Markdown. A rejected dossier is
 replaced by that failed record plus `validation.json`.
+
+### Collection artifacts
+
+The three run-level artifacts are written after every per-paper publication
+pass, including partial runs:
+
+- `index.md` lists **every** input paper, including failed and not-reviewed
+  ones. Each row has the paper ID, title when known, status, failure reason,
+  recommendation and confidence, the three verdict counts, execution status,
+  excluded-file count, validation status, elapsed time, and cost. A value the
+  run did not measure says `unavailable`; it is never shown as a measured zero.
+- `collection_summary.md` covers cross-paper conflicts, shared data inputs, and
+  further evidence needed. Conflicts and shared data are derived from the stored
+  dossiers, input hashes, and the manifest, not from free model prose. Every
+  assertion names its papers, claims, and locators, or is explicitly marked as
+  inference with a reason. Fewer than two successful dossiers makes the summary
+  `not_assessed`; it never invents cross-paper findings.
+- `run_log.json` is generated from SQLite (`runs`, `papers`, and `model_calls`).
+  It carries the schema, pipeline, policy, and prompt versions; provider and
+  role assignments; one record per model attempt with role, provider, configured
+  and returned model, prompt hash, token categories, finish reason, failure
+  class, latency, retry count, and free/paid cost; one record per paper; and the
+  run totals. It contains no API key and no prompt text.
+
+The collection summary makes at most one optional `summarizer` call per run.
+If the role is not configured, does not resolve, or the call fails, the
+service publishes deterministic prose and records
+`summary.summarizer.status = "deterministic_fallback"` with the reason in
+`run_log.json` and in the summary header. The run does not fail because the
+summarizer is unavailable. The run-log schema is committed at
+[`schemas/run_log.schema.json`](schemas/run_log.schema.json) and checked for
+drift.
 
 ### Debug
 
@@ -416,7 +458,9 @@ uv run aivony review examples/mini_paper --mock --no-checks
   screen is not implemented yet.
 - No inspector/resolver loop and no vision: figures are cited by caption only;
   figure-body claims become `Cannot be assessed` with `vision_disabled`.
-- No collection summary, index, or run log artifact.
+- The collection summary is `not_assessed` when fewer than two papers produce a
+  dossier. The `summarizer` role is optional; without it the summary uses
+  deterministic prose and the run continues.
 - Data and code execution is disabled (`execution_policy = "disabled"`).
   Deterministic checks run on visible CSV/workbook data without executing
   anything; a claim that can only be checked by running a script records

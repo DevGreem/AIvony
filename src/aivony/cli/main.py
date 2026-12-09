@@ -221,6 +221,14 @@ def review_command(
             validation_path = paper.dossier_paths.get("validation")
             if paper.validation_status == "validation_failed" and validation_path is not None:
                 typer.echo(f"  validation: {validation_path}")
+        for label, key in (
+            ("index", "index"),
+            ("collection summary", "collection_summary"),
+            ("run log", "run_log"),
+        ):
+            artifact_path = result.artifacts.get(key)
+            if artifact_path is not None:
+                typer.echo(f"{label}: {artifact_path}")
         typer.echo(f"exit code: {result.exit_code}")
     if debug:
         out_dir = Path(result.out_dir)
@@ -363,6 +371,7 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
         "exit_code": result.exit_code,
+        "artifacts": result.artifacts,
         "papers": [
             {
                 "paper_id": paper.paper_id,

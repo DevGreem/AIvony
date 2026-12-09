@@ -3,8 +3,8 @@
 One run resolves the output and data roots, takes the run lock, writes the
 provenance manifest, and then reviews every paper independently. A paper that
 fails the pipeline or the linter becomes a failed system record while the other
-papers are still published. The service never produces an index, a collection
-summary, or a run log.
+papers are still published. After the per-paper pass the service publishes the
+paper index and the run log, then the collection summary.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import secrets
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -20,10 +20,11 @@ from typing import Any, cast
 import aivony.policy as policy_module
 from aivony import __version__
 from aivony.classify import PageManifests, classify_pages
-from aivony.ingest import PaperFolder, ingest_files, persist_visible
+from aivony.ingest import FileManifest, PaperFolder, ingest_files, persist_visible
 from aivony.inspect import apply_checks, not_run_checks, run_checks
 from aivony.llm import (
     LLMClient,
+    LLMError,
     ProviderConfigError,
     ProviderKeyError,
     load_mock_responses,
@@ -33,7 +34,16 @@ from aivony.llm import (
 )
 from aivony.parse import ParsedDocument, parse_folder
 from aivony.policy import POLICY_VERSION
-from aivony.render import PlaceholderResolver, dossier_json, render_dossier
+from aivony.render import (
+    IndexEntry,
+    PlaceholderResolver,
+    build_run_log,
+    dossier_json,
+    render_collection_summary,
+    render_dossier,
+    render_index,
+    run_log_json,
+)
 from aivony.review import (
     PROMPT_VERSION,
     classify_types,
@@ -41,6 +51,17 @@ from aivony.review import (
     failure_dossier,
     review_paper,
     synthesize,
+)
+from aivony.review.summary import (
+    SummaryBuild,
+    SummaryResponseError,
+    apply_summary_response,
+    build_summary_request,
+    derive_collection_summary,
+    deterministic_summary,
+    failed_summary,
+    model_summary,
+    not_assessed_summary,
 )
 from aivony.store import (
     Database,
@@ -63,20 +84,29 @@ from aivony.types import (
     DossierRecord,
     EvidenceCandidate,
     ExcludedFile,
+    FigureCaption,
     LLMCall,
+    Locator,
     PageQuality,
+    PageSpan,
     PaperRecord,
     PaperStatus,
+    Role,
+    RunLogSummarizer,
+    RunLogSummary,
     RunManifest,
     RunStatus,
+    SectionSpan,
     Span,
+    locator_stable_str,
 )
 from aivony.validate import lint, repair
+from aivony.validate.rules import validate_collection_summary
 
 from .config import config_hash
 from .debug_log import DebugLog
 from .errors import PreflightError
-from .preflight import REQUIRED_ROLES, mock_responses_path
+from .preflight import REQUIRED_ROLES, mock_responses_path, summarizer_configured
 
 _EXECUTION_CONSENT = "disabled"
 _TOO_LONG_POLICY = "stop"
@@ -111,6 +141,7 @@ class RunResult:
     exit_code: int
     errors: list[str]
     checks_enabled: bool = True
+    artifacts: dict[str, str] = field(default_factory=dict[str, str])
 
 
 class _CallRecorder:
@@ -136,6 +167,10 @@ class _CallRecorder:
     def begin_paper(self, paper_id: str) -> None:
         """Attribute calls emitted until the next paper to ``paper_id``."""
         self._paper_id = paper_id
+
+    def begin_run_scope(self) -> None:
+        """Clear per-paper attribution before a run-level call such as the summary."""
+        self._paper_id = None
 
     def __call__(self, call: LLMCall) -> None:
         """Store one attempt with resolved identifiers and log it when enabled."""
@@ -248,9 +283,10 @@ class ReviewService:
             )
             recorder = _CallRecorder(repository, paths.run_id, debug_log)
             client = self._client(recorder)
+            dossiers: list[DossierRecord] = []
             for paper in ingested.papers:
                 recorder.begin_paper(paper.paper_id)
-                result, error = self._review_paper(
+                result, error, dossier = self._review_paper(
                     repository,
                     paths,
                     manifest,
@@ -260,6 +296,7 @@ class ReviewService:
                     debug_log,
                 )
                 results.append(result)
+                dossiers.append(dossier)
                 if error is not None:
                     errors.append(error)
 
@@ -270,6 +307,16 @@ class ReviewService:
                 paths.run_id,
                 "run_finished",
                 {"status": status.value, "exit_code": exit_code},
+            )
+            recorder.begin_run_scope()
+            artifacts = self._publish_collection_artifacts(
+                repository,
+                paths,
+                manifest,
+                ingested,
+                dossiers,
+                client,
+                errors,
             )
         finally:
             db.close()
@@ -284,6 +331,7 @@ class ReviewService:
             exit_code=exit_code,
             errors=errors,
             checks_enabled=self._checks_enabled,
+            artifacts=artifacts,
         )
 
     def resolve_out(self, folder: str | Path) -> Path:
@@ -389,8 +437,13 @@ class ReviewService:
         paper: PaperFolder,
         ingest_warnings: list[str],
         debug_log: DebugLog | None = None,
-    ) -> tuple[PaperResult, str | None]:
+    ) -> tuple[PaperResult, str | None, DossierRecord]:
         """Run one paper end to end, publishing either a dossier or a failure.
+
+        Returns the paper result, an optional run error string, and the record
+        that was published. The record is the successful dossier or the failed
+        system record, and it feeds the collection summary without re-reading
+        the published JSON.
 
         Nothing derived from the review reaches the database until the raw
         record passes lint: candidates, derived values, claims, and verdicts
@@ -611,6 +664,7 @@ class ReviewService:
                     error=reason,
                 ),
                 f"{paper.paper_id}: {reason}",
+                failed,
             )
 
         if report.ok:
@@ -654,6 +708,7 @@ class ReviewService:
                     dossier_paths=published,
                 ),
                 None,
+                dossier,
             )
 
         failed = failure_dossier(
@@ -693,6 +748,165 @@ class ReviewService:
                 error=_VALIDATION_FAILED,
             ),
             f"{paper.paper_id}: {_VALIDATION_FAILED}",
+            failed,
+        )
+
+    def _publish_collection_artifacts(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        manifest: RunManifest,
+        ingested: FileManifest,
+        dossiers: list[DossierRecord],
+        client: LLMClient,
+        errors: list[str],
+    ) -> dict[str, str]:
+        """Publish the index and run log first, then the collection summary.
+
+        Each artifact is written under the run staging directory and moved into
+        place with one atomic replace. A failure to render one artifact is
+        recorded in the run errors and does not discard the others or change
+        the per-paper exit code.
+        """
+        artifacts: dict[str, str] = {}
+        try:
+            summary = self._collection_summary(
+                repository,
+                paths,
+                manifest,
+                ingested,
+                dossiers,
+                client,
+                errors,
+            )
+        except Exception as error:  # noqa: BLE001 - the run keeps its paper results
+            errors.append(f"collection_summary: {type(error).__name__}: {error}")
+            summary = failed_summary("summary_build_failed", summarizer_reason=type(error).__name__)
+
+        try:
+            entries = _index_entries(repository, paths, ingested)
+            index_content = render_index(entries, paths.run_id)
+            artifacts["index"] = str(_publish_text(paths, "index.md", index_content))
+        except Exception as error:  # noqa: BLE001 - artifacts must not hide paper results
+            errors.append(f"index: {type(error).__name__}: {error}")
+
+        try:
+            run_log = build_run_log(
+                repository,
+                paths.run_id,
+                summary=RunLogSummary(
+                    status=summary.status,
+                    reason=summary.reason,
+                    summarizer=RunLogSummarizer(
+                        status=summary.summarizer_status,
+                        reason=summary.summarizer_reason,
+                    ),
+                ),
+            )
+            artifacts["run_log"] = str(_publish_text(paths, "run_log.json", run_log_json(run_log)))
+        except Exception as error:  # noqa: BLE001 - the summary can still be published
+            errors.append(f"run_log: {type(error).__name__}: {error}")
+
+        try:
+            summary_content = render_collection_summary(
+                summary.record,
+                run_id=paths.run_id,
+                status=summary.status,
+                reason=summary.reason,
+                assessed_papers=summary.assessed_papers,
+                summarizer_status=summary.summarizer_status,
+                summarizer_reason=summary.summarizer_reason,
+                synthesis=summary.synthesis,
+            )
+        except Exception as error:  # noqa: BLE001 - publish a minimal failed record instead
+            errors.append(f"collection_summary render: {type(error).__name__}: {error}")
+            summary_content = _minimal_summary(paths.run_id, summary)
+        try:
+            artifacts["collection_summary"] = str(
+                _publish_text(paths, "collection_summary.md", summary_content)
+            )
+        except Exception as error:  # noqa: BLE001 - never invent a summary
+            errors.append(f"collection_summary: {type(error).__name__}: {error}")
+
+        return artifacts
+
+    def _collection_summary(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        manifest: RunManifest,
+        ingested: FileManifest,
+        dossiers: list[DossierRecord],
+        client: LLMClient,
+        errors: list[str],
+    ) -> SummaryBuild:
+        """Build, optionally summarize, and validate the collection record."""
+        successful = [dossier for dossier in dossiers if dossier.status is PaperStatus.OK]
+        try:
+            derivation = derive_collection_summary(successful, ingested.papers, manifest)
+        except Exception as error:  # noqa: BLE001 - publish a failed record instead
+            errors.append(f"collection_summary derivation: {type(error).__name__}: {error}")
+            return failed_summary("derivation_failed", summarizer_reason=type(error).__name__)
+        if len(successful) < 2:
+            return not_assessed_summary(len(successful))
+
+        resolver = _CollectionResolver(
+            repository,
+            paths.run_id,
+            [paper.paper_id for paper in ingested.papers],
+        )
+
+        def fallback(reason: str) -> SummaryBuild:
+            """Validate and return the deterministic record, or a failed record."""
+            try:
+                report = validate_collection_summary(derivation.record, resolver)
+            except Exception as error:  # noqa: BLE001 - validation must not crash the run
+                errors.append(f"collection_summary validation: {type(error).__name__}: {error}")
+                return failed_summary(
+                    "deterministic_summary_invalid",
+                    summarizer_reason=type(error).__name__,
+                )
+            if not report.ok:
+                errors.append("collection_summary: deterministic summary failed validation")
+                return failed_summary(
+                    "deterministic_summary_invalid",
+                    summarizer_reason=reason,
+                )
+            return deterministic_summary(
+                derivation,
+                reason,
+                assessed_papers=len(successful),
+            )
+
+        if not summarizer_configured(self._config):
+            return fallback("role_not_configured")
+
+        try:
+            response = client.complete(
+                Role.SUMMARIZER,
+                build_summary_request(derivation.record, successful, run_id=paths.run_id),
+            )
+        except (LLMError, ProviderKeyError, ProviderConfigError) as error:
+            return fallback(_summarizer_failure_reason(error))
+        except Exception as error:  # noqa: BLE001 - the run must not fail for the summarizer
+            return fallback(type(error).__name__)
+
+        try:
+            candidate, synthesis = apply_summary_response(derivation.record, response)
+        except SummaryResponseError as error:
+            return fallback(error.reason)
+        try:
+            report = validate_collection_summary(candidate, resolver)
+        except Exception as error:  # noqa: BLE001 - model prose is never trusted blindly
+            errors.append(f"collection_summary validation: {type(error).__name__}: {error}")
+            return fallback("invalid_summary")
+        if not report.ok:
+            errors.append("collection_summary: model summary failed validation")
+            return fallback("invalid_summary")
+        return model_summary(
+            candidate,
+            assessed_papers=len(successful),
+            synthesis=synthesis,
         )
 
     def _checks(
@@ -791,6 +1005,227 @@ class _RunResolver:
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         """Return the stored parse quality for one paper."""
         return self._repository.get_parse_quality(run_id, paper_id)
+
+
+class _CollectionResolver:
+    """Cross-paper resolver for collection-summary validation.
+
+    Every lookup names the paper that owns the claim or span. This is the
+    difference from ``_RunResolver``: span and claim IDs restart per paper, so a
+    summary citation must be checked against the paper it names.
+    """
+
+    def __init__(
+        self,
+        repository: Repository,
+        run_id: str,
+        paper_ids: list[str],
+    ) -> None:
+        self._repository: Repository = repository
+        self._run_id: str = run_id
+        self._paper_ids: frozenset[str] = frozenset(paper_ids)
+
+    def has_paper(self, paper_id: str) -> bool:
+        """Whether the run ingested ``paper_id``."""
+        return paper_id in self._paper_ids
+
+    def get_claim(self, paper_id: str, claim_id: str) -> Claim | None:
+        """Return one stored claim of ``paper_id``, if present."""
+        for claim in self._repository.get_claims(self._run_id, paper_id):
+            if claim.id == claim_id:
+                return claim
+        return None
+
+    def resolve_locator(self, paper_id: str, locator: Locator) -> Span | None:
+        """Return a stored span of ``paper_id`` that contains ``locator``."""
+        for span in self._repository.get_spans(
+            self._run_id,
+            paper_id,
+            visible_only=False,
+        ):
+            try:
+                stored = span.to_locator()
+            except ValueError:
+                continue
+            if _locator_matches(locator, stored):
+                return span
+        return None
+
+    def is_quarantined(
+        self,
+        paper_id: str,
+        *,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+    ) -> bool:
+        """Whether a span, file, or file page of ``paper_id`` is quarantined."""
+        return self._repository.is_quarantined(
+            span_id=span_id,
+            file=file,
+            page=page,
+            paper_id=paper_id,
+        )
+
+
+def _locator_matches(reference: Locator, stored: Locator) -> bool:
+    """Whether a citation points at or inside a stored span locator."""
+    if locator_stable_str(reference) == locator_stable_str(stored):
+        return True
+    if isinstance(reference, PageSpan) and isinstance(stored, PageSpan):
+        return (
+            reference.file == stored.file
+            and reference.page == stored.page
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    if isinstance(reference, SectionSpan) and isinstance(stored, SectionSpan):
+        return (
+            reference.file == stored.file
+            and reference.section == stored.section
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    if isinstance(reference, FigureCaption) and isinstance(stored, FigureCaption):
+        return (
+            reference.file == stored.file
+            and reference.page == stored.page
+            and reference.figure_id == stored.figure_id
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    return False
+
+
+def _publish_text(paths: RunPaths, name: str, content: str) -> Path:
+    """Stage one run-level artifact and move it into place atomically."""
+    staged = paths.staging_dir / name
+    _ = staged.write_text(content, encoding="utf-8", newline="\n")
+    target = paths.out_dir / name
+    os.replace(staged, target)
+    return target
+
+
+def _minimal_summary(run_id: str, summary: SummaryBuild) -> str:
+    """Render a last-resort failed summary when the normal renderer cannot run."""
+    reason = summary.reason or "summary_not_produced"
+    lines = [
+        f"# Collection summary: {' '.join(run_id.split())}",
+        "",
+        "- **Status:** failed",
+        f"- **Reason:** {' '.join(reason.split())}",
+        f"- **Summarizer:** {' '.join(summary.summarizer_status.split())}",
+        "",
+        (
+            "No cross-paper finding is reported because the collection summary could "
+            "not be produced."
+        ),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _index_entries(
+    repository: Repository,
+    paths: RunPaths,
+    ingested: FileManifest,
+) -> list[IndexEntry]:
+    """Build one index row for every ingested paper, including unreviewed ones."""
+    entries: list[IndexEntry] = []
+    for paper in ingested.papers:
+        record = repository.get_paper(paths.run_id, paper.paper_id)
+        dossier = _load_dossier(paths.out_dir / paper.paper_id / "dossier.json")
+        entries.append(_index_entry(paper.paper_id, record, dossier))
+    return entries
+
+
+def _index_entry(
+    paper_id: str,
+    record: PaperRecord | None,
+    dossier: DossierRecord | None,
+) -> IndexEntry:
+    """Project one stored paper and its published dossier into an index row."""
+    if record is None:
+        return IndexEntry(
+            paper_id=paper_id,
+            title=None,
+            status="not_reviewed",
+            reason=None,
+            recommendation=None,
+            recommendation_confidence=None,
+            verified=None,
+            contradicted=None,
+            cannot_assess=None,
+            execution_status=None,
+            excluded=None,
+            validation_status=None,
+            elapsed_ms=None,
+            cost_usd=None,
+        )
+    counts = _verdict_counts(dossier)
+    recommendation = dossier.recommendation if dossier is not None else None
+    execution = dossier.data_code_check.execution_status.value if dossier is not None else None
+    return IndexEntry(
+        paper_id=paper_id,
+        title=record.title if record.title is not None else (dossier.title if dossier else None),
+        status=record.status.value,
+        reason=record.failure_reason,
+        recommendation=recommendation.decision.value if recommendation is not None else None,
+        recommendation_confidence=(
+            recommendation.confidence.value if recommendation is not None else None
+        ),
+        verified=counts[0],
+        contradicted=counts[1],
+        cannot_assess=counts[2],
+        execution_status=execution,
+        excluded=len(dossier.excluded_files) if dossier is not None else None,
+        validation_status=record.validation_status,
+        elapsed_ms=_elapsed_ms(record.started_at, record.ended_at),
+        cost_usd=record.cost_usd,
+    )
+
+
+def _load_dossier(path: Path) -> DossierRecord | None:
+    """Load a published dossier, tolerating a missing or malformed file."""
+    try:
+        return DossierRecord.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _verdict_counts(dossier: DossierRecord | None) -> tuple[int, int, int]:
+    """Return Verified, Contradicted, and Cannot-be-assessed counts."""
+    if dossier is None:
+        return (0, 0, 0)
+    values = [entry.verdict.value.value for entry in dossier.evidence_check]
+    return (
+        values.count("Verified"),
+        values.count("Contradicted"),
+        values.count("Cannot be assessed"),
+    )
+
+
+def _elapsed_ms(started_at: str, ended_at: str | None) -> int | None:
+    """Return elapsed milliseconds, or ``None`` when a timestamp is unusable."""
+    if ended_at is None:
+        return None
+    try:
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(ended_at)
+    except ValueError:
+        return None
+    return max(0, int((end - start).total_seconds() * 1000))
+
+
+def _summarizer_failure_reason(error: BaseException) -> str:
+    """Map a summarizer failure to a stable fallback reason."""
+    if isinstance(error, LLMError):
+        return error.failure_class
+    if isinstance(error, ProviderKeyError):
+        return "missing_key"
+    if isinstance(error, ProviderConfigError):
+        return "provider_config"
+    return type(error).__name__
 
 
 def _prepare(out: Path, config: AppConfig, allow_in_repo: bool) -> RunPaths:
