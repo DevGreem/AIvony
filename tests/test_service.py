@@ -15,8 +15,11 @@ import pytest
 
 import aivony.service.review_service as review_service_module
 from aivony.classify import PageManifests
+from aivony.inspect import InspectorOutcome
 from aivony.llm import LLMClient, LLMError
 from aivony.parse import ParsedDocument, parse_folder
+from aivony.policy import POLICY_VERSION
+from aivony.review import failure_dossier
 from aivony.service import (
     PreflightError,
     ReviewService,
@@ -24,13 +27,17 @@ from aivony.service import (
 )
 from aivony.service.review_service import (
     CallRecorder,
+    _publish,  # pyright: ignore[reportPrivateUsage]
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
-from aivony.store import Database, Repository
+from aivony.store import Database, Repository, RunPaths
 from aivony.types import (
     AppConfig,
+    CheckStatus,
     DerivedValue,
+    ExecutionRecord,
     FileRecord,
+    IsolationTier,
     LLMCall,
     LLMRequest,
     LLMResponse,
@@ -176,9 +183,37 @@ class _OverclaimLLM:
         )
 
 
+class _NullResolver:
+    """A resolver with no stored spans or derived values."""
+
+    def get_span(self, span_id: str) -> Span | None:
+        del span_id
+        return None
+
+    def get_derived_value(self, derived_id: str) -> DerivedValue | None:
+        del derived_id
+        return None
+
+
 def _config(tmp_path: Path) -> AppConfig:
     """A configuration with a temporary data root and no providers needed."""
     return AppConfig(data_root=str(tmp_path / "data"))
+
+
+def _inspector_config(tmp_path: Path) -> AppConfig:
+    """A configuration whose inspector role can run tool calls."""
+    return AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=True,
+            )
+        ],
+        roles={Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model")},
+    )
 
 
 def _collection(tmp_path: Path, *names: str) -> Path:
@@ -356,6 +391,116 @@ def test_service_allow_exec_without_inspector_falls_back(
     assert dossier["metadata"]["execution_consent"] == "allowed"
     assert dossier["data_code_check"]["execution_status"] == "not_run"
     assert any("no_inspector_role" in outcome for outcome in dossier["data_code_check"]["outcomes"])
+    assert "executions" not in result.papers[0].dossier_paths
+    assert not (out / "mini_paper" / "executions.json").exists()
+
+
+def test_service_publishes_the_execution_artifact(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paper = tmp_path / "paper"
+    _ = shutil.copytree(_FIXTURE, paper)
+    _ = (paper / "analysis.py").write_text("print(6 * 7)\n", encoding="utf-8")
+    execution = ExecutionRecord(
+        execution_id="X0123456789abcdef",
+        run_id="run",
+        paper_id="paper",
+        command="python analysis.py",
+        isolation_tier=IsolationTier.PROCESS,
+        exit_code=0,
+        duration_ms=12,
+        input_hash="input-hash",
+        output_hash="output-hash",
+        output_summary="42\n",
+    )
+    outcome = InspectorOutcome(
+        executions=[execution],
+        audit=[
+            {
+                "index": 1,
+                "name": "run_code",
+                "status": "ok",
+                "arguments": {"file": "analysis.py"},
+                "execution_id": execution.execution_id,
+            }
+        ],
+        status=CheckStatus.OK,
+        isolation_tier=IsolationTier.PROCESS,
+        reason="completed",
+    )
+
+    def fake_run_inspector(*_args: Any, **_kwargs: Any) -> InspectorOutcome:
+        return outcome
+
+    monkeypatch.setattr(
+        review_service_module,
+        "run_inspector",
+        fake_run_inspector,
+    )
+
+    result = ReviewService(
+        _inspector_config(tmp_path),
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(paper)
+
+    assert result.exit_code == 0
+    artifact_path = Path(result.papers[0].dossier_paths["executions"])
+    assert artifact_path == tmp_path / "run" / "paper" / "executions.json"
+    payload: dict[str, Any] = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "execution-artifact-v1"
+    assert payload["run_id"] == "run"
+    assert payload["paper_id"] == "paper"
+    assert payload["truncated"] is False
+    entry = cast(dict[str, Any], payload["executions"][0])
+    assert entry["execution_id"] == execution.execution_id
+    assert entry["file"] == "analysis.py"
+    assert entry["command"] == "python analysis.py"
+    assert entry["isolation_tier"] == "process"
+    assert entry["exit_code"] == 0
+    assert entry["failure_class"] is None
+    assert entry["outcome"] == "succeeded"
+    assert entry["output"] == "42\n"
+    assert entry["output_truncated"] is False
+    assert entry["code"] == "print(6 * 7)\n"
+    assert entry["code_truncated"] is False
+
+
+def test_republish_without_executions_drops_the_previous_artifact(tmp_path: Path) -> None:
+    paths = RunPaths(
+        run_id="run",
+        data_dir=tmp_path / "data",
+        run_db=tmp_path / "data" / "run.sqlite",
+        out_dir=tmp_path / "out",
+        staging_dir=tmp_path / "out" / ".staging",
+        lock_path=tmp_path / "run.lock",
+    )
+    paper_dir = paths.out_dir / "paper"
+    paper_dir.mkdir(parents=True)
+    _ = (paper_dir / "dossier.json").write_text("{}\n", encoding="utf-8")
+    _ = (paper_dir / "dossier.md").write_text("# Previous\n", encoding="utf-8")
+    artifact = paper_dir / "executions.json"
+    _ = artifact.write_text(
+        '{"schema_version": "execution-artifact-v1"}\n',
+        encoding="utf-8",
+    )
+    paths.staging_dir.mkdir(parents=True)
+
+    published = _publish(
+        paths,
+        "paper",
+        failure_dossier("paper", "model_unavailable", POLICY_VERSION),
+        _NullResolver(),
+        replace_existing=True,
+    )
+
+    assert "executions" not in published
+    assert not artifact.exists()
+    assert Path(published["json"]).is_file()
+    assert Path(published["markdown"]).is_file()
 
 
 def test_service_no_exec_records_refusal(
