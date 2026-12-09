@@ -60,6 +60,14 @@ _SELECTABLE_CSS = """
   width: max-content;
   min-width: 100%;
 }
+.aivony-wrap,
+.aivony-wrap pre,
+.aivony-wrap code {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-width: 100% !important;
+}
 """
 
 # The clipboard API is only available in secure contexts; 127.0.0.1 qualifies,
@@ -140,9 +148,8 @@ _PROVIDER_LIMIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
 _DEFAULT_MAX_CONTEXT = 128000
 _DEFAULT_THRESHOLD = 0.9
 
-# The live panel shows only the newest events and caps one event's text so a
-# single long narration cannot freeze the running page.
-_LIVE_EVENTS_SHOWN = 20
+# The live panel appends events without rebuilding, but one event's text is
+# still capped so a single long narration cannot freeze the running page.
 LIVE_DISPLAY_CHARS = 20_000
 
 
@@ -356,7 +363,13 @@ def build_pages(
 
     @ui.page("/runs/{ui_id}")
     async def run_page(ui_id: str) -> None:
-        """Show running state, then per-paper results and optional artifacts."""
+        """Show running state, then per-paper results and optional artifacts.
+
+        The page is built once: the timer appends only new live events to the
+        existing panel instead of clearing the body, so the browser keeps its
+        scroll position. The body is rebuilt only when the run ends, and the
+        timer stops right after.
+        """
         _header()
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
             session = state.get(ui_id)
@@ -367,18 +380,90 @@ def build_pages(
             if session.history and session.view is None and session.error is None:
                 await _load_history_session(session, history)
             body = ui.column().classes("w-full gap-4")
-            _render_run(body, session)
-            if not session.history and session.status == "running":
-                timer: Any = None
+            with body:
+                _run_summary_card(session)
+                if session.error is not None:
+                    _error_card(session.error)
+                    return
+                if session.view is not None:
+                    _render_view(session, session.view)
+                    return
+                with ui.card().classes("w-full"):
+                    with ui.row().classes("items-center gap-3"):
+                        ui.spinner()
+                        ui.label("Running...")
+                    stop_label = ui.label("").classes("text-sm text-grey-7")
 
-                def refresh() -> None:
-                    """Re-render until the background run publishes its result."""
-                    session.drain_progress()
-                    _render_run(body, session)
-                    if session.status != "running" and timer is not None:
+                    def request_stop() -> None:
+                        """Ask the worker to stop at the next safe point."""
+                        session.request_cancel()
+                        stop_button.disable()
+                        stop_label.set_text("Stopping after the current model call…")
+
+                    stop_button = ui.button("Stop run", on_click=request_stop)
+                    stop_button.mark("ui-stop-run")
+                with ui.card().classes("w-full"):
+                    ui.label("Live model reasoning (not evidence)").classes("text-lg font-semibold")
+                    ui.label(
+                        "The model's own narration. It is not evidence and did not decide "
+                        "any verdict."
+                    ).classes("text-xs text-grey-7")
+                    live_container = (
+                        ui.column()
+                        .classes("w-full max-h-96 overflow-y-auto gap-2")
+                        .mark("ui-live-reasoning")
+                    )
+                    with live_container:
+                        placeholder = ui.label("Waiting for the first model call…").classes(
+                            "text-sm text-grey-7"
+                        )
+            if session.history:
+                return
+
+            rendered: set[str] = set()
+            rendered_count = 0
+            placeholder_visible = True
+
+            def append_live_events() -> None:
+                """Append only the events this page has not rendered yet."""
+                nonlocal rendered_count, placeholder_visible
+                for event in session.live:
+                    call_id = event.call.call_id
+                    if call_id in rendered:
+                        continue
+                    rendered.add(call_id)
+                    with live_container:
+                        _render_live_event(event, rendered_count)
+                    rendered_count += 1
+                if rendered and placeholder_visible:
+                    placeholder.set_visibility(False)
+                    placeholder_visible = False
+
+            def sync_stop_controls() -> None:
+                """Reflect a stop requested here or by another browser tab."""
+                if not session.cancel_requested:
+                    return
+                stop_button.disable()
+                stop_label.set_text("Stopping after the current model call…")
+
+            session.drain_progress()
+            append_live_events()
+            sync_stop_controls()
+
+            timer: Any = None
+
+            def refresh() -> None:
+                """Append new events, then switch to the final view exactly once."""
+                session.drain_progress()
+                sync_stop_controls()
+                if session.error is not None or session.view is not None:
+                    _render_run_final(body, session)
+                    if timer is not None:
                         timer.active = False
+                    return
+                append_live_events()
 
-                timer = ui.timer(0.75, refresh, immediate=False)
+            timer = ui.timer(0.75, refresh, immediate=False)
 
     @ui.page("/runs/{ui_id}/papers/{paper_id}")
     async def dossier_page(ui_id: str, paper_id: str) -> None:
@@ -411,7 +496,7 @@ def build_pages(
                             _status_badge(paper.validation_status)
                 if paper.error:
                     ui.label(paper.error).classes(
-                        "text-negative whitespace-pre-wrap aivony-selectable"
+                        "text-negative whitespace-pre-wrap aivony-selectable aivony-wrap"
                     )
                 ui.label(
                     "Read-only view: the UI never edits a dossier or writes a finding."
@@ -427,17 +512,17 @@ def build_pages(
                         sanitize=True,
                     ).classes("w-full aivony-selectable aivony-scroll").mark("ui-dossier-markdown")
                 else:
-                    ui.label(paper.markdown.note).classes("text-grey-7")
+                    ui.label(paper.markdown.note).classes("text-grey-7 aivony-wrap")
             with ui.expansion("Raw dossier.json (read-only)", icon="data_object").classes("w-full"):
                 if paper.json_artifact.available:
                     ui.code(paper.json_artifact.text or "", language="json").classes("w-full")
                 else:
-                    ui.label(paper.json_artifact.note).classes("text-grey-7")
+                    ui.label(paper.json_artifact.note).classes("text-grey-7 aivony-wrap")
             _reasoning_card(paper.reasoning, title="Model reasoning", marker="ui-reasoning")
             _checks_card(paper)
             if paper.validation.available:
                 with ui.expansion("Validation report (read-only)", icon="rule").classes("w-full"):
-                    ui.label(f"Path: {paper.validation.path}").classes("text-xs break-all")
+                    ui.label(f"Path: {paper.validation.path}").classes("text-xs aivony-wrap")
                     ui.code(paper.validation.text or "", language="json").classes("w-full")
 
     @ui.page("/settings")
@@ -478,6 +563,7 @@ async def _execute_run(
             service.start,
             folder,
             progress=session.push_progress,
+            cancel=session.cancel_event,
         )
         view = await asyncio.to_thread(build_run_view, result)
     except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
@@ -1288,13 +1374,13 @@ def _run_row(session: RunSession, entry: RunHistoryEntry | None = None) -> None:
             with ui.column().classes("gap-1"):
                 if session.history:
                     run_name = entry.run_id if entry is not None else Path(session.out_dir).name
-                    ui.label(run_name).classes("text-lg font-semibold break-all")
+                    ui.label(run_name).classes("text-lg font-semibold aivony-wrap")
                     ui.label("previous run").classes("text-xs text-grey-7")
                 else:
                     ui.label(session.folder or "(unknown folder)").classes(
-                        "text-lg font-semibold break-all"
+                        "text-lg font-semibold aivony-wrap"
                     )
-                ui.label(session.out_dir).classes("text-xs text-grey-7 break-all")
+                ui.label(session.out_dir).classes("text-xs text-grey-7 aivony-wrap")
             _run_status_badge(session, entry)
         with ui.row().classes("items-center gap-4"):
             ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
@@ -1393,56 +1479,45 @@ def _copy_dossier_button(paper: PaperView) -> None:
     ui.button("Copy dossier", on_click=copy_dossier).mark("ui-copy-dossier")
 
 
-def _render_run(container: Any, session: RunSession) -> None:
-    """Clear and render the current state of one run."""
+def _run_summary_card(session: RunSession) -> None:
+    """Render the run title, start time, status badge, and output path."""
+    with ui.card().classes("w-full"):
+        with ui.row().classes("w-full items-start justify-between"):
+            with ui.column().classes("gap-1"):
+                if session.history:
+                    title = Path(session.out_dir).name or "(unknown run)"
+                else:
+                    title = session.folder or "(unknown folder)"
+                ui.label(title).classes("text-xl font-semibold aivony-wrap")
+                ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
+            _status_badge(session.status)
+        ui.label(f"Output: {session.out_dir}").classes("text-xs aivony-wrap")
+
+
+def _render_run_final(container: Any, session: RunSession) -> None:
+    """Replace the running page with the final error or completed view once."""
     container.clear()
     with container:
-        with ui.card().classes("w-full"):
-            with ui.row().classes("w-full items-start justify-between"):
-                with ui.column().classes("gap-1"):
-                    if session.history:
-                        title = Path(session.out_dir).name or "(unknown run)"
-                    else:
-                        title = session.folder or "(unknown folder)"
-                    ui.label(title).classes("text-xl font-semibold break-all")
-                    ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
-                _status_badge(session.status)
-            ui.label(f"Output: {session.out_dir}").classes("text-xs break-all")
+        _run_summary_card(session)
         if session.error is not None:
             _error_card(session.error)
             return
-        if session.view is None:
-            session.drain_progress()
-            if session.live:
-                _live_reasoning_card(session.live)
-            else:
-                with ui.card().classes("w-full"):
-                    with ui.row().classes("items-center gap-3"):
-                        ui.spinner()
-                        ui.label("Running...")
-                    ui.label("Waiting for the first model call…").classes("text-sm text-grey-7")
-            return
-        _render_view(session, session.view)
+        if session.view is not None:
+            _render_view(session, session.view)
 
 
-def _live_reasoning_card(events: list[ReasoningProgress]) -> None:
-    """Render the newest live events as escaped plain text, never as evidence."""
-    with ui.card().classes("w-full").mark("ui-live-reasoning"):
-        ui.label("Live model reasoning (not evidence)").classes("text-lg font-semibold")
-        ui.label(
-            "The model's own narration. It is not evidence and did not decide any verdict."
-        ).classes("text-xs text-grey-7")
-        for index, event in enumerate(reversed(events[-_LIVE_EVENTS_SHOWN:])):
-            metadata = [event.paper_id or "Collection summary", event.call.role]
-            if event.call.model is not None:
-                metadata.append(event.call.model)
-            metadata.append(f"{event.call.reasoning_tokens} tokens")
-            if event.call.truncated:
-                metadata.append("truncated")
-            ui.label(" · ".join(metadata)).classes("text-xs text-grey-7")
-            ui.code(_live_text(event), language="text").classes(
-                "w-full max-h-64 overflow-auto"
-            ).mark(f"ui-live-reasoning-call-{index}")
+def _render_live_event(event: ReasoningProgress, index: int) -> None:
+    """Append one live event as capped, wrapped plain text, never as evidence."""
+    metadata = [event.paper_id or "Collection summary", event.call.role]
+    if event.call.model is not None:
+        metadata.append(event.call.model)
+    metadata.append(f"{event.call.reasoning_tokens} tokens")
+    if event.call.truncated:
+        metadata.append("truncated")
+    ui.label(" · ".join(metadata)).classes("text-xs text-grey-7 aivony-wrap")
+    ui.code(_live_text(event), language="text").classes("w-full aivony-wrap").mark(
+        f"ui-live-reasoning-call-{index}"
+    )
 
 
 def _live_text(event: ReasoningProgress) -> str:
@@ -1466,7 +1541,7 @@ def _render_view(session: RunSession, view: RunView) -> None:
         with ui.card().classes("w-full border-l-4 border-red"):
             ui.label("Run errors").classes("font-semibold")
             for message in view.errors:
-                ui.label(message).classes("whitespace-pre-wrap")
+                ui.label(message).classes("whitespace-pre-wrap aivony-wrap")
     ui.label("Papers").classes("text-lg font-semibold")
     for paper in view.papers:
         _paper_card(session, paper)
@@ -1507,7 +1582,9 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
                 if paper.validation_status != "ok":
                     _status_badge(paper.validation_status)
         if paper.error:
-            ui.label(paper.error).classes("text-negative whitespace-pre-wrap aivony-selectable")
+            ui.label(paper.error).classes(
+                "text-negative whitespace-pre-wrap aivony-selectable aivony-wrap"
+            )
         with ui.row().classes("items-center gap-4 flex-wrap"):
             if paper.markdown.available:
                 ui.button(
@@ -1517,11 +1594,11 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
                     ),
                 ).props("color=primary").mark("ui-dossier-button")
             else:
-                ui.label(paper.markdown.note).classes("text-xs text-grey-7")
+                ui.label(paper.markdown.note).classes("text-xs text-grey-7 aivony-wrap")
             _execution_results_button(paper)
             if paper.validation.available:
                 ui.label(f"validation report: {paper.validation.path}").classes(
-                    "text-xs text-orange-8 break-all"
+                    "text-xs text-orange-8 aivony-wrap"
                 )
         with ui.row().classes("items-center gap-4"):
             ui.label(f"execution: {paper.checks.status_text}").classes("text-xs")
@@ -1532,7 +1609,7 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
             with ui.expansion("Raw dossier.json (read-only)", icon="data_object"):
                 ui.code(paper.json_artifact.text or "", language="json").classes("w-full")
         else:
-            ui.label(paper.json_artifact.note).classes("text-xs text-grey-7")
+            ui.label(paper.json_artifact.note).classes("text-xs text-grey-7 aivony-wrap")
 
 
 def _optional_artifacts_card(view: RunView) -> None:
@@ -1551,14 +1628,14 @@ def _optional_artifacts_card(view: RunView) -> None:
             with ui.expansion("run_log.json (read-only)", icon="data_object"):
                 ui.code(view.run_log.text or "", language="json").classes("w-full")
         else:
-            ui.label(view.run_log.note).classes("text-xs text-grey-7")
+            ui.label(view.run_log.note).classes("text-xs text-grey-7 aivony-wrap")
         if view.debug_paths:
             ui.label("Debug artifacts").classes("font-semibold")
             ui.label("Local paths only; the UI does not embed their content.").classes(
                 "text-xs text-grey-7"
             )
             for path in view.debug_paths:
-                ui.label(path).classes("text-xs break-all")
+                ui.label(path).classes("text-xs aivony-wrap")
 
 
 def _checks_card(paper: PaperView) -> None:
@@ -1649,26 +1726,30 @@ def _execution_body(entry: ExecutionEntryView) -> None:
     """Render the executed code first, then the bounded output."""
     if entry.code is not None:
         ui.label("Code").classes("text-sm font-semibold")
-        ui.code(entry.code, language=entry.language).classes("w-full").mark("ui-execution-code")
+        ui.code(entry.code, language=entry.language).classes("w-full aivony-wrap").mark(
+            "ui-execution-code"
+        )
         if entry.code_truncated:
             ui.label("Code truncated to the first 20,000 characters.").classes(
-                "text-xs text-orange-8"
+                "text-xs text-orange-8 aivony-wrap"
             )
     else:
         ui.label(
             "Code not available: the executed source was not published in the artifact."
-        ).classes("text-xs text-grey-7 whitespace-pre-wrap")
+        ).classes("text-xs text-grey-7 whitespace-pre-wrap aivony-wrap")
     if entry.output:
         ui.label("Output (up to 20 lines)").classes("text-sm font-semibold")
-        ui.code(entry.output, language="text").classes("w-full").mark("ui-execution-output")
+        ui.code(entry.output, language="text").classes("w-full aivony-wrap").mark(
+            "ui-execution-output"
+        )
         if entry.output_truncated:
             ui.label("Output truncated; only the first 20 lines are shown.").classes(
-                "text-xs text-orange-8"
+                "text-xs text-orange-8 aivony-wrap"
             )
     else:
         ui.label("No output was recorded.").classes("text-xs text-grey-7")
     with ui.row().classes("items-center gap-3 flex-wrap"):
-        ui.label(f"command: {entry.command}").classes("text-xs break-all")
+        ui.label(f"command: {entry.command}").classes("text-xs aivony-wrap")
         ui.label(f"isolation: {entry.isolation_tier}").classes("text-xs")
         if entry.failure_class:
             ui.label(f"failure: {entry.failure_class}").classes("text-xs")
@@ -1697,10 +1778,10 @@ def _reasoning_card(reasoning: ReasoningView, *, title: str, marker: str) -> Non
             metadata.append(f"{call.reasoning_tokens} reasoning tokens")
             if call.truncated:
                 metadata.append("truncated")
-            ui.label(" · ".join(metadata)).classes("text-xs text-grey-7")
-            ui.code(call.text, language="text").classes("w-full max-h-96 overflow-auto").mark(
-                f"{marker}-call-{index}"
-            )
+            ui.label(" · ".join(metadata)).classes("text-xs text-grey-7 aivony-wrap")
+            ui.code(call.text, language="text").classes(
+                "w-full max-h-96 overflow-auto aivony-wrap"
+            ).mark(f"{marker}-call-{index}")
 
 
 def _markdown_artifact(title: str, artifact: Artifact) -> None:
@@ -1711,18 +1792,18 @@ def _markdown_artifact(title: str, artifact: Artifact) -> None:
             "w-full aivony-selectable aivony-scroll"
         )
     else:
-        ui.label(artifact.note).classes("text-xs text-grey-7")
+        ui.label(artifact.note).classes("text-xs text-grey-7 aivony-wrap")
 
 
 def _error_card(error: ErrorView, *, title: str = "Run failed") -> None:
     """Render problem, cause, and fix without a traceback or paper text."""
     with ui.card().classes("w-full border-l-4 border-red"):
         ui.label(title).classes("text-lg font-semibold")
-        ui.label(f"Problem: {error.problem}").classes("whitespace-pre-wrap")
+        ui.label(f"Problem: {error.problem}").classes("whitespace-pre-wrap aivony-wrap")
         if error.cause:
-            ui.label(f"Cause: {error.cause}").classes("whitespace-pre-wrap")
+            ui.label(f"Cause: {error.cause}").classes("whitespace-pre-wrap aivony-wrap")
         if error.fix:
-            ui.label(f"Fix: {error.fix}").classes("whitespace-pre-wrap")
+            ui.label(f"Fix: {error.fix}").classes("whitespace-pre-wrap aivony-wrap")
         if error.exit_code is not None:
             ui.label(f"Exit code: {error.exit_code}").classes("text-xs text-grey-7")
 
@@ -1752,7 +1833,7 @@ def _not_found(message: str) -> None:
     """Render a not-found card with a way back to the run list."""
     with ui.card().classes("w-full"):
         ui.label("Not found").classes("text-xl font-semibold")
-        ui.label(message).classes("whitespace-pre-wrap")
+        ui.label(message).classes("whitespace-pre-wrap aivony-wrap")
         ui.link("Back to runs", "/")
 
 

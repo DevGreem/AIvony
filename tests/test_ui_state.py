@@ -8,6 +8,7 @@ SQLite: the UI's service-only boundary is what is under test.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -860,6 +861,31 @@ def test_run_session_keeps_only_the_newest_live_events(tmp_path: Path) -> None:
     assert len(session.live) == LIVE_EVENT_CAP
     assert session.live[0].call.call_id == f"call-{total - LIVE_EVENT_CAP}"
     assert session.live[-1].call.call_id == f"call-{total - 1}"
+
+
+def test_run_session_request_cancel_sets_the_event(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+
+    assert isinstance(session.cancel_event, threading.Event)
+    assert not session.cancel_requested
+    assert not session.cancel_event.is_set()
+
+    session.request_cancel()
+
+    assert session.cancel_requested
+    assert session.cancel_event.is_set()
+
+    # The request is idempotent: a second click changes nothing.
+    session.request_cancel()
+
+    assert session.cancel_requested
+    assert session.cancel_event.is_set()
 
 
 def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:

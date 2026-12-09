@@ -20,6 +20,7 @@ import pytest
 from aivony.service import PaperResult, RunResult
 from aivony.service.history import DefaultRunHistory
 from aivony.types import (
+    CancelToken,
     ProgressSink,
     ReasoningArtifact,
     ReasoningCall,
@@ -53,6 +54,7 @@ class FakeService:
         self.progress_events: tuple[ReasoningProgress, ...] = progress_events
         self.started_with: str | None = None
         self.progress: ProgressSink | None = None
+        self.cancel: CancelToken | None = None
 
     def resolve_out(self, folder: str | Path) -> Path:
         """Return the prepared output directory."""
@@ -64,10 +66,12 @@ class FakeService:
         folder: str | Path,
         *,
         progress: ProgressSink | None = None,
+        cancel: CancelToken | None = None,
     ) -> RunResult:
         """Return the prepared result or raise the prepared error."""
         self.started_with = str(folder)
         self.progress = progress
+        self.cancel = cancel
         if progress is not None:
             for event in self.progress_events:
                 progress(event)
@@ -1424,14 +1428,114 @@ def test_run_page_streams_the_live_reasoning_panel(
             await user.should_see("summarizer · 7 tokens · truncated")
             await user.should_see("First live thought.")
             await user.should_see("Collection live thought.")
+            await user.should_not_see("Waiting for the first model call…")
             _ = user.find(marker="ui-live-reasoning")
             _ = user.find(marker="ui-live-reasoning-call-0")
             _ = user.find(marker="ui-live-reasoning-call-1")
             codes = _live_codes(user, ui)
-            # Newest first: the collection event was pushed last.
+            # Chronological order: the first event stays first and is not rebuilt.
             assert len(codes) == 2
-            assert "Collection live thought." in codes[0].content
-            assert "First live thought." in codes[1].content
+            assert "First live thought." in codes[0].content
+            assert "Collection live thought." in codes[1].content
+            assert "aivony-wrap" in codes[0]._classes
+
+    asyncio.run(scenario())
+
+
+def test_run_page_appends_only_new_live_events(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "run"
+    out.mkdir()
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.push_progress(_progress_event("call-1", text="First live thought."))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("First live thought.")
+            first = next(iter(user.find(marker="ui-live-reasoning-call-0").elements))
+
+            session.push_progress(_progress_event("call-2", text="Second live thought."))
+            await user.should_see("Second live thought.", retries=40)
+            await user.should_see("First live thought.")
+
+            # The first element survived at least one tick: it was appended to,
+            # not rebuilt, which is what keeps the browser scroll position.
+            survivor = next(iter(user.find(marker="ui-live-reasoning-call-0").elements))
+            assert survivor.id == first.id
+
+            # A replayed call id is not appended twice.
+            session.push_progress(_progress_event("call-2", text="Replayed thought."))
+            await asyncio.sleep(0.9)
+            assert len(_live_codes(user, ui)) == 2
+            await user.should_not_see("Replayed thought.")
+
+    asyncio.run(scenario())
+
+
+def test_run_page_stop_button_requests_a_cooperative_cancel(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    out.mkdir()
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Running...")
+            assert not session.cancel_requested
+            assert not session.cancel_event.is_set()
+            user.find(marker="ui-stop-run").click()
+            await user.should_see("Stopping after the current model call…")
+            assert session.cancel_requested
+            assert session.cancel_event.is_set()
+            assert all(not element.enabled for element in user.find(marker="ui-stop-run").elements)
+
+    asyncio.run(scenario())
+
+
+def test_run_page_switches_to_the_final_view_after_the_last_event(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    session.push_progress(_progress_event("call-1", text="Last live thought."))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Last live thought.")
+            session.finish(build_run_view(_result(out, [_paper("paper", dossier_paths=dossier)])))
+            await user.should_see("Open Dossier", retries=40)
+            await user.should_not_see("Live model reasoning (not evidence)")
+            await user.should_not_see("Last live thought.")
 
     asyncio.run(scenario())
 
@@ -1456,7 +1560,8 @@ def test_run_page_waits_for_the_first_model_call(
             await user.open(f"/runs/{session.ui_id}")
             await user.should_see("Running...")
             await user.should_see("Waiting for the first model call…")
-            await user.should_not_see("Live model reasoning (not evidence)")
+            await user.should_see("Live model reasoning (not evidence)")
+            _ = user.find(marker="ui-stop-run")
 
     asyncio.run(scenario())
 
@@ -1581,6 +1686,7 @@ def test_execute_run_forwards_the_progress_sink(
 
     assert service.started_with == str(tmp_path / "collection")
     assert service.progress is not None
+    assert service.cancel is session.cancel_event
     assert session.view is view
     assert session.status == "complete"
     session.drain_progress()
