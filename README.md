@@ -154,11 +154,35 @@ does not set `out_root`. The run prints the final resolved path
 same path appears in the output line, the JSON `out_dir`, and the published
 dossiers.
 
+Structured roles always require `supports_json = true` (JSON-object mode).
+A provider can additionally opt in to strict structured output:
+
+```toml
+supports_json_schema = true
+```
+
+With that flag, the gateway sends the generated Pydantic JSON schema as
+`response_format = {"type": "json_schema", "json_schema": {"name": ..., "schema": ...,
+"strict": true}}`. When the flag is false or omitted, structured calls keep
+`{"type": "json_object"}` and the schema remains in the prompt, exactly as
+before. Enable it only after confirming the endpoint accepts strict
+`json_schema`; some OpenAI-compatible routers accept `json_object` but reject
+the strict form.
+
+If a provider rejects the strict format for that reason (for example HTTP 400
+with an unsupported `response_format`/`json_schema` message), the gateway
+retries the request once in `json_object` mode and records both attempts in the
+call record and debug log: provider, role, failure class, and HTTP status. An
+unrelated 400 does not trigger the fallback. Pydantic validation remains the
+final gate in both modes, so a schema-valid JSON object with a missing field
+still fails as an invalid response.
+
 `doctor` verifies that every required role resolves, that the provider supports
-JSON output and enough context, and runs at most one cheap probe. Use
-`--no-probe` to skip it. `review` repeats the key and capability checks before
-the first model call; a missing key or unsupported JSON output exits with code
-2 before any token is spent.
+JSON output and enough context, and reports per role whether structured output
+will be strict `json_schema` or `json_object`. Use `--no-probe` to skip the
+probe. `review` repeats the key and capability checks before the first model
+call; a missing key or unsupported JSON output exits with code 2 before any
+token is spent.
 
 The provider must expose an OpenAI-compatible `POST /chat/completions` endpoint
 (the client builds it from `base_url`). Roles are `classifier`, `extractor`, and

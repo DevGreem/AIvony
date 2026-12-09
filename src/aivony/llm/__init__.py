@@ -34,6 +34,7 @@ from .providers import (
     load_provider_section,
     resolve_provider,
     resolve_provider_config,
+    structured_output_mode,
     validate_capabilities,
 )
 
@@ -101,5 +102,6 @@ __all__ = [
     "resolve_pricing_path",
     "resolve_provider",
     "resolve_provider_config",
+    "structured_output_mode",
     "validate_capabilities",
 ]

@@ -110,6 +110,21 @@ def _error_response(status: int) -> httpx.Response:
     )
 
 
+def test_prompt_hash_default_mode_matches_the_recorded_fixtures() -> None:
+    request = _request(response_schema={"type": "object"})
+
+    # Locked value: the committed tests/fixtures/mock_responses.json keys were
+    # recorded with this payload. Changing the default hash shape invalidates
+    # every recorded response.
+    assert (
+        prompt_hash(request, "stub-model")
+        == "5f0dce20c4029b931e54be4e257c298c988e993e3127b5fd1115fa0fc42323aa"
+    )
+    assert prompt_hash(request, "stub-model", strict_schema=True) != prompt_hash(
+        request, "stub-model"
+    )
+
+
 def test_success_normalizes_response_and_records_one_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

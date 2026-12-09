@@ -29,6 +29,12 @@ base_url = "https://openrouter.ai/api/v1"
 api_key_env = "AIVONY_OPENROUTER_KEY"
 tier = "free"
 supports_json = true
+# Opt-in strict structured output. Set true only after confirming the endpoint
+# accepts response_format={"type": "json_schema", ...} with strict=true. When
+# false or omitted, structured calls keep json_object mode and the schema stays
+# in the prompt. A strict request rejected for its format falls back once to
+# json_object, and the attempt is recorded in the call record and debug log.
+supports_json_schema = false
 supports_vision = false
 supports_tools = false
 max_context = 128000

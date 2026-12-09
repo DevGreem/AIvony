@@ -552,10 +552,11 @@ def _keys_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
 
 
 def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
-    """Check JSON output and context sizes for every required role."""
+    """Check JSON output, context sizes, and the structured-output mode per role."""
     if mock:
         return DoctorCheck("capabilities", True, "mock mode: capabilities are not used")
-    problems = validate_capabilities(config, list(REQUIRED_ROLES))
+    modes: list[str] = []
+    problems = validate_capabilities(config, list(REQUIRED_ROLES), modes)
     if problems:
         return DoctorCheck(
             "capabilities",
@@ -563,7 +564,10 @@ def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
             "; ".join(problems),
             "assign each role to a JSON-capable provider with a positive max_context",
         )
-    return DoctorCheck("capabilities", True, "required roles support structured output")
+    detail = "required roles support structured output"
+    if modes:
+        detail += "; " + "; ".join(modes)
+    return DoctorCheck("capabilities", True, detail)
 
 
 def _output_check(out_root: Path) -> DoctorCheck:

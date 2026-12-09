@@ -26,8 +26,9 @@ from openai.types.chat import (
 )
 from openai.types.completion_usage import CompletionUsage
 from openai.types.shared_params.response_format_json_object import ResponseFormatJSONObject
+from openai.types.shared_params.response_format_json_schema import ResponseFormatJSONSchema
 
-from ..types import AppConfig, LLMCall, LLMMessage, LLMRequest, LLMResponse, Role
+from ..types import AppConfig, LLMCall, LLMMessage, LLMRequest, LLMResponse, ProviderConfig, Role
 from .pricing import PricingError, PricingTable, Tier, TokenUsage, attempt_cost
 from .providers import ResolvedProvider, resolve_provider, resolve_provider_config
 
@@ -37,8 +38,38 @@ FAILURE_TIMEOUT = "timeout"
 FAILURE_HTTP = "http_error"
 FAILURE_INVALID_RESPONSE = "invalid_response"
 FAILURE_QUARANTINED_TEXT = "quarantined_text"
+# Audit class for the rejected strict attempt that triggers the one-shot
+# ``json_object`` fallback. It only appears on the failed attempt record.
+FAILURE_STRICT_SCHEMA = "strict_schema_unsupported"
 
 _EMPTY_USAGE: Final[TokenUsage] = TokenUsage()
+
+type _ResponseFormat = ResponseFormatJSONObject | ResponseFormatJSONSchema
+
+# Stable response-format names per artifact. They must stay within 64
+# characters and may only use letters, digits, underscores, and dashes.
+_SCHEMA_NAMES: Final[dict[Role, str]] = {
+    Role.REVIEWER: "aivony_review_response",
+    Role.EXTRACTOR: "aivony_claim_extraction",
+    Role.CLASSIFIER: "aivony_claim_classification",
+}
+_DEFAULT_SCHEMA_NAME: Final[str] = "aivony_response"
+
+_FORMAT_TERMS: Final[tuple[str, ...]] = (
+    "response_format",
+    "json_schema",
+    "structured output",
+    "structured_output",
+    "schema",
+)
+_UNSUPPORTED_TERMS: Final[tuple[str, ...]] = (
+    "unsupported",
+    "not supported",
+    "not support",
+    "unrecognized",
+    "unknown",
+    "invalid",
+)
 
 
 class LLMError(Exception):
@@ -72,12 +103,16 @@ class LLMClient(Protocol):
         ...
 
 
-def prompt_hash(request: LLMRequest, model: str) -> str:
+def prompt_hash(request: LLMRequest, model: str, *, strict_schema: bool = False) -> str:
     """Hash the model-visible request deterministically.
 
     The hash covers messages, response schema, temperature, output cap, and
     model. Run and paper identifiers are deliberately excluded so that the same
     prompt replayed in another run keeps the same hash.
+
+    The effective response mode is included only for a strict ``json_schema``
+    request. Default ``json_object`` hashes therefore stay identical to the
+    recorded mock responses.
     """
 
     payload: dict[str, object] = {
@@ -87,6 +122,8 @@ def prompt_hash(request: LLMRequest, model: str) -> str:
         "max_output_tokens": request.max_output_tokens,
         "model": model,
     }
+    if strict_schema:
+        payload["response_mode"] = "json_schema"
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -122,7 +159,8 @@ class OpenAICompatibleClient:
         # Resolve the provider and model without reading a key so that a
         # quarantined request is rejected even when no key is configured.
         provider, model = resolve_provider_config(self._config, role, self._override)
-        hash_value = prompt_hash(request, model)
+        strict_schema = _uses_strict_schema(provider, request)
+        hash_value = prompt_hash(request, model, strict_schema=strict_schema)
 
         if _contains_quarantined_text(request):
             call = self._build_call(
@@ -144,35 +182,93 @@ class OpenAICompatibleClient:
             )
 
         resolved = resolve_provider(self._config, role, self._override)
+        retry_count = 0
         started = time.perf_counter()
         try:
-            completion = self._create_completion(resolved, request)
+            completion = self._create_completion(
+                resolved,
+                request,
+                _response_format(role, request.response_schema, strict_schema=strict_schema),
+            )
         except openai.OpenAIError as exc:
-            latency_ms = _elapsed_ms(started)
-            failure_class, http_status, message = _classify_openai_error(
-                role,
-                resolved.provider.id,
-                exc,
+            if not strict_schema or not _is_unsupported_response_format(exc):
+                latency_ms = _elapsed_ms(started)
+                failure_class, http_status, message = _classify_openai_error(
+                    role,
+                    resolved.provider.id,
+                    exc,
+                )
+                call = self._build_call(
+                    role=role,
+                    request=request,
+                    provider_id=resolved.provider.id,
+                    tier=resolved.provider.tier,
+                    model=model,
+                    prompt_hash_value=hash_value,
+                    latency_ms=latency_ms,
+                    error_class=failure_class,
+                    http_status=http_status,
+                )
+                self._emit(call)
+                # Suppress the SDK exception: its message may echo response content.
+                raise LLMError(
+                    failure_class,
+                    message,
+                    http_status=http_status,
+                    prompt_hash=hash_value,
+                ) from None
+
+            # The provider clearly rejected only the strict response format:
+            # record that attempt, then retry exactly once in json_object mode.
+            self._emit(
+                self._build_call(
+                    role=role,
+                    request=request,
+                    provider_id=resolved.provider.id,
+                    tier=resolved.provider.tier,
+                    model=model,
+                    prompt_hash_value=hash_value,
+                    latency_ms=_elapsed_ms(started),
+                    error_class=FAILURE_STRICT_SCHEMA,
+                    http_status=_status_code(exc),
+                )
             )
-            call = self._build_call(
-                role=role,
-                request=request,
-                provider_id=resolved.provider.id,
-                tier=resolved.provider.tier,
-                model=model,
-                prompt_hash_value=hash_value,
-                latency_ms=latency_ms,
-                error_class=failure_class,
-                http_status=http_status,
-            )
-            self._emit(call)
-            # Suppress the SDK exception: its message may echo response content.
-            raise LLMError(
-                failure_class,
-                message,
-                http_status=http_status,
-                prompt_hash=hash_value,
-            ) from None
+            retry_count = 1
+            started = time.perf_counter()
+            try:
+                completion = self._create_completion(
+                    resolved,
+                    request,
+                    _response_format(role, request.response_schema, strict_schema=False),
+                )
+            except openai.OpenAIError as retry_exc:
+                latency_ms = _elapsed_ms(started)
+                failure_class, http_status, message = _classify_openai_error(
+                    role,
+                    resolved.provider.id,
+                    retry_exc,
+                )
+                self._emit(
+                    self._build_call(
+                        role=role,
+                        request=request,
+                        provider_id=resolved.provider.id,
+                        tier=resolved.provider.tier,
+                        model=model,
+                        prompt_hash_value=hash_value,
+                        latency_ms=latency_ms,
+                        error_class=failure_class,
+                        http_status=http_status,
+                        retry_count=retry_count,
+                    )
+                )
+                raise LLMError(
+                    failure_class,
+                    f"{message}; the json_object fallback after a strict-format "
+                    "rejection also failed",
+                    http_status=http_status,
+                    prompt_hash=hash_value,
+                ) from None
 
         latency_ms = _elapsed_ms(started)
         provider_model_version = completion.model or model
@@ -188,6 +284,7 @@ class OpenAICompatibleClient:
                 latency_ms=latency_ms,
                 provider_model_version=provider_model_version,
                 message="provider returned no completion choices",
+                retry_count=retry_count,
             )
 
         choice = completion.choices[0]
@@ -214,6 +311,7 @@ class OpenAICompatibleClient:
                     usage=usage,
                     finish_reason=finish_reason,
                     message="provider returned invalid JSON for a structured request",
+                    retry_count=retry_count,
                 )
 
             if not isinstance(parsed, dict):
@@ -229,6 +327,7 @@ class OpenAICompatibleClient:
                     usage=usage,
                     finish_reason=finish_reason,
                     message="provider returned JSON that is not an object",
+                    retry_count=retry_count,
                 )
 
             data = cast(dict[str, object], parsed)
@@ -245,6 +344,7 @@ class OpenAICompatibleClient:
             provider_model_version=provider_model_version,
             usage=usage,
             finish_reason=finish_reason,
+            retry_count=retry_count,
         )
         self._emit(call)
 
@@ -261,7 +361,12 @@ class OpenAICompatibleClient:
             call=call,
         )
 
-    def _create_completion(self, resolved: ResolvedProvider, request: LLMRequest) -> ChatCompletion:
+    def _create_completion(
+        self,
+        resolved: ResolvedProvider,
+        request: LLMRequest,
+        response_format: _ResponseFormat | None,
+    ) -> ChatCompletion:
         client = OpenAI(
             base_url=resolved.provider.base_url,
             api_key=resolved.api_key,
@@ -275,13 +380,13 @@ class OpenAICompatibleClient:
         ]
 
         try:
-            if request.response_schema is not None:
+            if response_format is not None:
                 return client.chat.completions.create(
                     model=resolved.model,
                     messages=messages,
                     temperature=request.temperature,
                     max_tokens=request.max_output_tokens,
-                    response_format=ResponseFormatJSONObject(type="json_object"),
+                    response_format=response_format,
                 )
 
             return client.chat.completions.create(
@@ -309,6 +414,7 @@ class OpenAICompatibleClient:
         provider_model_version: str | None = None,
         usage: TokenUsage = _EMPTY_USAGE,
         finish_reason: str | None = None,
+        retry_count: int = 0,
     ) -> NoReturn:
         call = self._build_call(
             role=role,
@@ -323,6 +429,7 @@ class OpenAICompatibleClient:
             provider_model_version=provider_model_version,
             usage=usage,
             finish_reason=finish_reason,
+            retry_count=retry_count,
         )
         self._emit(call)
         raise LLMError(
@@ -348,6 +455,7 @@ class OpenAICompatibleClient:
         usage: TokenUsage = _EMPTY_USAGE,
         finish_reason: str | None = None,
         cache_hit: bool = False,
+        retry_count: int = 0,
     ) -> LLMCall:
         cost_free_usd, cost_paid_usd = attempt_cost(
             self._pricing,
@@ -375,7 +483,7 @@ class OpenAICompatibleClient:
             finish_reason=finish_reason,
             error_class=error_class,
             latency_ms=latency_ms,
-            retry_count=0,
+            retry_count=retry_count,
             http_status=http_status,
             cost_free_usd=cost_free_usd,
             cost_paid_usd=cost_paid_usd,
@@ -394,6 +502,37 @@ def _message_param(message: LLMMessage) -> ChatCompletionMessageParam:
     if message.role == "assistant":
         return ChatCompletionAssistantMessageParam(role="assistant", content=message.content)
     return ChatCompletionUserMessageParam(role="user", content=message.content)
+
+
+def _uses_strict_schema(provider: ProviderConfig, request: LLMRequest) -> bool:
+    """Whether this request must use the provider's strict ``json_schema`` mode."""
+    return provider.supports_json_schema and request.response_schema is not None
+
+
+def _response_format(
+    role: Role,
+    schema: dict[str, object] | None,
+    *,
+    strict_schema: bool,
+) -> _ResponseFormat | None:
+    """Build the provider response format without modifying the schema."""
+    if schema is None:
+        return None
+    if not strict_schema:
+        return ResponseFormatJSONObject(type="json_object")
+    return ResponseFormatJSONSchema(
+        type="json_schema",
+        json_schema={
+            "name": _schema_name(role),
+            "schema": schema,
+            "strict": True,
+        },
+    )
+
+
+def _schema_name(role: Role) -> str:
+    """Return the stable response-format name for one artifact."""
+    return _SCHEMA_NAMES.get(role, _DEFAULT_SCHEMA_NAME)
 
 
 def _usage_from_completion(usage: CompletionUsage | None) -> TokenUsage:
@@ -430,6 +569,62 @@ def _contains_quarantined_text(request: LLMRequest) -> bool:
 
 def _elapsed_ms(started: float) -> int:
     return max(0, int((time.perf_counter() - started) * 1000))
+
+
+def _is_unsupported_response_format(exc: openai.OpenAIError) -> bool:
+    """Whether a provider error clearly rejects only the response format/schema.
+
+    Unrelated client errors must fail normally: a bad model, a bad key, or a
+    context overflow is not a schema problem and must not trigger a fallback.
+    """
+    if not isinstance(exc, openai.APIStatusError):
+        return False
+    status = _status_code(exc)
+    if status is None or not 400 <= status < 500:
+        return False
+
+    text = _error_text(exc).lower()
+    if not any(term in text for term in _FORMAT_TERMS):
+        return False
+    return any(term in text for term in _UNSUPPORTED_TERMS)
+
+
+def _error_text(exc: openai.APIStatusError) -> str:
+    """Collect the provider error text used for fallback detection.
+
+    The text is inspected in memory only; it is never written to the call
+    record, the debug log, or the raised gateway error.
+    """
+    parts: list[str] = [str(exc)]
+    message = getattr(exc, "message", None)
+    if isinstance(message, str):
+        parts.append(message)
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        decoded = cast(dict[str, object], body)
+        error = decoded.get("error")
+        # Prefer the provider's error object; a proxy that echoes the whole
+        # request must not make prompt text look like a format rejection.
+        if isinstance(error, dict):
+            _collect_strings(cast(dict[str, object], error), parts)
+        else:
+            _collect_strings(decoded, parts)
+    else:
+        _collect_strings(body, parts)
+    return " ".join(parts)
+
+
+def _collect_strings(value: object, parts: list[str]) -> None:
+    """Append every string inside a decoded JSON error body."""
+    if isinstance(value, str):
+        parts.append(value)
+    elif isinstance(value, dict):
+        for item in cast(dict[str, object], value).values():
+            _collect_strings(item, parts)
+    elif isinstance(value, list):
+        for item in cast(list[object], value):
+            _collect_strings(item, parts)
 
 
 def _classify_openai_error(

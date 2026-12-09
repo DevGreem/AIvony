@@ -24,6 +24,10 @@ class ProviderConfig(BaseModel):
     tier: Literal["free", "paid"] = "free"
     supports_vision: bool = False
     supports_json: bool = True
+    # Opt-in strict structured output (``response_format`` ``json_schema``).
+    # It is separate from ``supports_json`` (JSON object mode) because many
+    # OpenAI-compatible endpoints accept the latter but reject the former.
+    supports_json_schema: bool = False
     supports_tools: bool = False
     max_context: int = 128000
     max_output_tokens: int | None = None

@@ -71,6 +71,24 @@ def test_load_app_config_maps_every_section(tmp_path: Path) -> None:
     assert config.manifest_path == str(Path.home() / "aivony-test-data" / "sources.csv")
 
 
+def test_legacy_provider_config_defaults_to_json_object_mode(tmp_path: Path) -> None:
+    config = load_app_config(_write_config(tmp_path, _VALID_CONFIG))
+
+    assert config.providers[0].supports_json_schema is False
+
+
+def test_provider_config_parses_the_strict_schema_flag(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "supports_json = true",
+        "supports_json = true\nsupports_json_schema = true",
+        1,
+    )
+    config = load_app_config(_write_config(tmp_path, text))
+
+    assert config.providers[0].supports_json is True
+    assert config.providers[0].supports_json_schema is True
+
+
 def test_load_app_config_uses_aivony_config_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
