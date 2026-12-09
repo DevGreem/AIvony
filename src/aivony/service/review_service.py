@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -68,6 +68,14 @@ from aivony.render import (
     render_dossier,
     render_index,
     run_log_json,
+)
+from aivony.resolve import (
+    Resolver,
+    ResourceResolution,
+    extract_identifiers,
+    extract_paper_author_surnames,
+    resource_scope,
+    run_resolution,
 )
 from aivony.review import (
     PROMPT_VERSION,
@@ -134,6 +142,8 @@ from aivony.types import (
     PageSpan,
     PaperRecord,
     PaperStatus,
+    ResourceCard,
+    ResourceSlice,
     Role,
     RunLogSummarizer,
     RunLogSummary,
@@ -226,6 +236,7 @@ class RunResult:
     cache_hits: int = 0
     stop_reason: str | None = None
     resume_command: str | None = None
+    resolve_enabled: bool = False
 
 
 class BudgetExceeded(RuntimeError):
@@ -482,6 +493,8 @@ class ReviewService:
         budget_usd: float | None = None,
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
+        resolve_enabled: bool | None = None,
+        resource_resolver: Resolver | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._mock: bool = mock
@@ -509,6 +522,9 @@ class ReviewService:
             None if execution_consent is None else _normalize_consent(execution_consent)
         )
         self._vision_requested: bool | None = vision_enabled
+        # ``None`` keeps a resumed run's recorded choice; a new run defaults off.
+        self._resolve_requested: bool | None = resolve_enabled
+        self._resource_resolver: Resolver | None = resource_resolver
 
     def start(
         self,
@@ -539,6 +555,7 @@ class ReviewService:
             if execution_consent is None
             else _normalize_consent(execution_consent)
         )
+        requested_resolution = self._resolve_requested
         if self._resume is not None and self._out is not None:
             raise PreflightError(
                 "--resume and --out cannot be combined",
@@ -610,6 +627,12 @@ class ReviewService:
                 if requested_vision is not None and requested_vision != manifest.vision_enabled:
                     repository.set_vision_enabled(paths.run_id, requested_vision)
                     manifest = manifest.model_copy(update={"vision_enabled": requested_vision})
+                if (
+                    requested_resolution is not None
+                    and requested_resolution != manifest.resolve_enabled
+                ):
+                    repository.set_resolve_enabled(paths.run_id, requested_resolution)
+                    manifest = manifest.model_copy(update={"resolve_enabled": requested_resolution})
                 self._preflight(manifest.vision_enabled)
                 debug_log = DebugLog(paths.out_dir / "debug.jsonl") if self._debug else None
                 repository.insert_event(
@@ -622,6 +645,7 @@ class ReviewService:
                         "checks_enabled": self._checks_enabled,
                         "execution_consent": manifest.execution_consent,
                         "vision_enabled": manifest.vision_enabled,
+                        "resolve_enabled": manifest.resolve_enabled,
                         "budget": budget_config.model_dump(mode="json"),
                     },
                 )
@@ -635,6 +659,7 @@ class ReviewService:
                 ingested = _ingest(folder_path, self._manifest)
                 self._too_long_policy = self._resolve_policy(requested_policy)
                 effective_consent = requested_consent or _EXECUTION_CONSENT_DISABLED
+                effective_resolution = bool(requested_resolution)
                 paths = _prepare(
                     out=self.resolve_out(folder_path),
                     config=self._config,
@@ -659,6 +684,7 @@ class ReviewService:
                     roles=dict(self._config.roles),
                     execution_consent=effective_consent,
                     vision_enabled=new_vision,
+                    resolve_enabled=effective_resolution,
                     allow_in_repo=self._allow_in_repo,
                     too_long_policy=self._too_long_policy,
                     budget=budget_config,
@@ -677,6 +703,7 @@ class ReviewService:
                         "checks_enabled": self._checks_enabled,
                         "execution_consent": effective_consent,
                         "vision_enabled": new_vision,
+                        "resolve_enabled": effective_resolution,
                     },
                 )
 
@@ -816,6 +843,7 @@ class ReviewService:
             cache_hits=cache_hits,
             stop_reason=stop_reason,
             resume_command=resume_command,
+            resolve_enabled=manifest.resolve_enabled,
         )
 
     def resolve_out(self, folder: str | Path | None) -> Path:
@@ -1160,6 +1188,25 @@ class ReviewService:
                 client,
                 _quarantine_texts(parsed, manifests),
             )
+            resolution = ResourceResolution()
+            if manifest.resolve_enabled:
+                phase = "resolve"
+                resolution = self._resolve_resources(
+                    repository,
+                    paths,
+                    paper,
+                    parsed,
+                    manifests,
+                    log_event,
+                )
+                repository.insert_event(
+                    paths.run_id,
+                    "resolution_finished",
+                    {
+                        "paper_id": paper.paper_id,
+                        **_resolution_summary(resolution),
+                    },
+                )
             phase = "extract"
             claims = extract_claims(parsed, manifests.visible_spans, paper_client, policy_module)
             log_event(
@@ -1209,8 +1256,13 @@ class ReviewService:
 
             phase = "review"
             vision_needs: list[VisionNeed] = []
+            review_parsed = (
+                replace(parsed, files=[*parsed.files, *resolution.files])
+                if resolution.files
+                else parsed
+            )
             dossier = review_paper(
-                parsed,
+                review_parsed,
                 manifests.visible_spans,
                 typed_claims,
                 paper_client,
@@ -1220,15 +1272,20 @@ class ReviewService:
                 candidate_sink=collect_candidate,
                 debug_sink=review_sink,
                 vision_sink=lambda values: vision_needs.extend(values),
+                resource_spans=resolution.spans,
+                resource_catalog=resolution.cards,
             )
+            metadata: dict[str, Any] = {
+                **dossier.metadata,
+                "warnings": _merged_warnings(ingest_warnings, manifests),
+                **(metadata_extra or {}),
+            }
+            if manifest.resolve_enabled:
+                metadata.update(_resource_metadata(resolution))
             dossier = dossier.model_copy(
                 update={
                     "excluded_files": list(manifests.excluded_files),
-                    "metadata": {
-                        **dossier.metadata,
-                        "warnings": _merged_warnings(ingest_warnings, manifests),
-                        **(metadata_extra or {}),
-                    },
+                    "metadata": metadata,
                 }
             )
             if manifest.vision_enabled:
@@ -1259,6 +1316,8 @@ class ReviewService:
                     typed_claims,
                     paper_client,
                     log_event,
+                    resolver_enabled=manifest.resolve_enabled,
+                    resource_slices=resolution.slices,
                 )
                 checks.extend(inspection.checks)
             spans_by_id = {span.span_id: span for span in manifests.visible_spans}
@@ -1942,6 +2001,101 @@ class ReviewService:
             synthesis=synthesis,
         )
 
+    def _resolve_resources(
+        self,
+        repository: Repository,
+        paths: RunPaths,
+        paper: PaperFolder,
+        parsed: ParsedDocument,
+        manifests: PageManifests,
+        log_event: Callable[[str, dict[str, Any]], None],
+    ) -> ResourceResolution:
+        """Resolve in-scope visible identifiers and persist the audit trail."""
+        files_by_path = {record.path: record for record in parsed.files}
+        identifiers = extract_identifiers(
+            manifests.visible_spans,
+            files_by_path,
+            scope=resource_scope(manifests.visible_spans, files_by_path),
+        )
+        paper_authors = extract_paper_author_surnames(manifests.visible_spans)
+        log_event(
+            "resolution_started",
+            {
+                "paper_id": paper.paper_id,
+                "identifiers": [
+                    {
+                        "identifier": item.identifier,
+                        "kind": item.kind,
+                        "span_id": item.span_id,
+                    }
+                    for item in identifiers
+                ],
+                "paper_authors": paper_authors,
+            },
+        )
+        resolver = self._resource_resolver
+        owned = resolver is None
+        if resolver is None and self._mock:
+            # A mock run is offline by contract; never open a network client.
+            log_event(
+                "resolution_skipped",
+                {"paper_id": paper.paper_id, "reason": "mock_mode_has_no_network"},
+            )
+            repository.insert_event(
+                paths.run_id,
+                "resolution_skipped",
+                {"paper_id": paper.paper_id, "reason": "mock_mode_has_no_network"},
+            )
+            return ResourceResolution(identifiers=identifiers)
+        if resolver is None:
+            resolver = Resolver(cache_dir=self._resource_cache_dir())
+        try:
+            resolution = run_resolution(
+                identifiers,
+                resolver,
+                run_id=paths.run_id,
+                paper_id=paper.paper_id,
+                paper_authors=paper_authors,
+            )
+        finally:
+            if owned:
+                resolver.close()
+        for fetch in resolution.fetches:
+            repository.insert_fetch(fetch)
+            fetch_event = {
+                "paper_id": paper.paper_id,
+                "identifier": fetch.identifier,
+                "url": fetch.url,
+                "resource_type": None if fetch.resource_type is None else fetch.resource_type.value,
+                "failure_class": fetch.failure_class,
+                "access_status": None if fetch.access_status is None else fetch.access_status.value,
+                "http_status": fetch.http_status,
+                "sha256": fetch.sha256,
+            }
+            repository.insert_event(paths.run_id, "resolution_fetch", fetch_event)
+            log_event("resolution_fetch", fetch_event)
+        for card in resolution.cards:
+            repository.insert_resource(paths.run_id, card, _now())
+        if resolution.spans:
+            repository.insert_spans(paths.run_id, paper.paper_id, resolution.spans)
+        log_event(
+            "resolution",
+            {
+                "paper_id": paper.paper_id,
+                **_resolution_summary(resolution),
+            },
+        )
+        return resolution
+
+    def _resource_cache_dir(self) -> Path:
+        """Return ``<data_root>/cache/resources`` for fetched bodies."""
+        data_root = (
+            self._config.data_root
+            or os.environ.get("AIVONY_DATA_ROOT")
+            or str(_DEFAULT_AIVONY_ROOT)
+        )
+        return Path(data_root).expanduser() / "cache" / "resources"
+
     def _checks(
         self,
         parsed: ParsedDocument,
@@ -1963,6 +2117,9 @@ class ReviewService:
         claims: list[Claim],
         client: LLMClient,
         log_event: Callable[[str, dict[str, Any]], None],
+        *,
+        resolver_enabled: bool = False,
+        resource_slices: dict[str, ResourceSlice] | None = None,
     ) -> InspectorOutcome:
         """Run the optional inspector loop or record why it fell back.
 
@@ -2005,6 +2162,8 @@ class ReviewService:
             sandbox=Sandbox(root=sandbox_root),
             allow_exec=True,
             quarantined_files=frozenset(record.file for record in manifests.quarantine),
+            resolver_enabled=resolver_enabled,
+            resource_slices=resource_slices,
         )
         for execution in outcome.executions:
             if repository.get_execution(execution.execution_id) is not None:
@@ -2277,6 +2436,15 @@ class _RunResolver:
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         """Return the stored parse quality for one paper."""
         return self._repository.get_parse_quality(run_id, paper_id)
+
+    def get_resource(
+        self,
+        run_id: str,
+        paper_id: str,
+        resource_id: str,
+    ) -> ResourceCard | None:
+        """Return one stored resource card for the linter's audit check."""
+        return self._repository.get_resource(run_id, paper_id, resource_id)
 
 
 class _CollectionResolver:
@@ -3030,6 +3198,34 @@ def _git_commit(folder: Path) -> str:
     if completed.returncode != 0 or not commit:
         return "unknown"
     return commit
+
+
+def _resolution_summary(resolution: ResourceResolution) -> dict[str, Any]:
+    """Summarize a resolution stage without any resource body."""
+    evidence_cards = sum(1 for card in resolution.cards if card.evidence_available)
+    return {
+        "enabled": True,
+        "identifiers": [item.identifier for item in resolution.identifiers],
+        "attempted": len(resolution.fetches),
+        "catalog_size": len(resolution.cards),
+        "evidence_cards": evidence_cards,
+        "failure_classes": resolution.failure_classes,
+        "note": (
+            "independent_data is available only for open, independent, in-scope "
+            "resources with a resolvable locator."
+            if evidence_cards
+            else "independent_data is unavailable: no resolved resource satisfies "
+            "the independence, access, and locator requirements."
+        ),
+    }
+
+
+def _resource_metadata(resolution: ResourceResolution) -> dict[str, Any]:
+    """Build the dossier metadata fields for the resource catalog."""
+    return {
+        "resource_resolution": _resolution_summary(resolution),
+        "resource_catalog": [card.model_dump(mode="json") for card in resolution.cards],
+    }
 
 
 def _now() -> str:

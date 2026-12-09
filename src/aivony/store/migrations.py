@@ -15,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 5
+SCHEMA_VERSION: Final[int] = 6
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -29,6 +29,8 @@ TABLES: Final[tuple[str, ...]] = (
     "derived_values",
     "check_results",
     "executions",
+    "fetches",
+    "resources",
     "model_calls",
     "quarantine",
     "manifest_versions",
@@ -47,6 +49,7 @@ CREATE TABLE IF NOT EXISTS runs (
   manifest_path TEXT,
   execution_consent TEXT NOT NULL,
   vision_enabled INTEGER NOT NULL,
+  resolve_enabled INTEGER NOT NULL DEFAULT 0,
   allow_in_repo INTEGER NOT NULL,
   too_long_policy TEXT NOT NULL,
   budget_json TEXT NOT NULL,
@@ -215,6 +218,33 @@ CREATE TABLE IF NOT EXISTS executions (
   output_summary TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS fetches (
+  fetch_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  identifier TEXT NOT NULL,
+  url TEXT NOT NULL,
+  doi TEXT,
+  resource_type TEXT,
+  license TEXT,
+  size_bytes INTEGER,
+  access_status TEXT,
+  http_status INTEGER,
+  sha256 TEXT,
+  failure_class TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resources (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  card_json TEXT NOT NULL,
+  sha256 TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, paper_id, resource_id)
+);
+
 CREATE TABLE IF NOT EXISTS model_calls (
   call_id TEXT PRIMARY KEY,
   run_id TEXT,
@@ -276,6 +306,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_spans_run_paper ON spans (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_claims_run_paper ON claims (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_executions_run_paper ON executions (run_id, paper_id);
+CREATE INDEX IF NOT EXISTS idx_fetches_run_paper ON fetches (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file ON quarantine (file);
 CREATE INDEX IF NOT EXISTS idx_quarantine_page ON quarantine (page);
 CREATE INDEX IF NOT EXISTS idx_quarantine_span ON quarantine (span_id);
@@ -400,8 +431,20 @@ def migrate(conn: sqlite3.Connection) -> None:
     _migrate_parse_quality(conn)
     _migrate_model_calls(conn)
     conn.executescript(_SCHEMA)
+    _add_missing_columns(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Add additive columns that ``CREATE TABLE IF NOT EXISTS`` cannot add.
+
+    ``runs.resolve_enabled`` arrived with the resource resolver. Existing run
+    databases keep their rows and default to resolution disabled.
+    """
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(runs)")}
+    if columns and "resolve_enabled" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN resolve_enabled INTEGER NOT NULL DEFAULT 0")
 
 
 def _migrate_parse_quality(conn: sqlite3.Connection) -> None:

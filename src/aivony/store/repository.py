@@ -30,6 +30,7 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     ExecutionRecord,
+    FetchRecord,
     FileRecord,
     IsolationTier,
     LLMCall,
@@ -40,6 +41,9 @@ from aivony.types import (
     ProviderConfig,
     QuantitativeClaim,
     QuarantineRecord,
+    ResourceAccess,
+    ResourceCard,
+    ResourceType,
     Role,
     RoleConfig,
     RunManifest,
@@ -138,10 +142,10 @@ class Repository:
                 INSERT INTO runs (
                     run_id, schema_version, pipeline_version, policy_version,
                     prompt_version, git_commit, config_hash, manifest_path,
-                    execution_consent, vision_enabled, allow_in_repo,
-                    too_long_policy, budget_json, providers_json, roles_json,
-                    input_hashes_json, started_at, ended_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    execution_consent, vision_enabled, resolve_enabled,
+                    allow_in_repo, too_long_policy, budget_json, providers_json,
+                    roles_json, input_hashes_json, started_at, ended_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     manifest.run_id,
@@ -154,6 +158,7 @@ class Repository:
                     manifest.manifest_path,
                     manifest.execution_consent,
                     int(manifest.vision_enabled),
+                    int(manifest.resolve_enabled),
                     int(manifest.allow_in_repo),
                     manifest.too_long_policy,
                     _dumps(manifest.budget.model_dump(mode="json")),
@@ -195,6 +200,7 @@ class Repository:
             roles=roles,
             execution_consent=str(row["execution_consent"]),
             vision_enabled=bool(row["vision_enabled"]),
+            resolve_enabled=bool(row["resolve_enabled"]),
             allow_in_repo=bool(row["allow_in_repo"]),
             too_long_policy=str(row["too_long_policy"]),
             budget=Budget.model_validate(_loads_object(str(row["budget_json"]))),
@@ -246,6 +252,14 @@ class Repository:
         with self.db.transaction() as conn:
             _ = conn.execute(
                 "UPDATE runs SET vision_enabled = ? WHERE run_id = ?",
+                (int(enabled), run_id),
+            )
+
+    def set_resolve_enabled(self, run_id: str, enabled: bool) -> None:
+        """Record the effective resource-resolution toggle of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET resolve_enabled = ? WHERE run_id = ?",
                 (int(enabled), run_id),
             )
 
@@ -830,6 +844,126 @@ class Repository:
             .fetchall()
         )
         return [_execution_from_row(row) for row in rows]
+
+    # Resource resolver ----------------------------------------------------
+
+    def insert_fetch(self, record: FetchRecord) -> None:
+        """Insert or replace one resource fetch attempt."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO fetches (
+                    fetch_id, run_id, paper_id, identifier, url, doi,
+                    resource_type, license, size_bytes, access_status,
+                    http_status, sha256, failure_class, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.fetch_id,
+                    record.run_id,
+                    record.paper_id,
+                    record.identifier,
+                    record.url,
+                    record.doi,
+                    None if record.resource_type is None else record.resource_type.value,
+                    record.license,
+                    record.size_bytes,
+                    None if record.access_status is None else record.access_status.value,
+                    record.http_status,
+                    record.sha256,
+                    record.failure_class,
+                    record.created_at,
+                ),
+            )
+
+    def get_fetches(self, run_id: str, paper_id: str | None = None) -> list[FetchRecord]:
+        """Read resource fetch attempts in insertion order."""
+        query = "SELECT * FROM fetches WHERE run_id = ?"
+        parameters: tuple[object, ...] = (run_id,)
+        if paper_id is not None:
+            query += " AND paper_id = ?"
+            parameters = (run_id, paper_id)
+        rows = self.db.connect().execute(query + " ORDER BY rowid", parameters).fetchall()
+        records: list[FetchRecord] = []
+        for row in rows:
+            resource_type = _optional_str(row["resource_type"])
+            access_status = _optional_str(row["access_status"])
+            records.append(
+                FetchRecord(
+                    fetch_id=str(row["fetch_id"]),
+                    run_id=str(row["run_id"]),
+                    paper_id=str(row["paper_id"]),
+                    identifier=str(row["identifier"]),
+                    url=str(row["url"]),
+                    doi=_optional_str(row["doi"]),
+                    resource_type=None if resource_type is None else ResourceType(resource_type),
+                    license=_optional_str(row["license"]),
+                    size_bytes=_optional_int(row["size_bytes"]),
+                    access_status=None if access_status is None else ResourceAccess(access_status),
+                    http_status=_optional_int(row["http_status"]),
+                    sha256=_optional_str(row["sha256"]),
+                    failure_class=_optional_str(row["failure_class"]),
+                    created_at=str(row["created_at"]),
+                )
+            )
+        return records
+
+    def insert_resource(self, run_id: str, card: ResourceCard, created_at: str) -> None:
+        """Insert or replace one resource catalog card."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO resources (
+                    run_id, paper_id, resource_id, card_json, sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    card.paper_id,
+                    card.resource_id,
+                    _dumps(card.model_dump(mode="json")),
+                    card.sha256,
+                    created_at,
+                ),
+            )
+
+    def get_resources(self, run_id: str, paper_id: str) -> list[ResourceCard]:
+        """Read a paper's resource cards in resource-ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM resources
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY resource_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [ResourceCard.model_validate(_loads_object(str(row["card_json"]))) for row in rows]
+
+    def get_resource(
+        self,
+        run_id: str,
+        paper_id: str,
+        resource_id: str,
+    ) -> ResourceCard | None:
+        """Return one stored catalog card or ``None``."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT card_json FROM resources
+                WHERE run_id = ? AND paper_id = ? AND resource_id = ?
+                """,
+                (run_id, paper_id, resource_id),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return ResourceCard.model_validate(_loads_object(str(row["card_json"])))
 
     def insert_model_call(self, call: LLMCall) -> None:
         """Insert or replace one normalized provider attempt."""

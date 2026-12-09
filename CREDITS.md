@@ -84,6 +84,18 @@ The runtime parsing stack uses PDFium through `pypdfium2` (Apache-2.0 with a
 BSD-3-Clause PDFium core) and `pdfplumber` (MIT). **PyMuPDF is not a v1
 dependency**; no AGPL-only parser is required at runtime.
 
+## External resource providers
+
+The optional resolver reads public metadata and content only from the hosts
+listed in `src/aivony/resolve/allowlist.py`: Crossref and DataCite (DOI
+metadata), GitHub (code repositories), Zenodo (records), NCBI GEO/SRA/dbGaP,
+ArrayExpress/PRIDE through EMBL-EBI, and Synapse. Their metadata and content
+remain subject to their own licenses and terms. AIvony stores fetched content
+locally for review only, records the resource license when the provider exposes
+one, and **does not redistribute fetched content** or include resource bodies in
+dossiers. No provider is bundled and no credential or API key is used by the
+resolver.
+
 ## Competition data
 
 The paper collection, supplementary files, and manifests used to test AIvony

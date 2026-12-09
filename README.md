@@ -181,6 +181,77 @@ exit code 2 before the first image when the role is missing or incapable.
 stage fall back honestly (`vision_disabled`, `model_unavailable`, or
 `not_run`), and the run still succeeds.
 
+## Resource resolver (opt-in)
+
+The resolver is **off by default**. Without `--resolve` the review makes no
+network request, the reviewer prompt is byte-for-byte the text-only prompt, and
+`independent_data` is unavailable. `--no-resolve` records an explicit refusal.
+The effective choice is written to the run manifest (`runs.resolve_enabled`) and
+the CLI text and `--json` output.
+
+```bash
+# default: no network; independent_data is unavailable
+uv run aivony review examples/mini_paper --mock
+
+# preview the in-scope identifiers without fetching anything
+uv run aivony plan examples/mini_paper --resolve
+
+# fetch only allowlisted, in-scope public resources
+uv run aivony review examples/mini_paper --resolve
+```
+
+The resolver follows competition rules 5a and 5b: it may read a public dataset,
+code repository, or record **that the visible paper cites**; it never searches
+the web, never follows a citation found inside a fetched resource, and never
+fetches a paper, commentary, peer review, correction, retraction, replication,
+or published re-analysis.
+
+**Identifiers** come only from visible spans in the paper or supplement scope
+(URLs, DOIs, and GEO/SRA/ArrayExpress/PRIDE/Synapse/EGA/dbGaP accessions).
+README files, quarantined spans, instruction-like text, out-of-scope files, and
+anything outside the classifier's visible scope are ignored.
+
+**Allowlist.** Only `https` and these hosts are read: `api.crossref.org`,
+`api.datacite.org`, `api.github.com`, `github.com`, `raw.githubusercontent.com`,
+`gist.githubusercontent.com`, `zenodo.org`/`www.zenodo.org`, the NCBI hosts,
+`www.ebi.ac.uk`, and `www.synapse.org`/`synapse.org`. Allowed resource types are
+`dataset`, `code`, and `record`; everything else is a deny-override
+(`forbidden_type`) even on an allowlisted host.
+
+**Fetch limits.** One request per in-scope identifier, at most six resources per
+paper, a 10-second timeout, a 2 MiB body cap, one redirect to another
+allowlisted HTTPS URL, a content-type check, and no authentication. A PDF is
+refused as a forbidden article. Responses are hashed (SHA-256) and cached under
+`<data_root>/cache/resources/<sha256>`; a second request for the same URL reads
+the cache. The resolver never writes to the source and never follows links
+inside a fetched body. A `--mock` run never opens a network client: identifiers
+are listed but stay unresolved, so the catalog is empty.
+
+**Failure classes** are recorded in `fetches.failure_class` and the debug/run
+events: `host_not_allowed`, `forbidden_type`, `access_controlled`, `size_cap`,
+`timeout`, `http_error`, `content_type`, `unknown_identifier`, and `parse_error`.
+A failed, controlled, forbidden, or out-of-scope fetch never becomes evidence.
+
+**Catalog, not content.** For each resource the resolver builds a deterministic
+card with its name, accessions, table names, column headers, sample sizes,
+license, access status, content hash, and a short description; unknown fields
+are marked unknown. The reviewer sees the catalog inside the paper-data fence,
+never the raw body. A bounded catalog slice is available through the
+`fetch_resource` inspector tool only while `--resolve` is on.
+
+`independent_data` requires a resource that is public, accessible, in scope,
+genuinely independent of the paper's authors, and cited with a resolvable
+locator. `independence_unknown`, `access_controlled`, `forbidden_type`, and
+`no_evidence` all block the upgrade. The linter re-checks every catalog card
+against the `resources` table, so a fabricated or controlled card cannot pass.
+
+**Data use.** Fetched content is stored locally only for the review, is not
+redistributed, and is not published in the dossier. The `fetches` and
+`resources` tables record the audit trail (URL, resolved DOI, type, license,
+size, access status, HTTP status, hash, failure class, timestamp and card), with
+no credentials and no full paper text. Credit for each external source belongs
+to its authors and provider; see [`CREDITS.md`](CREDITS.md).
+
 ## Measured run (pre-change)
 
 One real paper-01 run was measured with the `opencode` provider before the

@@ -95,11 +95,18 @@ def plan_command(
         bool,
         typer.Option("--json", help="Write one JSON document to stdout."),
     ] = False,
+    resolve: Annotated[
+        bool,
+        typer.Option(
+            "--resolve",
+            help="Preview the in-scope identifiers the resolver would attempt.",
+        ),
+    ] = False,
 ) -> None:
     """Inventory papers and estimate calls and tokens without a model call."""
     try:
         config = load_app_config()
-        report = plan(folder, manifest, config)
+        report = plan(folder, manifest, config, resolve=resolve)
     except AivonyError as error:
         print_error(error, as_json=as_json)
         raise typer.Exit(code=error.exit_code) from None
@@ -116,9 +123,15 @@ def plan_command(
             typer.echo(f"  held: {_join(paper.held)}")
             typer.echo(f"  detected code: {'yes' if paper.detected_code else 'no'}")
             typer.echo(f"  execution available: {'yes' if paper.execution_available else 'no'}")
+            if report.resolve_enabled:
+                typer.echo(f"  resource identifiers: {_join(paper.resource_identifiers)}")
             typer.echo(f"  estimated calls: {paper.estimated_calls}")
             typer.echo(f"  estimated tokens: {paper.estimated_tokens}")
         note = report.cost_note
+        if report.resolve_enabled:
+            typer.echo("resolution: enabled (identifiers previewed; no fetch performed)")
+        else:
+            typer.echo("resolution: disabled")
         if report.estimated_cost_usd is None:
             cost = "cost unavailable"
             # Avoid repeating the prefix the service already put in the note.
@@ -204,6 +217,23 @@ def review_command(
             help="Explicitly refuse code execution and record the refusal.",
         ),
     ] = False,
+    resolve: Annotated[
+        bool,
+        typer.Option(
+            "--resolve",
+            help=(
+                "Enable the allowlisted resolver for public datasets, code, or records "
+                "the paper cites. Off by default; no network request is made without it."
+            ),
+        ),
+    ] = False,
+    no_resolve: Annotated[
+        bool,
+        typer.Option(
+            "--no-resolve",
+            help="Explicitly keep the resource resolver disabled.",
+        ),
+    ] = False,
     resume: Annotated[
         Path | None,
         typer.Option(
@@ -258,7 +288,14 @@ def review_command(
                 cause="the vision toggle is a single choice",
                 fix="pass one of the two flags, or omit both to keep vision off",
             )
+        if resolve and no_resolve:
+            raise ConfigError(
+                "--resolve and --no-resolve cannot be combined",
+                cause="the resolver toggle is a single choice",
+                fix="pass one of the two flags, or omit both to keep resolution off",
+            )
         execution_consent = "allowed" if allow_exec else "refused" if no_exec else None
+        resolution_requested = True if resolve else False if no_resolve else None
         vision_enabled = vision
         config = load_app_config()
         problems = validate_app_config(config)
@@ -292,6 +329,8 @@ def review_command(
             service_kwargs["budget_usd"] = budget_usd
         if execution_consent is not None:
             service_kwargs["execution_consent"] = execution_consent
+        if resolution_requested is not None:
+            service_kwargs["resolve_enabled"] = resolution_requested
         service_kwargs["vision_enabled"] = vision_enabled
         service = ReviewService(config, **service_kwargs)  # pyright: ignore[reportArgumentType]
         resolved_out = service.resolve_out(folder)
@@ -316,6 +355,7 @@ def review_command(
         typer.echo(f"output: {result.out_dir}")
         typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
         typer.echo(f"vision: {'enabled' if result.vision_enabled else 'disabled'}")
+        typer.echo(f"resolution: {'enabled' if result.resolve_enabled else 'disabled'}")
         typer.echo(f"too-long policy: {result.too_long_policy}")
         isolation = result.isolation_tier.value
         typer.echo(f"execution: {result.execution_consent} (isolation tier: {isolation})")
@@ -604,6 +644,7 @@ def _plan_payload(report: PlanReport) -> dict[str, Any]:
                 "estimated_tokens": paper.estimated_tokens,
                 "pages_by_file": paper.pages_by_file,
                 "estimated_cost_usd": paper.estimated_cost_usd,
+                "resource_identifiers": paper.resource_identifiers,
             }
             for paper in report.papers
         ],
@@ -612,6 +653,7 @@ def _plan_payload(report: PlanReport) -> dict[str, Any]:
         "estimated_cost_usd": report.estimated_cost_usd,
         "cost_note": report.cost_note,
         "warnings": report.warnings,
+        "resolve_enabled": report.resolve_enabled,
     }
 
 
@@ -644,6 +686,7 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
         "vision_enabled": result.vision_enabled,
+        "resolve_enabled": result.resolve_enabled,
         "too_long_policy": result.too_long_policy,
         "execution_consent": result.execution_consent,
         "isolation_tier": result.isolation_tier.value,

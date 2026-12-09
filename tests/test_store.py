@@ -316,7 +316,7 @@ def test_migration_creates_schema_and_is_idempotent(db: Database) -> None:
     conn = db.connect()
     assert _scalar_int(conn, "PRAGMA user_version") == SCHEMA_VERSION
     assert _table_names(conn) == set(TABLES)
-    assert {"fetches", "resources"}.isdisjoint(_table_names(conn))
+    assert {"fetches", "resources"} <= _table_names(conn)
     assert "executions" in _table_names(conn)
     assert _scalar_str(conn, "PRAGMA journal_mode").lower() == "wal"
     assert _scalar_int(conn, "PRAGMA busy_timeout") == 5000

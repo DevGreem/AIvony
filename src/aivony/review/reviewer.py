@@ -43,6 +43,7 @@ from aivony.types import (
     Recommendation,
     RecommendationDecision,
     ReportingGap,
+    ResourceCard,
     Role,
     RunManifest,
     SourceKind,
@@ -174,12 +175,16 @@ def review_paper(
     candidate_sink: Callable[[str, EvidenceCandidate], None] | None = None,
     debug_sink: Callable[[str, dict[str, Any]], None] | None = None,
     vision_sink: Callable[[list[VisionNeed]], None] | None = None,
+    resource_spans: list[Span] | None = None,
+    resource_catalog: list[ResourceCard] | None = None,
 ) -> DossierRecord:
     """Run the reviewer call and build a dossier record for one paper.
 
     Spans from files whose tier is ``none`` (for example data documentation)
     never reach the prompt, candidates, or evidence refs. Tables and figures
-    are sent only when one of their spans is visible and eligible.
+    are sent only when one of their spans is visible and eligible. Resource
+    evidence spans are resolvable but stay out of the visible-span prompt; the
+    reviewer sees their catalog cards instead.
 
     Raises:
         ReviewError: when the response is invalid, a span or claim does not
@@ -190,6 +195,10 @@ def review_paper(
     visible_by_id: dict[str, Span] = {span.span_id: span for span in visible_spans}
     eligible_spans = [span for span in visible_spans if _span_is_eligible(span, files_by_path)]
     eligible_by_id: dict[str, Span] = {span.span_id: span for span in eligible_spans}
+    for span in resource_spans or []:
+        visible_by_id.setdefault(span.span_id, span)
+        if _span_is_eligible(span, files_by_path):
+            eligible_by_id.setdefault(span.span_id, span)
     tables = _eligible_tables(parsed.tables, eligible_by_id)
     figures = _eligible_figures(parsed.figures, eligible_by_id)
     previews = _eligible_previews(parsed.data_documents, files_by_path)
@@ -204,6 +213,7 @@ def review_paper(
         policy=policy,
         output_schema=review_response_schema(),
         vision_enabled=manifest.vision_enabled,
+        resource_catalog=resource_catalog,
     )
     try:
         response = llm.complete(Role.REVIEWER, request)

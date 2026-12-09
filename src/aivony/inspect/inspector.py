@@ -37,6 +37,7 @@ from aivony.types import (
     IsolationTier,
     LLMMessage,
     LLMRequest,
+    ResourceSlice,
     Role,
     SourceKind,
     Span,
@@ -79,6 +80,10 @@ SYSTEM_PROMPT: Final[str] = (
     '{"checks":[{"claim_id":"C1","computed":12.4,"execution_id":"X...",'
     '"file":"analysis.py","line_start":3,"line_end":3,"output":"12.4"}],"note":"..."} '
     'If no check is possible, reply {"checks":[],"note":"reason"}.'
+)
+_RESOURCE_PROMPT: Final[str] = (
+    "fetch_resource returns a bounded catalog slice of an in-scope external resource; "
+    "it never performs a network request."
 )
 
 
@@ -131,6 +136,8 @@ def run_inspector(
     quarantined_files: frozenset[str] = frozenset(),
     timeout_seconds: float = MAX_LOOP_SECONDS,
     artifact_cap_bytes: int = MAX_ARTIFACT_BYTES,
+    resolver_enabled: bool = False,
+    resource_slices: dict[str, ResourceSlice] | None = None,
 ) -> InspectorOutcome:
     """Run one bounded inspector loop and return its checks and executions."""
     targets = _targets(claims)
@@ -153,15 +160,23 @@ def run_inspector(
         paper_id=paper_id,
         allow_exec=allow_exec,
         sandbox=sandbox,
-        resolver_enabled=False,
+        resolver_enabled=resolver_enabled,
         quarantined_files=quarantined_files,
+        resource_slices=dict(resource_slices or {}),
     )
-    specs = closed_tool_specs(allow_exec=allow_exec, resolver_enabled=False)
+    specs = closed_tool_specs(allow_exec=allow_exec, resolver_enabled=resolver_enabled)
     messages: list[LLMMessage] = [
-        LLMMessage(role="system", content=SYSTEM_PROMPT),
+        LLMMessage(role="system", content=_system_prompt(resolver_enabled)),
         LLMMessage(
             role="user",
-            content=_context_message(targets, parsed, files, caps, quarantined_files),
+            content=_context_message(
+                targets,
+                parsed,
+                files,
+                caps,
+                quarantined_files,
+                sorted(resource_slices or {}),
+            ),
         ),
     ]
     executions: list[ExecutionRecord] = []
@@ -339,6 +354,7 @@ def _context_message(
     files: list[FileRecord],
     caps: Caps,
     quarantined_files: frozenset[str],
+    resource_ids: list[str] | None = None,
 ) -> str:
     """Build a bounded, visible-only context for the first inspector message."""
     by_path = {record.path: record for record in files}
@@ -373,7 +389,7 @@ def _context_message(
                 ],
             }
         )
-    payload = {
+    payload: dict[str, Any] = {
         "paper_id": parsed.paper_id,
         "execution_consent": "allowed",
         "claims": [
@@ -393,7 +409,19 @@ def _context_message(
             "executions": caps.inspector_tool_calls,
         },
     }
+    if resource_ids:
+        payload["resource_ids"] = resource_ids
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _system_prompt(resolver_enabled: bool) -> str:
+    """Return the inspector prompt with the accurate fetch_resource notice."""
+    if not resolver_enabled:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT.replace(
+        "fetch_resource is unavailable in this build.",
+        _RESOURCE_PROMPT,
+    )
 
 
 def _code_context(parsed: ParsedDocument, record: FileRecord) -> dict[str, Any]:
