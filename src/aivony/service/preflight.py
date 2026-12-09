@@ -41,6 +41,7 @@ from aivony.llm import (
     validate_capabilities,
 )
 from aivony.parse import parse_folder
+from aivony.resolve import extract_identifiers, resource_scope
 from aivony.types import AppConfig, LLMMessage, ProviderConfig, Role
 
 from .errors import PreflightError
@@ -123,6 +124,7 @@ class PlanPaper:
     estimated_tokens: int
     pages_by_file: dict[str, int] = field(default_factory=dict[str, int])
     estimated_cost_usd: float | None = None
+    resource_identifiers: list[str] = field(default_factory=list[str])
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +137,7 @@ class PlanReport:
     estimated_cost_usd: float | None = None
     cost_note: str = COST_NOTE
     warnings: list[str] = field(default_factory=list[str])
+    resolve_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,8 +288,12 @@ def plan(
     config: AppConfig,
     *,
     pricing_path: str | Path | None = None,
+    resolve: bool = False,
 ) -> PlanReport:
     """Inventory every paper and estimate calls, tokens, and cost without a model.
+
+    ``resolve`` only previews the in-scope identifiers that the optional
+    resolver would attempt; it never performs a network request.
 
     Raises:
         PreflightError: if the folder is not a readable paper collection.
@@ -313,7 +320,7 @@ def plan(
 
     papers: list[PlanPaper] = []
     for paper in ingested.papers:
-        entry, paper_warnings = _plan_paper(paper, ingested, config)
+        entry, paper_warnings = _plan_paper(paper, ingested, config, resolve=resolve)
         if table is not None and not pricing_issues:
             entry = replace(
                 entry,
@@ -339,6 +346,7 @@ def plan(
         estimated_cost_usd=estimated_cost,
         cost_note=cost_note,
         warnings=warnings,
+        resolve_enabled=resolve,
     )
 
 
@@ -346,6 +354,8 @@ def _plan_paper(
     paper: PaperFolder,
     ingested: FileManifest,
     config: AppConfig,
+    *,
+    resolve: bool = False,
 ) -> tuple[PlanPaper, list[str]]:
     """Inventory one paper, degrading to a warning when parsing fails."""
     files = [record.path for record in paper.files]
@@ -372,6 +382,20 @@ def _plan_paper(
             ),
             [warning],
         )
+
+    files_by_path = {record.path: record for record in parsed.files}
+    identifiers = (
+        [
+            item.identifier
+            for item in extract_identifiers(
+                manifests.visible_spans,
+                files_by_path,
+                scope=resource_scope(manifests.visible_spans, files_by_path),
+            )
+        ]
+        if resolve
+        else []
+    )
 
     quarantined = list(
         dict.fromkeys(
@@ -401,6 +425,7 @@ def _plan_paper(
         estimated_calls=ESTIMATED_CALLS_PER_PAPER,
         estimated_tokens=estimated_tokens,
         pages_by_file=pages_by_file,
+        resource_identifiers=identifiers,
     )
     return entry, list(manifests.warnings)
 

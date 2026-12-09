@@ -126,6 +126,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         budget_usd: float | None = None,
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
+        resolve_enabled: bool | None = None,
     ) -> ReviewService:
         return real_service(
             config,
@@ -141,6 +142,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             budget_usd=budget_usd,
             execution_consent=execution_consent,
             vision_enabled=vision_enabled,
+            resolve_enabled=resolve_enabled,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)
@@ -240,6 +242,32 @@ def test_plan_json_uses_an_explicit_manifest(
     assert payload["papers"][0]["paper_id"] == "paper"
 
 
+def test_plan_resolve_previews_in_scope_identifiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    paper_dir = tmp_path / "paper"
+    _ = shutil.copytree(_FIXTURE, paper_dir)
+    _ = (paper_dir / "supplements" / "notes.py").write_text(
+        "# Data: doi:10.5281/zenodo.12345 and GSE12345.\n", encoding="utf-8"
+    )
+    manifest = paper_dir / "sources.csv"
+    _ = manifest.write_text(
+        "file,material_type\npaper.pdf,Article PDF\nsupplements/notes.py,Supplement PDF\n",
+        encoding="utf-8",
+    )
+
+    result = _invoke(["plan", str(paper_dir), "--manifest", str(manifest), "--resolve", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["resolve_enabled"] is True
+    identifiers = payload["papers"][0]["resource_identifiers"]
+    assert "10.5281/zenodo.12345" in identifiers
+    assert "GSE12345" in identifiers
+
+
 def test_review_json_publishes_dossiers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -262,6 +290,53 @@ def test_review_json_publishes_dossiers(
     for artifact_path in artifacts.values():
         assert Path(artifact_path).is_file()
     assert "reviewing" in result.stderr
+
+
+def test_review_records_the_resolution_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    default = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "default"), "--json"])
+    enabled = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "enabled"), "--resolve", "--json"]
+    )
+    disabled = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "disabled"), "--no-resolve", "--json"]
+    )
+
+    assert default.exit_code == 0
+    assert enabled.exit_code == 0
+    assert disabled.exit_code == 0
+    assert json.loads(default.stdout)["resolve_enabled"] is False
+    assert json.loads(enabled.stdout)["resolve_enabled"] is True
+    assert json.loads(disabled.stdout)["resolve_enabled"] is False
+
+
+def test_review_refuses_conflicting_resolution_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+
+    result = _invoke(
+        [
+            "review",
+            str(_FIXTURE),
+            "--out",
+            str(tmp_path / "run"),
+            "--resolve",
+            "--no-resolve",
+            "--json",
+        ]
+    )
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert "--resolve" in payload["error"]["problem"]
 
 
 def test_review_reports_default_execution_consent(

@@ -115,6 +115,14 @@ class ResourceAccess(StrEnum):
     UNKNOWN = "unknown"
 
 
+class IndependenceStatus(StrEnum):
+    """Whether an external resource is independent of the paper's authors."""
+
+    INDEPENDENT = "independent"
+    AUTHOR = "author"
+    UNKNOWN = "unknown"
+
+
 class Role(StrEnum):
     """Model roles that can be assigned a provider."""
 

@@ -24,6 +24,7 @@ from aivony.types import (
     FileRecord,
     IsolationTier,
     LLMToolSpec,
+    ResourceSlice,
 )
 
 from .sandbox import (
@@ -126,6 +127,8 @@ class ToolContext:
     # Any quarantine record that names a file makes every tool refusal on that
     # file; the quarantine store itself is never passed to a tool.
     quarantined_files: frozenset[str] = frozenset()
+    # Bounded catalog slices prepared by the resolver; the tool never fetches.
+    resource_slices: dict[str, ResourceSlice] = field(default_factory=dict[str, ResourceSlice])
     max_rows: int = _MAX_ROWS
     max_columns: int = _MAX_COLUMNS
 
@@ -168,8 +171,9 @@ def closed_tool_specs(
             LLMToolSpec(
                 name=TOOL_FETCH_RESOURCE,
                 description=(
-                    "Fetch an external resource named in the paper. The resolver "
-                    "is optional and disabled in this build."
+                    "Return a bounded catalog slice of an in-scope external resource "
+                    "named in the paper. The resolver only reads allowlisted public "
+                    "datasets, code, or records and never fetches during the tool call."
                 ),
                 parameters=_FETCH_RESOURCE_SCHEMA,
             )
@@ -279,7 +283,7 @@ def _read_data_slice(arguments: dict[str, Any], context: ToolContext) -> ToolOut
 
 
 def _fetch_resource(arguments: dict[str, Any], context: ToolContext) -> ToolOutcome:
-    """Return ``unsupported`` until an explicit resolver is enabled."""
+    """Return a bounded catalog slice; never fetch during a tool call."""
     resource_id = _string(arguments, "resource_id")
     if resource_id is None:
         return _error(
@@ -292,10 +296,34 @@ def _fetch_resource(arguments: dict[str, Any], context: ToolContext) -> ToolOutc
             "no resource resolver is enabled; no network request was made",
             arguments,
         )
-    return _error(
+    resolved = context.resource_slices.get(resource_id)
+    if resolved is None or not resolved.in_scope:
+        return _error(
+            TOOL_FETCH_RESOURCE,
+            "unknown_identifier",
+            (
+                f"resource {resource_id!r} is not an in-scope resolved resource; "
+                "no network request was made"
+            ),
+            arguments,
+        )
+    if resolved.status != "ok":
+        return _error(
+            TOOL_FETCH_RESOURCE,
+            resolved.status,
+            (
+                f"resource {resource_id!r} is not available ({resolved.status}); "
+                "the catalog has no readable slice"
+            ),
+            arguments,
+        )
+    return _ok(
         TOOL_FETCH_RESOURCE,
-        FAILURE_UNSUPPORTED,
-        f"resource {resource_id!r} is not available from this build; no network request was made",
+        {
+            "resource_id": resource_id,
+            "slice": resolved.content,
+            "note": "catalog slice only; the raw resource body is not exposed",
+        },
         arguments,
     )
 

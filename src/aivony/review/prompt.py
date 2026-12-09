@@ -13,7 +13,8 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Final, Protocol
 
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
-from aivony.types import Claim, LLMMessage, LLMRequest, Span
+from aivony.resolve.catalog import render_card_line
+from aivony.types import Claim, LLMMessage, LLMRequest, ResourceCard, Span
 
 PROMPT_VERSION: Final[str] = "1"
 
@@ -42,6 +43,11 @@ _VISION_ENABLED_NOTICE: Final[str] = (
 _CHECKS_NOT_RUN_NOTICE: Final[str] = (
     "Data and code checks are not executed in this slice. Record the plan as "
     "`not_run` or `execution_disabled` and never present an unrun check as evidence."
+)
+_RESOURCE_CATALOG_NOTICE: Final[str] = (
+    "The RESOURCE CATALOG lists external, in-scope resources as data. Cite a card "
+    "by its evidence ID only when the resource itself supports the claim; a card "
+    "whose evidence is marked unavailable cannot support `independent_data`."
 )
 
 
@@ -171,12 +177,16 @@ def build_review_request(
     output_schema: dict[str, Any],
     *,
     vision_enabled: bool = False,
+    resource_catalog: list[ResourceCard] | None = None,
 ) -> LLMRequest:
     """Build the bounded review request over visible evidence only.
 
     ``vision_enabled`` only swaps the vision notice; the default prompt is kept
     byte for byte so text-only requests and recorded mock responses still match.
+    ``resource_catalog`` is added only when the resolver produced cards, so the
+    resolver-off prompt is unchanged.
     """
+    catalog = resource_catalog or []
     spans = [span for span in visible_spans if span.visible]
     data_lines: list[str] = [
         f"Paper ID: {_neutralize(paper_id)}",
@@ -204,6 +214,11 @@ def build_review_request(
         data_lines.extend(_render_sheet(sheet) for sheet in data_previews)
     else:
         data_lines.append("(none)")
+
+    if catalog:
+        data_lines.append("")
+        data_lines.append("RESOURCE CATALOG")
+        data_lines.extend(_neutralize(render_card_line(card)) for card in catalog)
 
     data_lines.append("")
     data_lines.append("CLAIMS")
@@ -235,7 +250,7 @@ def build_review_request(
     ]
     return LLMRequest(
         messages=[
-            LLMMessage(role="system", content=_review_system(vision_enabled)),
+            LLMMessage(role="system", content=_review_system(vision_enabled, bool(catalog))),
             LLMMessage(role="user", content="\n".join(lines)),
         ],
         response_schema=output_schema,
@@ -243,11 +258,14 @@ def build_review_request(
     )
 
 
-def _review_system(vision_enabled: bool) -> str:
-    """Return the review system prompt with the effective vision notice."""
-    if not vision_enabled:
-        return _REVIEW_SYSTEM
-    return _REVIEW_SYSTEM.replace(_VISION_DISABLED_NOTICE, _VISION_ENABLED_NOTICE)
+def _review_system(vision_enabled: bool, resource_catalog: bool = False) -> str:
+    """Return the review system prompt with the effective notices."""
+    text = _REVIEW_SYSTEM
+    if vision_enabled:
+        text = text.replace(_VISION_DISABLED_NOTICE, _VISION_ENABLED_NOTICE)
+    if resource_catalog:
+        text = f"{text}- {_RESOURCE_CATALOG_NOTICE}\n"
+    return text
 
 
 def _render_span(span: Span) -> str:

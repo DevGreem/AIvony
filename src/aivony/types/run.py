@@ -184,6 +184,7 @@ class RunManifest(BaseModel):
     roles: dict[Role, RoleConfig] = {}
     execution_consent: str = "disabled"
     vision_enabled: bool = False
+    resolve_enabled: bool = False
     allow_in_repo: bool = False
     too_long_policy: str = "stop"
     budget: Budget = Budget()

@@ -11,7 +11,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from aivony import policy
 from aivony.inspect import (
@@ -39,15 +39,20 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     FigureCaption,
+    FileLine,
     GapType,
     ImageTranscription,
+    IndependenceStatus,
     IsolationTier,
     Locator,
     PageQuality,
     PageSpan,
     PaperStatus,
     ReportingGap,
+    ResourceAccess,
+    ResourceCard,
     SectionSpan,
+    SheetCell,
     SourceKind,
     Span,
     SummaryAssertion,
@@ -1078,6 +1083,190 @@ def check_basis_refs(context: RuleContext) -> list[ValidationFinding]:
                     )
                 )
     return findings
+
+
+def check_resource_evidence(context: RuleContext) -> list[ValidationFinding]:
+    """Allow ``independent_data`` only for an accessible, independent resource.
+
+    A resource ref must match a catalog card stored for this run, be open,
+    independent, in scope, and carry a content hash. Missing, controlled,
+    forbidden, or fabricated cards are rejected, so a fetch failure can never
+    become evidence.
+    """
+    record = context.record
+    findings: list[ValidationFinding] = []
+    cards = _metadata_cards(record)
+    for entry in record.evidence_check:
+        for reference in entry.verdict.evidence_refs:
+            if reference.tier is not EvidenceTier.INDEPENDENT_DATA:
+                continue
+            findings.extend(_check_independent_reference(reference, entry.claim_id, cards, context))
+    for check in record.data_code_check.checks:
+        reference = check.evidence_ref
+        if reference is None or reference.tier is not EvidenceTier.INDEPENDENT_DATA:
+            continue
+        findings.extend(_check_independent_reference(reference, check.claim_id, cards, context))
+    return findings
+
+
+def _check_independent_reference(
+    reference: EvidenceRef,
+    claim_id: str | None,
+    cards: list[ResourceCard],
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate one reference that claims the independent-data tier."""
+    card = next(
+        (
+            candidate
+            for candidate in cards
+            if candidate.evidence_id == reference.span_id
+            or candidate.resource_id == reference.span_id
+        ),
+        None,
+    )
+    label = f"evidence for claim {claim_id}" if claim_id is not None else "evidence"
+    if card is None:
+        return [
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites {reference.span_id} at independent_data but the run "
+                    "has no matching resource catalog card"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        ]
+    findings: list[ValidationFinding] = []
+    if card.failure_class is not None:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but the fetch failed with {card.failure_class}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.access_status is not ResourceAccess.OPEN:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but its access status is {card.access_status.value}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.independence is not IndependenceStatus.INDEPENDENT:
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} at independent_data, "
+                    f"but its independence is {card.independence.value}"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if not card.in_scope:
+        findings.append(
+            _finding(
+                "independent_data",
+                f"{label} cites an out-of-scope resource {card.evidence_id}",
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if card.sha256 is None:
+        findings.append(
+            _finding(
+                "independent_data",
+                f"{label} cites resource {card.evidence_id} without a content hash",
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    if not isinstance(reference.locator, FileLine | SheetCell):
+        findings.append(
+            _finding(
+                "independent_data",
+                (
+                    f"{label} cites resource {card.evidence_id} without a locator over "
+                    "the cached resource catalog"
+                ),
+                context,
+                claim_id=claim_id,
+                span_id=reference.span_id,
+            )
+        )
+    getter = cast(Any, getattr(context.resolver, "get_resource", None))
+    if callable(getter):
+        stored = cast(
+            ResourceCard | None,
+            getter(context.run_id, context.record.paper_id, card.resource_id),
+        )
+        if stored is None:
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} cites resource {card.evidence_id} but no stored "
+                        "resource card backs it"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
+            )
+        elif (
+            stored.access_status is not card.access_status
+            or stored.independence is not card.independence
+            or stored.sha256 != card.sha256
+            or stored.failure_class != card.failure_class
+            or stored.in_scope != card.in_scope
+        ):
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} catalog card for {card.evidence_id} does not match the "
+                        "stored resource record"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
+            )
+    return findings
+
+
+def _metadata_cards(record: DossierRecord) -> list[ResourceCard]:
+    """Parse the catalog cards stored in dossier metadata, ignoring bad rows."""
+    raw = record.metadata.get("resource_catalog")
+    if not isinstance(raw, list):
+        return []
+    cards: list[ResourceCard] = []
+    for item in cast(list[object], raw):
+        if not isinstance(item, dict):
+            continue
+        try:
+            cards.append(ResourceCard.model_validate(item))
+        except ValueError:
+            continue
+    return cards
 
 
 def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
@@ -2213,6 +2402,7 @@ ALL_RULES: tuple[RuleFunction, ...] = (
     check_confidence,
     check_recommendation,
     check_basis_refs,
+    check_resource_evidence,
     check_quarantine,
     check_check_results,
     check_execution_consistency,
