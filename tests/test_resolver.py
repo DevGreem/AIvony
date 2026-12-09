@@ -384,6 +384,19 @@ def test_doi_org_url_is_normalized_to_one_doi() -> None:
     ]
 
 
+def test_extraction_drops_urls_with_credential_query_parameters() -> None:
+    span = _span(
+        "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE1&token=secret "
+        "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE2"
+    )
+
+    identifiers = extract_identifiers([span], {"paper.pdf": _file("paper.pdf")})
+
+    assert [item.identifier for item in identifiers] == [
+        "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE2"
+    ]
+
+
 def test_independence_requires_both_author_lists_and_no_overlap() -> None:
     assert assess_independence(["Ada Lovelace"], ["Alan Turing"]) is IndependenceStatus.INDEPENDENT
     assert assess_independence(["Alan Turing"], ["Alan Turing"]) is IndependenceStatus.AUTHOR
@@ -478,6 +491,48 @@ def test_journal_article_is_forbidden(tmp_path: Path) -> None:
 
     assert outcome.card is None
     assert outcome.fetch.failure_class == FAILURE_FORBIDDEN_TYPE
+
+
+def test_doi_content_that_is_a_pdf_is_forbidden(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith("https://api.crossref.org/works/"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json=_crossref_dataset(
+                    "https://raw.githubusercontent.com/example/data/main/paper.pdf"
+                ),
+            )
+        return httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF")
+
+    with Resolver(cache_dir=tmp_path / "cache", client=_client(handler)) as resolver:
+        outcome = resolver.resolve(
+            _identifier(),
+            run_id=_RUN_ID,
+            paper_id=_PAPER_ID,
+            resource_id="R1",
+            evidence_id="R1",
+        )
+
+    assert outcome.card is None
+    assert outcome.fetch.failure_class == FAILURE_FORBIDDEN_TYPE
+
+
+def test_unknown_doi_is_unknown_identifier(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    with Resolver(cache_dir=tmp_path / "cache", client=_client(handler)) as resolver:
+        outcome = resolver.resolve(
+            _identifier("10.9999/absent"),
+            run_id=_RUN_ID,
+            paper_id=_PAPER_ID,
+            resource_id="R1",
+            evidence_id="R1",
+        )
+
+    assert outcome.card is None
+    assert outcome.fetch.failure_class == "unknown_identifier"
 
 
 def test_datacite_is_used_when_crossref_has_no_record(tmp_path: Path) -> None:
@@ -978,16 +1033,26 @@ def test_fetch_tool_never_fetches_and_requires_an_in_scope_slice(tmp_path: Path)
         allow_exec=False,
         sandbox=None,
         resolver_enabled=True,
-        resource_slices={"R1": ResourceSlice(resource_id="R1", content="[R1] catalog line")},
+        resource_slices={
+            "R1": ResourceSlice(resource_id="R1", content="[R1] catalog line"),
+            "R2": ResourceSlice(
+                resource_id="R2",
+                content="[R2] out of scope",
+                in_scope=False,
+            ),
+        },
     )
 
     ok = execute_tool("fetch_resource", json.dumps({"resource_id": "R1"}), context)
     missing = execute_tool("fetch_resource", json.dumps({"resource_id": "R9"}), context)
+    outside = execute_tool("fetch_resource", json.dumps({"resource_id": "R2"}), context)
 
     assert ok.ok
     assert "catalog line" in ok.content
     assert not missing.ok
     assert "unknown_identifier" in missing.content
+    assert not outside.ok
+    assert "no network request" in outside.content
 
 
 def test_service_off_makes_no_resolver_and_records_disabled(

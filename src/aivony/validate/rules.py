@@ -52,6 +52,7 @@ from aivony.types import (
     ResourceAccess,
     ResourceCard,
     SectionSpan,
+    SheetCell,
     SourceKind,
     Span,
     SummaryAssertion,
@@ -1198,9 +1199,7 @@ def _check_independent_reference(
                 span_id=reference.span_id,
             )
         )
-    if not isinstance(reference.locator, FileLine) or not reference.locator.file.startswith(
-        "resources/"
-    ):
+    if not isinstance(reference.locator, FileLine | SheetCell):
         findings.append(
             _finding(
                 "independent_data",
@@ -1213,36 +1212,44 @@ def _check_independent_reference(
                 span_id=reference.span_id,
             )
         )
-    stored = _stored_resource(context, card.resource_id)
-    if stored is None:
-        findings.append(
-            _finding(
-                "independent_data",
-                (f"{label} cites resource {card.evidence_id} but no stored resource card backs it"),
-                context,
-                claim_id=claim_id,
-                span_id=reference.span_id,
-            )
+    getter = cast(Any, getattr(context.resolver, "get_resource", None))
+    if callable(getter):
+        stored = cast(
+            ResourceCard | None,
+            getter(context.run_id, context.record.paper_id, card.resource_id),
         )
-    elif (
-        stored.access_status is not card.access_status
-        or stored.independence is not card.independence
-        or stored.sha256 != card.sha256
-        or stored.failure_class != card.failure_class
-        or stored.in_scope != card.in_scope
-    ):
-        findings.append(
-            _finding(
-                "independent_data",
-                (
-                    f"{label} catalog card for {card.evidence_id} does not match the "
-                    "stored resource record"
-                ),
-                context,
-                claim_id=claim_id,
-                span_id=reference.span_id,
+        if stored is None:
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} cites resource {card.evidence_id} but no stored "
+                        "resource card backs it"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
             )
-        )
+        elif (
+            stored.access_status is not card.access_status
+            or stored.independence is not card.independence
+            or stored.sha256 != card.sha256
+            or stored.failure_class != card.failure_class
+            or stored.in_scope != card.in_scope
+        ):
+            findings.append(
+                _finding(
+                    "independent_data",
+                    (
+                        f"{label} catalog card for {card.evidence_id} does not match the "
+                        "stored resource record"
+                    ),
+                    context,
+                    claim_id=claim_id,
+                    span_id=reference.span_id,
+                )
+            )
     return findings
 
 
@@ -1260,14 +1267,6 @@ def _metadata_cards(record: DossierRecord) -> list[ResourceCard]:
         except ValueError:
             continue
     return cards
-
-
-def _stored_resource(context: RuleContext, resource_id: str) -> ResourceCard | None:
-    """Read the stored card when the resolver is a store repository."""
-    getter = cast(Any, getattr(context.resolver, "get_resource", None))
-    if not callable(getter):
-        return None
-    return cast(ResourceCard | None, getter(context.run_id, context.record.paper_id, resource_id))
 
 
 def check_quarantine(context: RuleContext) -> list[ValidationFinding]:

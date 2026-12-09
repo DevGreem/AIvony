@@ -118,13 +118,13 @@ The sandbox is bounded:
   that **process isolation is not a security boundary**.
 
 The inspector exposes a closed tool set: `read_data_slice` over visible,
-bounded previews; `fetch_resource` only when a resolver is enabled (this build
-reports `unsupported` and makes no network call); and `run_code` only with
-consent. Each paper is capped at 12 tool calls, 120 seconds, 100 MB, and two
-checks. A successful execution becomes a normal `CheckResult` with a
-`file_line` locator, `author_data` tier, and `internal_consistency` basis, so it
-passes through the same `apply_checks`, linter, and dossier rules as a data
-check. A failed execution is recorded with one stable class (`timeout`,
+bounded previews; `fetch_resource` only when the resolver is enabled (it returns
+a prepared catalog slice and makes no network call during the tool call); and
+`run_code` only with consent. Each paper is capped at 12 tool calls, 120 seconds,
+100 MB, and two checks. A successful execution becomes a normal `CheckResult`
+with a `file_line` locator, `author_data` tier, and `internal_consistency`
+basis, so it passes through the same `apply_checks`, linter, and dossier rules
+as a data check. A failed execution is recorded with one stable class (`timeout`,
 `exit_nonzero`, `size_cap`, `network_denied`, `missing_input`, `unsupported`,
 `sandbox_error`); a claim that depends on it becomes `Cannot be assessed` and
 is never `Contradicted` because the script failed.
@@ -803,9 +803,11 @@ uv run aivony review examples/mini_paper --mock --no-checks
   read-mostly; the optional `aivony desktop` command wraps that same UI in a
   native window instead of implementing a second one. A separate
   index/failure/settings screen is not implemented yet.
-- No inspector/resolver loop and no vision by default: figures are cited by
-  caption only unless the run passes `--vision`; figure-body claims otherwise
-  become `Cannot be assessed` with `vision_disabled`.
+- No web search or recursive citation chasing: the resolver is opt-in, reads
+  only in-scope identifiers from visible text, follows at most one allowlisted
+  redirect, and never fetches a resource inside another resource. Figures are
+  cited by caption only unless the run passes `--vision`; figure-body claims
+  otherwise become `Cannot be assessed` with `vision_disabled`.
 - The collection summary is `not_assessed` when fewer than two papers produce a
   dossier. The `summarizer` role is optional; without it the summary uses
   deterministic prose and the run continues.

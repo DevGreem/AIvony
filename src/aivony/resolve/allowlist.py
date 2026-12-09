@@ -11,7 +11,7 @@ to the source.
 from __future__ import annotations
 
 from typing import Final
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aivony.types import ResourceType
 
@@ -198,6 +198,32 @@ def is_allowed_url(url: str) -> bool:
     return check_url(url) is None
 
 
+def has_sensitive_query(url: str) -> bool:
+    """Whether a URL carries a token or a signed capability in its query."""
+    try:
+        parts = urlsplit(url)
+        names = {name.lower() for name, _value in parse_qsl(parts.query)}
+    except ValueError:
+        return False
+    return bool(names & _SENSITIVE_QUERY_NAMES)
+
+
+def redact_url(url: str) -> str:
+    """Replace credential-like query values so audit rows never keep a secret."""
+    if not has_sensitive_query(url):
+        return url
+    try:
+        parts = urlsplit(url)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return url
+    redacted = [
+        (name, "REDACTED" if name.lower() in _SENSITIVE_QUERY_NAMES else value)
+        for name, value in pairs
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(redacted), parts.fragment))
+
+
 def normalize_type(value: str | None) -> ResourceType | None:
     """Map a provider type token to an allowed resource type, if possible."""
     if value is None:
@@ -281,10 +307,12 @@ __all__ = [
     "ZENODO_API_HOST",
     "check_url",
     "content_type_allowed",
+    "has_sensitive_query",
     "host_of",
     "is_allowed_url",
     "is_forbidden_content_type",
     "is_forbidden_type",
     "normalize_type",
+    "redact_url",
     "type_for_host",
 ]

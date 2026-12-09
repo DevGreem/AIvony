@@ -105,3 +105,4 @@ class ResourceSlice(BaseModel):
     content: str
     status: str = "ok"
     truncated: bool = False
+    in_scope: bool = True

@@ -1107,6 +1107,10 @@ class ReviewService:
 
         started_at = _now()
         repository.insert_event(paths.run_id, "paper_started", {"paper_id": paper.paper_id})
+        log_event(
+            "resolution_toggle",
+            {"paper_id": paper.paper_id, "enabled": manifest.resolve_enabled},
+        )
         parsed: ParsedDocument | None = parsed_override
         manifests: PageManifests | None = manifests_override
         phase = "ingest"

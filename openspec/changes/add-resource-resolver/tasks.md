@@ -43,7 +43,7 @@
 - [x] 5.2 Add offline fixtures/stubs for Crossref/DataCite and a local allowlisted fetch; verify no test needs the public internet.
   - Evidence: `tests/test_resolver.py` uses `httpx.MockTransport` for every Crossref/DataCite/content response; no test creates a real HTTP client with `--resolve`.
 - [x] 5.3 Run `uv run pytest -q`, `uv run ruff check .`, `uv run pyright`, and `uv run openspec validate add-resource-resolver --strict`; verify all pass.
-  - Evidence: 833 passed, 15 skipped; ruff and pyright clean; OpenSpec change valid.
+  - Evidence: 839 passed, 15 skipped; ruff and pyright clean; OpenSpec change valid.
 
 ## Workflow follow-up
 

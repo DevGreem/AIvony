@@ -1,8 +1,10 @@
 """Schema migrations for the per-run SQLite store.
 
 The slice creates the review-pipeline tables from the design contract. Version 5
-adds the ``executions`` table used by the opt-in sandbox; the table is additive
-and keyed by ``execution_id``. ``check_results`` is present from version 3 for
+adds the ``executions`` table used by the opt-in sandbox; version 6 adds the
+``fetches`` and ``resources`` audit tables for the opt-in resource resolver and
+the additive ``runs.resolve_enabled`` toggle. Every migration here is additive
+and keeps existing rows. ``check_results`` is present from version 3 for
 the deterministic data checks. Columns beyond the design DDL are additive
 fields the frozen domain models already carry (``files.name``/``reason``,
 ``spans.instruction_like``/``image_hash``/``model_version``, ``claims.span_id``,

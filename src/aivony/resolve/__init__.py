@@ -21,7 +21,9 @@ from .allowlist import (
     MAX_RESOURCES_PER_PAPER,
     MAX_SECONDS,
     check_url,
+    has_sensitive_query,
     is_allowed_url,
+    redact_url,
 )
 from .catalog import build_card, render_card_line, summarize_content
 from .resolver import (
@@ -63,7 +65,9 @@ __all__ = [
     "check_url",
     "extract_identifiers",
     "extract_paper_author_surnames",
+    "has_sensitive_query",
     "is_allowed_url",
+    "redact_url",
     "render_card_line",
     "resource_scope",
     "run_resolution",

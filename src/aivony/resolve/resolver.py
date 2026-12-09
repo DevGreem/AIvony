@@ -16,7 +16,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Protocol, Self, cast
+from typing import Any, Final, Self, cast
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
@@ -57,10 +57,12 @@ from .allowlist import (
     ZENODO_API_HOST,
     check_url,
     content_type_allowed,
+    has_sensitive_query,
     host_of,
     is_forbidden_content_type,
     is_forbidden_type,
     normalize_type,
+    redact_url,
     type_for_host,
 )
 from .catalog import build_card, render_card_line
@@ -91,10 +93,6 @@ _AFFILIATION_RE: Final[re.Pattern[str]] = re.compile(
 )
 _MAX_PAPER_AUTHOR_LINES: Final[int] = 40
 _CACHE_INDEX: Final[str] = "index.json"
-
-
-class IdentifierKind(Protocol):
-    """Structural marker kept for documentation; identifiers are plain strings."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +204,7 @@ def extract_identifiers(
         candidates: list[tuple[str, str, int, int]] = []
         for match in _URL_RE.finditer(text):
             raw = _trim_url(match.group(0))
-            if raw:
+            if raw and not has_sensitive_query(raw):
                 doi_value = _doi_from_url(raw)
                 if doi_value is not None:
                     candidates.append((doi_value, "doi", match.start(), match.end()))
@@ -478,7 +476,10 @@ class Resolver:
                 metadata = _datacite_to_metadata(datacite.payload)
                 source = datacite
             else:
-                failure = datacite.failure_class or failure or FAILURE_UNKNOWN_IDENTIFIER
+                if 404 in {crossref.fetched.http_status, datacite.fetched.http_status}:
+                    failure = FAILURE_UNKNOWN_IDENTIFIER
+                else:
+                    failure = datacite.failure_class or failure or FAILURE_UNKNOWN_IDENTIFIER
         if metadata is None or source is None:
             return self._failure_outcome(
                 identifier,
@@ -536,12 +537,22 @@ class Resolver:
                 sha = content.sha256
                 content_type = content.content_type
                 access = ResourceAccess.OPEN
-                license_value = metadata.license or _license_from_response(content)
+                license_value = metadata.license
             elif content.access_status is ResourceAccess.CONTROLLED:
                 access = ResourceAccess.CONTROLLED
                 failure_class = FAILURE_ACCESS_CONTROLLED
+            elif content.failure_class == FAILURE_FORBIDDEN_TYPE:
+                return self._failure_outcome(
+                    identifier,
+                    run_id=run_id,
+                    paper_id=paper_id,
+                    url=content.url,
+                    failure=FAILURE_FORBIDDEN_TYPE,
+                    doi=doi,
+                    http_status=content.http_status,
+                    resource_type=metadata.resource_type,
+                )
             elif content.failure_class in {
-                FAILURE_FORBIDDEN_TYPE,
                 FAILURE_CONTENT_TYPE,
                 FAILURE_SIZE_CAP,
                 FAILURE_TIMEOUT,
@@ -698,7 +709,7 @@ class Resolver:
             resource_type=resource_type,
             title=None,
             description=None,
-            license=_license_from_response(fetched),
+            license=None,
             access_status=access,
             independence=independence,
             authors=[],
@@ -1086,7 +1097,7 @@ class Resolver:
                 _atomic_write(path, fetched.body)
             index = self._read_index()
             index[self._cache_key(url)] = {
-                "url": fetched.url,
+                "url": redact_url(fetched.url),
                 "sha256": fetched.sha256,
                 "content_type": fetched.content_type,
                 "http_status": fetched.http_status,
@@ -1166,8 +1177,8 @@ class Resolver:
             fetch_id=fetch_id,
             run_id=run_id,
             paper_id=paper_id,
-            identifier=identifier,
-            url=url,
+            identifier=redact_url(identifier),
+            url=redact_url(url),
             doi=doi,
             resource_type=resource_type,
             license=license,
@@ -1195,6 +1206,7 @@ class Resolver:
                 resource_id=card.evidence_id,
                 content=line,
                 status="ok" if card.evidence_available else (card.failure_class or "unavailable"),
+                in_scope=card.in_scope,
             )
             if card.evidence_available:
                 file_path = f"resources/{card.resource_id}.catalog"
@@ -1448,12 +1460,6 @@ def _first_license(value: object) -> str | None:
     return None
 
 
-def _license_from_response(fetched: _Fetched) -> str | None:
-    """Return the license only when the response itself proves it; else unknown."""
-    del fetched
-    return None
-
-
 def _is_api_host(url: str) -> bool:
     host = host_of(url)
     return host in {CROSSREF_HOST, DATACITE_HOST, GITHUB_API_HOST}
@@ -1492,12 +1498,18 @@ def _type_from_url(url: str) -> ResourceType | None:
 
 
 def _github_owner_repo(url: str) -> str | None:
-
     try:
         parts = urlsplit(url)
     except ValueError:
         return None
     pieces = [piece for piece in parts.path.split("/") if piece]
+    if (
+        parts.hostname is not None
+        and parts.hostname.lower() == GITHUB_API_HOST
+        and len(pieces) >= 3
+        and pieces[0] == "repos"
+    ):
+        pieces = pieces[1:]
     if len(pieces) < 2:
         return None
     owner, repo = pieces[0], pieces[1]
@@ -1609,7 +1621,6 @@ def _atomic_write(path: Path, payload: bytes) -> None:
 
 
 __all__ = [
-    "IdentifierKind",
     "ResolutionOutcome",
     "Resolver",
     "ResourceResolution",

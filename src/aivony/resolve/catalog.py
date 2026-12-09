@@ -221,7 +221,13 @@ def _zip_summary(body: bytes) -> tuple[list[ResourceTable], list[str], str, list
     """List archive members without decompressing their contents."""
     try:
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            names = [info.filename for info in archive.infolist() if not info.is_dir()]
+            names: list[str] = []
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                names.append(info.filename)
+                if len(names) >= _MAX_ARCHIVE_NAMES:
+                    break
     except (OSError, ValueError, zipfile.BadZipFile):
         return [], [], "", ["tables", "sample_size", "archive"]
     tables = [
@@ -420,10 +426,11 @@ def _decode(body: bytes) -> str | None:
 
 
 def _clean(value: str | None) -> str | None:
-    """Collapse whitespace and bound a free-text field."""
+    """Collapse whitespace, strip HTML, and bound a free-text field."""
     if value is None:
         return None
-    text = " ".join(value.split())
+    text = re.sub(r"<[^>]{0,500}>", " ", value)
+    text = " ".join(text.replace("<", " ").replace(">", " ").split())
     if not text:
         return None
     return text[:_MAX_DESCRIPTION_CHARS]

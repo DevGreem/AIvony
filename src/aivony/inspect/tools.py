@@ -297,7 +297,7 @@ def _fetch_resource(arguments: dict[str, Any], context: ToolContext) -> ToolOutc
             arguments,
         )
     resolved = context.resource_slices.get(resource_id)
-    if resolved is None:
+    if resolved is None or not resolved.in_scope:
         return _error(
             TOOL_FETCH_RESOURCE,
             "unknown_identifier",
