@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 from typing import Any, cast
 
+from aivony.inspect import NO_TEMPLATE_ID, apply_checks
 from aivony.policy import POLICY_VERSION
 from aivony.review import synthesize
 from aivony.types import (
     BasisCode,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimType,
@@ -637,3 +639,84 @@ def test_existing_question_for_a_gap_is_not_duplicated() -> None:
     )
 
     assert synthesize(record) is record
+
+
+def test_policy_fallback_is_recomputed_even_without_other_changes() -> None:
+    span = _span("S16", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report the statistical test.",
+        basis_refs=["C1"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.MEDIUM),
+        gaps=[gap],
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+
+    synthesized = synthesize(record)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MINOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.basis_refs == ["C1"]
+    assert recommendation.rationale == (
+        "The reviewer response omitted a recommendation; the review policy computed this "
+        "decision from the recorded verdicts and gaps."
+    )
+    assert synthesized.metadata["recommendation_source"] == "policy_fallback"
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_recomputed"] is True
+    assert _report(synthesized, _Resolver([span])) == []
+
+
+def test_policy_fallback_recomputes_after_a_non_ok_check() -> None:
+    span = _span("S17", "The reported mean score is close to the recorded value.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.MEDIUM),
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id=NO_TEMPLATE_ID,
+        inputs={"reason": "no matching template"},
+        status=CheckStatus.NO_TEMPLATE,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    checked = apply_checks(record, [check], {span.span_id: span})
+    synthesized = synthesize(checked)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.basis_refs == ["C1"]
+    assert synthesized.metadata["recommendation_source"] == "policy_fallback"
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_recomputed"] is True
+    assert _report(synthesized, _Resolver([span])) == []

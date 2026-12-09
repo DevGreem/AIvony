@@ -77,6 +77,11 @@ _WEAK_CONTRADICTION_RATIONALE: Final[str] = (
     "A contradiction resting on paper-table or transcription evidence was recorded as "
     "Cannot be assessed."
 )
+_POLICY_FALLBACK_SOURCE: Final[str] = "policy_fallback"
+_POLICY_FALLBACK_RATIONALE: Final[str] = (
+    "The reviewer response omitted a recommendation; the review policy computed this "
+    "decision from the recorded verdicts and gaps."
+)
 
 _WEAK_TIERS: Final[frozenset[EvidenceTier]] = frozenset(
     {EvidenceTier.PAPER_TABLE, EvidenceTier.TRANSCRIPTION}
@@ -188,8 +193,8 @@ def review_paper(
 
     Raises:
         ReviewError: when the response is invalid, a span or claim does not
-            resolve, evidence is ineligible, candidates are inconsistent, or
-            the recommendation is missing.
+            resolve, evidence is ineligible, candidates are inconsistent, or a
+            missing recommendation cannot be derived from the main claims.
     """
     files_by_path: dict[str, FileRecord] = {record.path: record for record in parsed.files}
     visible_by_id: dict[str, Span] = {span.span_id: span for span in visible_spans}
@@ -254,22 +259,36 @@ def review_paper(
             derived_sink(value)
 
     if review.recommendation is None:
-        raise ReviewError(
-            "missing_recommendation",
-            "the review response has no recommendation",
-        )
-    recommendation = review.recommendation
-    if changed:
-        recommendation = _recalculate_recommendation(
+        # An omitted recommendation must not fail the paper: the policy can derive
+        # it deterministically from the verdicts and gaps already recorded.
+        recommendation = _policy_recommendation(
             policy,
             active_claims,
             verdicts,
             gaps,
             parsed.parse_quality,
-            recommendation,
         )
+    else:
+        recommendation = review.recommendation
+        if changed:
+            recommendation = _recalculate_recommendation(
+                policy,
+                active_claims,
+                verdicts,
+                gaps,
+                parsed.parse_quality,
+                recommendation,
+            )
 
     instruction_spans = sorted(span.span_id for span in visible_spans if span.instruction_like)
+    metadata: dict[str, Any] = {
+        "prompt_version": PROMPT_VERSION,
+        "vision_enabled": manifest.vision_enabled,
+        "instruction_like_spans": instruction_spans,
+        "instruction_like_count": len(instruction_spans),
+    }
+    if review.recommendation is None:
+        metadata["recommendation_source"] = _POLICY_FALLBACK_SOURCE
     return DossierRecord(
         schema_version=SCHEMA_VERSION,
         policy_version=policy.POLICY_VERSION,
@@ -283,12 +302,7 @@ def review_paper(
         questions=review.questions,
         recommendation=recommendation,
         parse_quality=parsed.parse_quality,
-        metadata={
-            "prompt_version": PROMPT_VERSION,
-            "vision_enabled": manifest.vision_enabled,
-            "instruction_like_spans": instruction_spans,
-            "instruction_like_count": len(instruction_spans),
-        },
+        metadata=metadata,
     )
 
 
@@ -855,6 +869,39 @@ def _downgrade_weak_contradictions(
             )
         )
     return updated, working_gaps, changed
+
+
+def _policy_recommendation(
+    policy: ReviewPolicy,
+    claims: list[Claim],
+    verdicts: list[ClaimVerdict],
+    gaps: list[ReportingGap],
+    parse_quality: list[PageQuality],
+) -> Recommendation:
+    """Derive the recommendation an omitted reviewer response cannot provide."""
+    verdict_map = {entry.claim_id: entry.verdict for entry in verdicts}
+    decision = policy.recommendation_for(
+        claims,
+        verdict_map,
+        [],
+        reporting_gaps=gaps,
+    )
+    if decision is None:
+        # The extractor rejects a paper without main claims, so this is a
+        # defensive failure: never invent a decision without a main claim.
+        raise ReviewError(
+            "missing_recommendation",
+            "the review response has no recommendation and no main claim to derive one",
+        )
+    basis_refs = [claim.id for claim in claims if claim.is_main]
+    if not basis_refs:
+        basis_refs = [claim.id for claim in claims]
+    return Recommendation(
+        decision=decision,
+        confidence=policy.recommendation_confidence(claims, verdict_map, parse_quality),
+        rationale=_POLICY_FALLBACK_RATIONALE,
+        basis_refs=basis_refs,
+    )
 
 
 def _recalculate_recommendation(
