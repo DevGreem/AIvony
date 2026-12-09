@@ -69,12 +69,15 @@ not-available state until the extractor is extended.
 
 The service writes one JSON artifact per scope:
 
-- `<run>/reasoning/<paper_id>.json` for calls attributed to a paper;
-- `<run>/reasoning/collection.json` for run-level calls (the summarizer).
+- `<run>/.reasoning/papers/<paper_id>.json` for calls attributed to a paper;
+- `<run>/.reasoning/collection.json` for run-level calls (the summarizer).
 
 The path is derived from the run directory and the paper ID; it is not added to
 `PaperResult.dossier_paths`, so the run history backend and the published
-dossier contract do not change. The UI reads the artifact directly, as it
+dossier contract do not change. The directory is hidden (`.reasoning/`) so it
+cannot collide with a paper directory named `reasoning`, and the service skips
+an unsafe scope (empty, path separators, `.`, `..`, or `.reasoning`) instead of
+writing outside the run directory. The UI reads the artifact directly, as it
 already reads `index.md`, `collection_summary.md`, and `run_log.json`. Old runs
 and runs without reasoning have no artifact and render the not-available state.
 
@@ -125,7 +128,7 @@ selectable and copyable, like the dossier.
 
 Gateway tests use the existing local HTTP stub with a `reasoning_content`
 payload. Service tests use a fake client and a temporary out directory. UI tests
-use a fake service and write a synthetic `reasoning/*.json`. No test writes paper
+use a fake service and write a synthetic `.reasoning/*.json`. No test writes paper
 text, a key, or a competition artifact, and no test calls a provider.
 
 ## Risks / Trade-offs

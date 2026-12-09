@@ -11,19 +11,20 @@ while degrading honestly when a model returns no reasoning.
 ### Requirement: Reasoning artifacts are published per scope
 
 The service SHALL publish reasoning artifacts under the run directory when a
-provider returns non-empty reasoning: `<run>/reasoning/<paper_id>.json` for calls
-attributed to a paper, and `<run>/reasoning/collection.json` for run-level calls.
-A run with no reasoning MUST NOT produce an empty or fabricated artifact.
+provider returns non-empty reasoning: `<run>/.reasoning/papers/<paper_id>.json`
+for calls attributed to a paper, and `<run>/.reasoning/collection.json` for
+run-level calls. A run with no reasoning MUST NOT produce an empty or fabricated
+artifact.
 
 #### Scenario: A paper call returns reasoning
 
 - **WHEN** a model call attributed to a paper returns non-empty reasoning
-- **THEN** `reasoning/<paper_id>.json` contains that call
+- **THEN** `.reasoning/papers/<paper_id>.json` contains that call
 
 #### Scenario: A run-level call returns reasoning
 
 - **WHEN** the collection summarizer returns non-empty reasoning
-- **THEN** `reasoning/collection.json` contains that call and its `paper_id` is
+- **THEN** `.reasoning/collection.json` contains that call and its `paper_id` is
   null
 
 #### Scenario: No reasoning
@@ -37,6 +38,18 @@ A run with no reasoning MUST NOT produce an empty or fabricated artifact.
   reasoning
 - **THEN** the existing artifact is loaded and the new call is appended, keyed by
   its `call_id`
+
+#### Scenario: A paper named reasoning
+
+- **WHEN** a collection contains a paper whose directory is named `reasoning`
+- **THEN** its artifact lives under `.reasoning/papers/` and the paper's dossier
+  still publishes
+
+#### Scenario: A paper named collection
+
+- **WHEN** a collection contains a paper whose directory is named `collection`
+- **THEN** its artifact lives under `.reasoning/papers/` and the collection
+  summary artifact is not overwritten
 
 ### Requirement: The reasoning artifact schema is fixed
 
@@ -85,6 +98,12 @@ MUST NOT change the run outcome, the exit code, the dossier, or the errors.
 - **WHEN** a call returns more than 64,000 characters
 - **THEN** the record stores the bounded text and `truncated: true`
 
+#### Scenario: Injected or mock client
+
+- **WHEN** a client other than the real gateway returns more than 64,000
+  characters
+- **THEN** the service applies the same cap and `truncated: true`
+
 #### Scenario: Artifact cap
 
 - **WHEN** appending a call would exceed 1,000,000 total reasoning characters
@@ -131,10 +150,28 @@ text.
 - **WHEN** the artifact or a call is truncated
 - **THEN** the panel shows the truncation state next to the affected text
 
+### Requirement: The UI rejects an artifact from another run or paper
+
+The UI SHALL check the artifact's `run_id` and `paper_id` against the run and
+paper being rendered. An artifact that names a different run or paper MUST be
+shown as not available, not as the current paper's reasoning. A collection
+artifact MUST have a null `paper_id`.
+
+#### Scenario: Foreign artifact
+
+- **WHEN** a reasoning file has a `run_id` or `paper_id` that does not match the
+  view
+- **THEN** the panel shows not available and the dossier stays readable
+
+#### Scenario: Collection artifact
+
+- **WHEN** the collection artifact has a non-null `paper_id`
+- **THEN** it is not rendered as collection reasoning
+
 ### Requirement: The run page shows collection reasoning
 
 The run page SHALL show a collapsed collection-reasoning panel when
-`reasoning/collection.json` exists, with the same escaping, labels, and
+`.reasoning/collection.json` exists, with the same escaping, labels, and
 not-available behavior as the per-paper panel. It MUST NOT show the collection
 panel as a substitute for a missing per-paper panel.
 
@@ -154,7 +191,7 @@ panel as a substitute for a missing per-paper panel.
 
 Reasoning MUST NOT appear in the dossier, the JSON, the validation report, the
 run log, the evidence references, the verdicts, the confidence, or the
-recommendation. The UI SHALL read the published `reasoning/*.json` files only and
+recommendation. The UI SHALL read the published `.reasoning/*.json` files only and
 MUST NOT import the store, the parser, the reviewer, the validator, or the
 service module. The panel MUST label the text as the model's own narration, not
 evidence.

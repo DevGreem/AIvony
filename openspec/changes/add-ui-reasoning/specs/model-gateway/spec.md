@@ -30,9 +30,9 @@ reasoning is absent.
 
 The gateway SHALL cap the captured reasoning at 64,000 characters per call and
 append a truncation marker when it truncates. It MUST keep reasoning out of the
-`LLMCall` record, the prompt hash, the debug log, and every error message. It
-MUST NOT send reasoning to any service, file, or log outside the normalized
-response.
+`LLMCall` record, the prompt hash, the debug log, an error message, and the run
+log. The response cache MAY store the bounded reasoning as part of the cached
+response; no other file may receive it.
 
 #### Scenario: Truncation
 
@@ -45,6 +45,11 @@ response.
 - **WHEN** a call with reasoning is recorded
 - **THEN** the `LLMCall` row contains no reasoning text and the prompt hash is
   unchanged by the reasoning
+
+#### Scenario: Cache file
+
+- **WHEN** a response with reasoning is cached
+- **THEN** the cache entry contains the bounded reasoning and no prompt text
 
 ### Requirement: The response cache round-trips reasoning
 

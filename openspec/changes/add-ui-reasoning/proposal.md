@@ -20,8 +20,8 @@ reasoning is shown when the run view refreshes, not token by token.
   `LLMResponse` (`reasoning_content` first, then `reasoning`), capped per call,
   and store it in the response cache so a cache hit can replay it.
 - Publish per-scope reasoning artifacts under the run directory:
-  - `reasoning/<paper_id>.json` for every model call attributed to a paper;
-  - `reasoning/collection.json` for run-level calls such as the collection
+  - `.reasoning/papers/<paper_id>.json` for every model call attributed to a paper;
+  - `.reasoning/collection.json` for run-level calls such as the collection
     summarizer.
   Each record carries the role, provider, returned model, reasoning token count,
   timestamp, call ID, and the reasoning text. The artifact is append-only across
@@ -30,7 +30,7 @@ reasoning is shown when the run view refreshes, not token by token.
   and a collection-reasoning panel on the run page. The text is escaped and
   rendered as plain text; a missing artifact shows an explicit not-available
   state.
-- Keep the UI service-only and artifact-based: it reads `reasoning/*.json` from
+- Keep the UI service-only and artifact-based: it reads `.reasoning/*.json` from
   the published run directory and imports no store, service, or pipeline module.
 - Add offline tests for extraction, cache round-trip, service attribution and
   caps, UI parsing, escaping, and the unavailable state.

@@ -24,8 +24,9 @@
 
 - [x] 2.1 Add `src/aivony/service/reasoning.py` with `ReasoningRecorder`: wrap an
   `LLMClient`, mirror `begin_paper`/`begin_run_scope`, append non-empty reasoning
-  to `<run>/reasoning/<paper_id>.json` or `collection.json`, load an existing
-  artifact first, write atomically, enforce the caps, and swallow write errors.
+  to `<run>/.reasoning/papers/<paper_id>.json` or
+  `.reasoning/collection.json`, load an existing artifact first, write atomically,
+  enforce the caps, and swallow write errors.
 - [x] 2.2 Wire the recorder in `ReviewService.start` between `_client(recorder)`
   and `_BudgetedClient`; call `begin_paper` next to `CallRecorder.begin_paper`
   and `begin_run_scope` next to `CallRecorder.begin_run_scope`; do not change
@@ -47,8 +48,8 @@
   with a note for a missing, malformed, oversized, or empty artifact, and never
   raise.
 - [x] 3.3 Populate the paper view from
-  `<run>/reasoning/<paper_id>.json` and the run view from
-  `<run>/reasoning/collection.json`; keep the UI imports to `aivony.types` and
+  `<run>/.reasoning/papers/<paper_id>.json` and the run view from
+  `<run>/.reasoning/collection.json`; keep the UI imports to `aivony.types` and
   the standard library.
 - [x] 3.4 Add tests for a valid paper artifact, a valid collection artifact,
   missing, malformed, empty, and truncated cases; verify with
@@ -90,3 +91,23 @@
 - [x] 6.4 Confirm the dossier, verdicts, confidence, recommendation, run log,
   and exit codes are unchanged; confirm no key, prompt, or competition data is
   written by the tests.
+
+## 7. Review fixes
+
+- [ ] 7.1 Move the artifact directory from `reasoning/` to the hidden
+  `.reasoning/papers/` in the service, the UI, the tests, the docs, and the
+  specification, so a paper directory named `reasoning` or `collection` cannot
+  collide; skip an unsafe paper scope instead of writing outside the run
+  directory.
+- [ ] 7.2 Apply the 64,000-character per-call cap in the service recorder as
+  well, so an injected or mock client cannot bypass it; add the test.
+- [ ] 7.3 Validate the artifact's `run_id` and `paper_id` in the UI and show a
+  foreign artifact as not available.
+- [ ] 7.4 Fix the double `·` separator in the truncation metadata and assert the
+  full line; strengthen the escaping test to inspect the rendered HTML
+  (`&lt;script&gt;` present, `<script>` absent).
+- [ ] 7.5 Widen the gateway cache write guard so a serialization or encoding
+  error cannot fail a successful completion; update the spec wording that
+  allowed the cache.
+- [ ] 7.6 Re-run the full suite, ruff, pyright, and
+  `openspec validate add-ui-reasoning --strict`; re-review the diff.
