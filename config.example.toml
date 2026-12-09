@@ -18,6 +18,11 @@ execution_policy = "disabled"
 # Vision is out of scope for this slice.
 vision_enabled = false
 
+# A paper whose assembled review request exceeds this fraction of the reviewer
+# provider's max_context is treated as too_long. The default leaves room for
+# provider-side overhead.
+too_long_threshold = 0.9
+
 # Optional explicit manifest path; if omitted, AIVONY_MANIFEST and
 # <folder>/sources.csv are tried in that order.
 # manifest_path = "/path/to/sources.csv"
@@ -39,6 +44,12 @@ supports_vision = false
 supports_tools = false
 max_context = 128000
 max_output_tokens = 8192
+# Optional provider rate limits. Omit a limit when the provider does not
+# publish one; no limit means no throttling. `rpd` is persisted per UTC day
+# under <data_root>/rate_limits/.
+# rpm = 60
+# tpm = 90000
+# rpd = 1000
 
 # Example paid-tier provider (OpenAI-compatible endpoint).
 [[providers]]
@@ -82,7 +93,8 @@ data_checks_per_paper = 2
 preview_rows = 5
 preview_chars = 2000
 
-# Optional spend and time guards.
+# Optional spend and time guards. The CLI overrides --max-requests and
+# --budget-usd for one run; deadline_seconds always comes from this table.
 [budget]
 max_requests = 32
 budget_usd = 1.0

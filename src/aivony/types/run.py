@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from .enums import EvidenceTier, PaperStatus, Role
 
@@ -31,6 +31,30 @@ class ProviderConfig(BaseModel):
     supports_tools: bool = False
     max_context: int = 128000
     max_output_tokens: int | None = None
+    # Optional provider rate limits. ``None`` means the limit is unknown and is
+    # not enforced; the limiter then behaves exactly as before this feature.
+    # The short names are canonical; the long names are accepted as aliases so
+    # an explicit config can read naturally.
+    rpm: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("rpm", "requests_per_minute"),
+    )
+    tpm: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("tpm", "tokens_per_minute"),
+    )
+    rpd: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("rpd", "requests_per_day"),
+    )
+
+    @field_validator("rpm", "tpm", "rpd")
+    @classmethod
+    def _positive_limit(cls, value: int | None) -> int | None:
+        """Reject a non-positive rate limit instead of silently disabling it."""
+        if value is not None and value <= 0:
+            raise ValueError("rate limits must be positive when set")
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -98,6 +122,17 @@ class AppConfig(BaseModel):
     manifest_path: str | None = None
     execution_policy: str = "disabled"
     vision_enabled: bool = False
+    # Fraction of the provider context a request may use before the paper is
+    # considered too long. 0.9 keeps room for provider-side overhead.
+    too_long_threshold: float = 0.9
+
+    @field_validator("too_long_threshold")
+    @classmethod
+    def _valid_threshold(cls, value: float) -> float:
+        """Keep the too-long threshold in the (0, 1] interval."""
+        if not 0.0 < value <= 1.0:
+            raise ValueError("too_long_threshold must be greater than 0 and at most 1")
+        return value
 
 
 class FileRecord(BaseModel):

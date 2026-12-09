@@ -10,7 +10,9 @@ import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
+from random import uniform
 from typing import Final, NoReturn, Protocol, cast
 from uuid import uuid4
 
@@ -28,7 +30,18 @@ from openai.types.completion_usage import CompletionUsage
 from openai.types.shared_params.response_format_json_object import ResponseFormatJSONObject
 from openai.types.shared_params.response_format_json_schema import ResponseFormatJSONSchema
 
-from ..types import AppConfig, LLMCall, LLMMessage, LLMRequest, LLMResponse, ProviderConfig, Role
+from ..types import (
+    SCHEMA_VERSION,
+    AppConfig,
+    LLMCall,
+    LLMMessage,
+    LLMRequest,
+    LLMResponse,
+    ProviderConfig,
+    Role,
+)
+from .cache import CacheEntry, ResponseCache
+from .limiter import QuotaExceeded, RateLimiter
 from .pricing import PricingError, PricingTable, Tier, TokenUsage, attempt_cost
 from .providers import ResolvedProvider, resolve_provider, resolve_provider_config
 
@@ -41,6 +54,10 @@ FAILURE_QUARANTINED_TEXT = "quarantined_text"
 # Audit class for the rejected strict attempt that triggers the one-shot
 # ``json_object`` fallback. It only appears on the failed attempt record.
 FAILURE_STRICT_SCHEMA = "strict_schema_unsupported"
+
+_MAX_RATE_LIMIT_RETRIES: Final[int] = 2
+_MAX_RETRY_AFTER_SECONDS: Final[float] = 60.0
+_DEFAULT_BACKOFF_SECONDS: Final[float] = 2.0
 
 _EMPTY_USAGE: Final[TokenUsage] = TokenUsage()
 
@@ -138,11 +155,21 @@ class OpenAICompatibleClient:
         override: str | None = None,
         http_client: httpx.Client | None = None,
         pricing_table: PricingTable | None = None,
+        cache: ResponseCache | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         self._config: AppConfig = config
         self._call_sink: Callable[[LLMCall], None] | None = call_sink
         self._override: str | None = override
         self._http_client: httpx.Client | None = http_client
+        # The cache and the limiter are opt-in for a caller that constructs the
+        # client directly. A configured data root turns the real cache on so a
+        # service and a hand-built client share the same on-disk store.
+        if cache is None and config.data_root is not None:
+            cache = ResponseCache.under_data_root(config.data_root)
+            _ = cache.prune()
+        self._cache: ResponseCache | None = cache
+        self._limiter: RateLimiter | None = limiter
         # A missing or broken table must not block a run: every attempt then
         # records cost unavailable, and ``plan``/``doctor`` report the problem.
         if pricing_table is None:
@@ -181,14 +208,49 @@ class OpenAICompatibleClient:
                 prompt_hash=hash_value,
             )
 
+        cache_key = _cache_key(provider.id, model, hash_value, request.temperature)
+        entry = None if self._cache is None else self._cache.get(cache_key)
+        if entry is not None:
+            call = self._build_call(
+                role=role,
+                request=request,
+                provider_id=provider.id,
+                tier=provider.tier,
+                model=model,
+                prompt_hash_value=hash_value,
+                latency_ms=0,
+                http_status=200,
+                provider_model_version=entry.provider_model_version,
+                finish_reason=entry.finish_reason,
+                cache_hit=True,
+            )
+            self._emit(call)
+            return LLMResponse(
+                text=entry.text,
+                data=entry.data,
+                prompt_tokens=0,
+                cached_tokens=0,
+                output_tokens=0,
+                reasoning_tokens=0,
+                finish_reason=entry.finish_reason,
+                provider_model_version=entry.provider_model_version,
+                latency_ms=0,
+                call=call,
+            )
+
         resolved = resolve_provider(self._config, role, self._override)
+        self._acquire_limiter(resolved.provider, model, role, request, hash_value)
         retry_count = 0
         started = time.perf_counter()
         try:
-            completion = self._create_completion(
+            completion, retry_count, latency_ms = self._create_with_retries(
                 resolved,
                 request,
                 _response_format(role, request.response_schema, strict_schema=strict_schema),
+                role=role,
+                model=model,
+                prompt_hash_value=hash_value,
+                retry_count=retry_count,
             )
         except openai.OpenAIError as exc:
             if not strict_schema or not _is_unsupported_response_format(exc):
@@ -208,6 +270,7 @@ class OpenAICompatibleClient:
                     latency_ms=latency_ms,
                     error_class=failure_class,
                     http_status=http_status,
+                    retry_count=retry_count,
                 )
                 self._emit(call)
                 # Suppress the SDK exception: its message may echo response content.
@@ -231,15 +294,20 @@ class OpenAICompatibleClient:
                     latency_ms=_elapsed_ms(started),
                     error_class=FAILURE_STRICT_SCHEMA,
                     http_status=_status_code(exc),
+                    retry_count=retry_count,
                 )
             )
-            retry_count = 1
+            retry_count += 1
             started = time.perf_counter()
             try:
-                completion = self._create_completion(
+                completion, retry_count, latency_ms = self._create_with_retries(
                     resolved,
                     request,
                     _response_format(role, request.response_schema, strict_schema=False),
+                    role=role,
+                    model=model,
+                    prompt_hash_value=hash_value,
+                    retry_count=retry_count,
                 )
             except openai.OpenAIError as retry_exc:
                 latency_ms = _elapsed_ms(started)
@@ -270,7 +338,6 @@ class OpenAICompatibleClient:
                     prompt_hash=hash_value,
                 ) from None
 
-        latency_ms = _elapsed_ms(started)
         provider_model_version = completion.model or model
 
         if not completion.choices:
@@ -348,6 +415,34 @@ class OpenAICompatibleClient:
         )
         self._emit(call)
 
+        if self._limiter is not None and (
+            resolved.provider.tpm is not None or resolved.provider.rpd is not None
+        ):
+            self._limiter.add_tokens(
+                resolved.provider.id,
+                model,
+                usage.prompt_tokens + usage.output_tokens,
+            )
+        if self._cache is not None:
+            try:
+                _ = self._cache.put(
+                    cache_key,
+                    CacheEntry(
+                        text=text,
+                        data=data,
+                        finish_reason=finish_reason,
+                        provider_model_version=provider_model_version,
+                        prompt_tokens=usage.prompt_tokens,
+                        cached_tokens=usage.cached_tokens,
+                        output_tokens=usage.output_tokens,
+                        reasoning_tokens=usage.reasoning_tokens,
+                    ),
+                )
+            except OSError:
+                # The cache is an optimization; a broken cache directory must
+                # never turn a successful provider response into a failure.
+                pass
+
         return LLMResponse(
             text=text,
             data=data,
@@ -360,6 +455,90 @@ class OpenAICompatibleClient:
             latency_ms=latency_ms,
             call=call,
         )
+
+    def _acquire_limiter(
+        self,
+        provider: ProviderConfig,
+        model: str,
+        role: Role,
+        request: LLMRequest,
+        prompt_hash_value: str,
+    ) -> None:
+        """Reserve provider quota before the network call, or record a refusal."""
+        if self._limiter is None:
+            return
+        try:
+            self._limiter.acquire(
+                provider,
+                model,
+                tokens=_estimate_request_tokens(request),
+            )
+        except QuotaExceeded as error:
+            call = self._build_call(
+                role=role,
+                request=request,
+                provider_id=provider.id,
+                tier=provider.tier,
+                model=model,
+                prompt_hash_value=prompt_hash_value,
+                latency_ms=0,
+                error_class=FAILURE_RATE_LIMIT,
+                http_status=429,
+            )
+            self._emit(call)
+            raise error from None
+
+    def _create_with_retries(
+        self,
+        resolved: ResolvedProvider,
+        request: LLMRequest,
+        response_format: _ResponseFormat | None,
+        *,
+        role: Role,
+        model: str,
+        prompt_hash_value: str,
+        retry_count: int,
+    ) -> tuple[ChatCompletion, int, int]:
+        """Call the provider, retrying a rate limit within a hard attempt cap.
+
+        Returns the completion, the number of retries used, and the latency of
+        the successful attempt. Every failed 429 attempt is emitted as its own
+        call record with ``error_class=rate_limit``.
+        """
+        for attempt in range(_MAX_RATE_LIMIT_RETRIES + 1):
+            started = time.perf_counter()
+            try:
+                return (
+                    self._create_completion(resolved, request, response_format),
+                    retry_count,
+                    _elapsed_ms(started),
+                )
+            except openai.RateLimitError as exc:
+                delay = _retry_after_seconds(exc)
+                wait = _DEFAULT_BACKOFF_SECONDS * (attempt + 1) if delay is None else delay
+                will_retry = attempt < _MAX_RATE_LIMIT_RETRIES and wait <= _MAX_RETRY_AFTER_SECONDS
+                if not will_retry:
+                    # The outer handler records this final attempt once.
+                    raise
+                self._emit(
+                    self._build_call(
+                        role=role,
+                        request=request,
+                        provider_id=resolved.provider.id,
+                        tier=resolved.provider.tier,
+                        model=model,
+                        prompt_hash_value=prompt_hash_value,
+                        latency_ms=_elapsed_ms(started),
+                        error_class=FAILURE_RATE_LIMIT,
+                        http_status=_status_code(exc),
+                        retry_count=retry_count,
+                    )
+                )
+                if self._limiter is not None:
+                    self._limiter.note_retry_after(resolved.provider, model, wait)
+                time.sleep(wait + uniform(0.0, min(0.25, wait)))
+                retry_count += 1
+        raise AssertionError("rate-limit retry loop exhausted without a result")
 
     def _create_completion(
         self,
@@ -569,6 +748,60 @@ def _contains_quarantined_text(request: LLMRequest) -> bool:
 
 def _elapsed_ms(started: float) -> int:
     return max(0, int((time.perf_counter() - started) * 1000))
+
+
+def _cache_key(
+    provider_id: str,
+    model: str,
+    prompt_hash_value: str,
+    temperature: float,
+) -> str:
+    """Build the response-cache address for one request identity."""
+    return ResponseCache.key(
+        provider_id,
+        model,
+        prompt_hash_value,
+        SCHEMA_VERSION,
+        temperature,
+    )
+
+
+def _estimate_request_tokens(request: LLMRequest) -> int:
+    """Estimate prompt plus reserved output tokens for the TPM bucket."""
+    characters = sum(len(message.content) for message in request.messages)
+    if request.response_schema is not None:
+        characters += len(
+            json.dumps(
+                request.response_schema,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
+    prompt_tokens = (characters + 3) // 4
+    return prompt_tokens + (request.max_output_tokens or 1024)
+
+
+def _retry_after_seconds(exc: openai.OpenAIError) -> float | None:
+    """Read ``Retry-After`` from a provider error, accepting seconds or a date."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        pass
+    try:
+        retry_at = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def _is_unsupported_response_format(exc: openai.OpenAIError) -> bool:

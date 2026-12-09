@@ -21,6 +21,7 @@ from .rules import (
     check_required_sections,
     check_schema,
     check_summary_word_count,
+    check_too_long,
     check_type_disputes,
     check_verdict_vocabulary,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "check_required_sections",
     "check_schema",
     "check_summary_word_count",
+    "check_too_long",
     "check_type_disputes",
     "check_verdict_vocabulary",
     "lint",

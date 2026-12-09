@@ -28,6 +28,8 @@ from aivony.llm import (
     PricingTable,
     ProviderConfigError,
     ProviderKeyError,
+    QuotaExceeded,
+    RateLimiter,
     TokenUsage,
     entry_cost,
     load_mock_responses,
@@ -38,7 +40,7 @@ from aivony.llm import (
     validate_capabilities,
 )
 from aivony.parse import parse_folder
-from aivony.types import AppConfig, LLMMessage, Role
+from aivony.types import AppConfig, LLMMessage, ProviderConfig, Role
 
 from .errors import PreflightError
 
@@ -190,6 +192,7 @@ def doctor(
         _keys_check(config, mock=mock),
         _capabilities_check(config, mock=mock),
         _pricing_check(config, mock=mock, pricing_path=pricing_path),
+        _quota_check(config, mock=mock),
         _output_check(output_root),
     ]
     if mock:
@@ -244,6 +247,7 @@ def plan(
 
     estimated_calls = sum(entry.estimated_calls for entry in papers)
     estimated_tokens = sum(entry.estimated_tokens for entry in papers)
+    warnings.extend(_quota_warnings(config, estimated_calls, estimated_tokens))
     if pricing_issues:
         estimated_cost = None
         cost_note = "cost unavailable: " + "; ".join(pricing_issues)
@@ -508,6 +512,95 @@ def _pricing_check(
     )
 
 
+def _quota_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
+    """Report configured rate limits and whether any remaining quota is zero."""
+    if mock:
+        return DoctorCheck("quota", True, "mock mode: rate limits are not used")
+    limited = [provider for provider in config.providers if _has_limits(provider)]
+    if not limited:
+        return DoctorCheck("quota", True, "no provider rate limits configured")
+    limiter = RateLimiter(_data_root(config))
+    problems: list[str] = []
+    details: list[str] = []
+    for role in REQUIRED_ROLES:
+        try:
+            provider, model = resolve_provider_config(config, role)
+        except ProviderConfigError:
+            continue
+        if not _has_limits(provider):
+            continue
+        remaining = limiter.remaining(provider, model)
+        parts: list[str] = []
+        if remaining.rpd is not None:
+            parts.append(f"RPD {remaining.rpd}")
+            if remaining.rpd <= 0:
+                problems.append(f"role '{role.value}': daily request quota is exhausted")
+        if remaining.rpm is not None:
+            parts.append(f"RPM {remaining.rpm}")
+        if remaining.tpm is not None:
+            parts.append(f"TPM {remaining.tpm}")
+        details.append(f"role '{role.value}' ({provider.id}): " + ", ".join(parts))
+    if problems:
+        return DoctorCheck(
+            "quota",
+            False,
+            "; ".join(problems),
+            "wait for the daily counter to reset or raise the provider limit",
+        )
+    return DoctorCheck("quota", True, "; ".join(details))
+
+
+def _quota_warnings(
+    config: AppConfig,
+    estimated_calls: int,
+    estimated_tokens: int,
+) -> list[str]:
+    """Warn when the plan estimate cannot fit the remaining provider quota."""
+    limited = [provider for provider in config.providers if _has_limits(provider)]
+    if not limited:
+        return []
+    limiter = RateLimiter(_data_root(config))
+    warnings: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for role in REQUIRED_ROLES:
+        try:
+            provider, model = resolve_provider_config(config, role)
+        except ProviderConfigError:
+            continue
+        if not _has_limits(provider) or (provider.id, model) in seen:
+            continue
+        seen.add((provider.id, model))
+        remaining = limiter.remaining(provider, model)
+        if remaining.rpd is not None and estimated_calls > remaining.rpd:
+            warnings.append(
+                f"plan needs {estimated_calls} calls but provider '{provider.id}' "
+                f"has {remaining.rpd} daily requests left; the run may stop early"
+            )
+        if remaining.tpm is not None and estimated_tokens > remaining.tpm:
+            warnings.append(
+                f"plan needs {estimated_tokens} tokens but provider '{provider.id}' "
+                f"has {remaining.tpm} tokens left in the current minute"
+            )
+        if remaining.rpm is not None and estimated_calls > remaining.rpm:
+            warnings.append(
+                f"plan needs {estimated_calls} calls but provider '{provider.id}' "
+                f"has {remaining.rpm} requests left in the current minute; the gateway "
+                "will wait between calls"
+            )
+    return warnings
+
+
+def _has_limits(provider: ProviderConfig) -> bool:
+    """Whether a provider config carries at least one rate limit."""
+    return provider.rpm is not None or provider.tpm is not None or provider.rpd is not None
+
+
+def _data_root(config: AppConfig) -> Path:
+    """Resolve the data root used by the limiter counters."""
+    value = config.data_root or os.environ.get("AIVONY_DATA_ROOT") or "~/.aivony"
+    return Path(value).expanduser()
+
+
 def _utc_date() -> date:
     """Return today's UTC date for deterministic price lookups."""
     return datetime.now(UTC).date()
@@ -636,7 +729,7 @@ def _probe_check(config: AppConfig) -> DoctorCheck:
             max_output_tokens=PROBE_MAX_OUTPUT_TOKENS,
         )
         _ = client.complete(Role.EXTRACTOR, request)
-    except (LLMError, ProviderKeyError, ProviderConfigError) as error:
+    except (LLMError, ProviderKeyError, ProviderConfigError, QuotaExceeded) as error:
         message = getattr(error, "message", str(error))
         return DoctorCheck(
             "probe",

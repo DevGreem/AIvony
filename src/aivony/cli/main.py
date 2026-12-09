@@ -130,9 +130,9 @@ def plan_command(
 @app.command(name="review")
 def review_command(
     folder: Annotated[
-        Path,
+        Path | None,
         typer.Argument(help="Collection root or single paper folder."),
-    ],
+    ] = None,
     out: Annotated[
         Path | None,
         typer.Option(
@@ -162,6 +162,34 @@ def review_command(
             help="Disable deterministic data checks and record them as not run.",
         ),
     ] = False,
+    resume: Annotated[
+        Path | None,
+        typer.Option(
+            "--resume",
+            help="Continue an existing run directory; --out cannot be combined with it.",
+        ),
+    ] = None,
+    on_too_long: Annotated[
+        str | None,
+        typer.Option(
+            "--on-too-long",
+            help="Policy for a paper that exceeds the reviewer context: ask, stop, summarize.",
+        ),
+    ] = None,
+    max_requests: Annotated[
+        int | None,
+        typer.Option(
+            "--max-requests",
+            help="Override the configured max_requests for this run.",
+        ),
+    ] = None,
+    budget_usd: Annotated[
+        float | None,
+        typer.Option(
+            "--budget-usd",
+            help="Override the configured budget_usd for this run.",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Write one JSON document to stdout."),
@@ -188,16 +216,28 @@ def review_command(
         # `.`; both mean "no explicit directory" and fall back to the service
         # default. A real subdirectory such as `./run` is kept.
         out_arg = None if out is None or str(out) in {"", "."} else out
-        service = ReviewService(
-            config,
-            mock=mock,
-            allow_in_repo=allow_in_repo,
-            manifest=manifest,
-            out=out_arg,
-            debug=debug,
-        )
+        service_kwargs: dict[str, object] = {
+            "mock": mock,
+            "allow_in_repo": allow_in_repo,
+            "manifest": manifest,
+            "out": out_arg,
+            "debug": debug,
+        }
+        # Keep the plain constructor call for the default path: tests and the UI
+        # inject a factory with the original keyword set. The resilience flags
+        # are only added when the user actually passes one.
+        if resume is not None:
+            service_kwargs["resume"] = resume
+        if on_too_long is not None:
+            service_kwargs["too_long_policy"] = on_too_long
+        if max_requests is not None:
+            service_kwargs["max_requests"] = max_requests
+        if budget_usd is not None:
+            service_kwargs["budget_usd"] = budget_usd
+        service = ReviewService(config, **service_kwargs)  # pyright: ignore[reportArgumentType]
         resolved_out = service.resolve_out(folder)
-        progress(f"reviewing {folder} -> {resolved_out}")
+        source = folder if folder is not None else f"resumed {resolved_out}"
+        progress(f"reviewing {source} -> {resolved_out}")
         result = service.start(folder, checks_enabled=not no_checks)
     except AivonyError as error:
         print_error(error, as_json=as_json, debug=debug)
@@ -212,6 +252,10 @@ def review_command(
         typer.echo(f"run: {result.run_id}")
         typer.echo(f"output: {result.out_dir}")
         typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
+        typer.echo(f"too-long policy: {result.too_long_policy}")
+        typer.echo(f"cache hits: {result.cache_hits}")
+        if result.stop_reason is not None:
+            typer.echo(f"stop reason: {result.stop_reason}")
         for paper in result.papers:
             detail = f" ({paper.error})" if paper.error else ""
             typer.echo(
@@ -230,6 +274,8 @@ def review_command(
             if artifact_path is not None:
                 typer.echo(f"{label}: {artifact_path}")
         typer.echo(f"exit code: {result.exit_code}")
+    if result.resume_command is not None:
+        progress(f"resume: {result.resume_command}")
     if debug:
         out_dir = Path(result.out_dir)
         progress(f"debug log: {out_dir / 'debug.jsonl'}")
@@ -370,6 +416,10 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
         "run_id": result.run_id,
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
+        "too_long_policy": result.too_long_policy,
+        "cache_hits": result.cache_hits,
+        "stop_reason": result.stop_reason,
+        "resume_command": result.resume_command,
         "exit_code": result.exit_code,
         "artifacts": result.artifacts,
         "papers": [

@@ -11,7 +11,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, cast
 
 from aivony import policy
 from aivony.inspect import NO_TEMPLATE_ID, TEMPLATE_IDS
@@ -221,6 +221,8 @@ def check_required_sections(context: RuleContext) -> list[ValidationFinding]:
     """Ensure every required section has content, or is empty for a failure."""
     record = context.record
     findings: list[ValidationFinding] = []
+    if record.status is PaperStatus.TOO_LONG:
+        return _check_too_long_sections(record, context)
     if _is_system_record(record):
         if not _text(record.failure_reason):
             findings.append(
@@ -271,6 +273,113 @@ def check_required_sections(context: RuleContext) -> list[ValidationFinding]:
     if record.data_code_check == DataCodeCheck():
         findings.append(
             _finding("required_sections", "data and code check section is missing", context)
+        )
+    return findings
+
+
+def _check_too_long_sections(
+    record: DossierRecord,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Validate the optional sections of a too-long system record."""
+    findings: list[ValidationFinding] = []
+    if not record.sections_not_assessed:
+        findings.append(
+            _finding(
+                "required_sections",
+                "a too_long record must list the sections it did not assess",
+                context,
+            )
+        )
+    policy = _too_long_policy(record)
+    if policy == "summarize" and not record.summary.strip():
+        findings.append(
+            _finding(
+                "required_sections",
+                "a summarized too-long record needs the deterministic extract summary",
+                context,
+            )
+        )
+    if record.recommendation is not None and not record.recommendation.rationale.strip():
+        findings.append(
+            _finding(
+                "required_sections",
+                "a too-long recommendation needs a rationale",
+                context,
+            )
+        )
+    return findings
+
+
+def check_too_long(context: RuleContext) -> list[ValidationFinding]:
+    """Enforce the honesty invariants of a too-long record.
+
+    A too-long record is a system record: it can carry a deterministic summary
+    and a capped recommendation, but it may not claim a verdict for a section it
+    recorded as not assessed, and its confidence may not exceed ``medium``.
+    """
+    record = context.record
+    if record.status is not PaperStatus.TOO_LONG:
+        return []
+    findings: list[ValidationFinding] = []
+    if record.failure_reason is None or not record.failure_reason.strip():
+        findings.append(
+            _finding(
+                "too_long",
+                "a too_long record needs a failure_reason",
+                context,
+            )
+        )
+    if not record.sections_not_assessed:
+        findings.append(
+            _finding(
+                "too_long",
+                "a too_long record must list the sections it did not assess",
+                context,
+            )
+        )
+    missing = {section.strip().lower() for section in record.sections_not_assessed}
+    policy = _too_long_policy(record)
+    if policy == "stop":
+        if record.main_claims or record.evidence_check:
+            findings.append(
+                _finding(
+                    "too_long",
+                    "a stop record must not carry claims or verdicts for unassessed text",
+                    context,
+                )
+            )
+        if record.recommendation is not None:
+            findings.append(
+                _finding(
+                    "too_long",
+                    "a stop record must not carry a recommendation",
+                    context,
+                )
+            )
+    for claim in record.main_claims:
+        span = context.resolver.get_span(claim.span_id) if claim.span_id is not None else None
+        if span is None or span.section is None:
+            continue
+        section = span.section.strip().lower()
+        if section in missing:
+            findings.append(
+                _finding(
+                    "too_long",
+                    f"claim {claim.id} cites the unassessed section {span.section!r}",
+                    context,
+                    claim_id=claim.id,
+                    span_id=claim.span_id,
+                )
+            )
+    recommendation = record.recommendation
+    if recommendation is not None and recommendation.confidence is Confidence.HIGH:
+        findings.append(
+            _finding(
+                "too_long",
+                "a too-long recommendation confidence is capped at medium",
+                context,
+            )
         )
     return findings
 
@@ -814,6 +923,10 @@ def check_confidence(context: RuleContext) -> list[ValidationFinding]:
 def check_recommendation(context: RuleContext) -> list[ValidationFinding]:
     """Compare the recorded recommendation with the deterministic function."""
     record = context.record
+    if record.status is PaperStatus.TOO_LONG:
+        # A partial extract cannot reproduce the full policy decision; the cap
+        # and the no-fabricated-coverage rule are enforced by ``check_too_long``.
+        return []
     if _is_system_record(record):
         if record.recommendation is not None:
             return [
@@ -1704,6 +1817,15 @@ def _is_system_record(record: DossierRecord) -> bool:
     return record.status is not PaperStatus.OK
 
 
+def _too_long_policy(record: DossierRecord) -> str:
+    """Return the recorded too-long policy, defaulting to ``stop``."""
+    value = record.metadata.get("too_long")
+    if not isinstance(value, dict):
+        return "stop"
+    policy = cast(dict[str, object], value).get("policy")
+    return policy if isinstance(policy, str) else "stop"
+
+
 def _finding(
     rule: str,
     message: str,
@@ -1953,6 +2075,7 @@ def _collection_finding(
 ALL_RULES: tuple[RuleFunction, ...] = (
     check_schema,
     check_required_sections,
+    check_too_long,
     check_summary_word_count,
     check_locator_resolution,
     check_placeholder_resolution,

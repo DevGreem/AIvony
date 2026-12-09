@@ -89,6 +89,39 @@ def test_provider_config_parses_the_strict_schema_flag(tmp_path: Path) -> None:
     assert config.providers[0].supports_json_schema is True
 
 
+def test_config_parses_rate_limits_and_too_long_threshold(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "max_context = 8192",
+        "max_context = 8192\nrpm = 60\ntpm = 90000\nrpd = 1000",
+        1,
+    ).replace(
+        "vision_enabled = true",
+        "vision_enabled = true\ntoo_long_threshold = 0.75",
+        1,
+    )
+    config = load_app_config(_write_config(tmp_path, text))
+
+    provider = config.providers[0]
+    assert provider.rpm == 60
+    assert provider.tpm == 90000
+    assert provider.rpd == 1000
+    assert config.too_long_threshold == pytest.approx(0.75)
+
+
+def test_config_rejects_an_out_of_range_too_long_threshold(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "vision_enabled = true",
+        "vision_enabled = true\ntoo_long_threshold = 1.5",
+        1,
+    )
+
+    with pytest.raises(ConfigError) as raised:
+        load_app_config(_write_config(tmp_path, text))
+
+    assert "too_long_threshold" in raised.value.problem
+    assert "0.9" in raised.value.fix
+
+
 def test_load_app_config_uses_aivony_config_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
