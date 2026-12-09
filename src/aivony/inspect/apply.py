@@ -4,8 +4,11 @@
 against the visible spans, materializes an :class:`EvidenceRef` when the result
 is valid, and applies the support, contradiction, or cannot-assess rule. A
 result that cannot be resolved is kept in the data/code section as ``failed``
-and never changes a verdict. Every main-verdict change is recorded in
-``metadata["checks"]`` (including the prior verdict) and marks confidence stale.
+and never changes a verdict. A non-ok supplementary check does not downgrade a
+``Verified`` claim whose cited evidence already satisfies the matrix; the check
+is recorded under ``metadata["checks"]["not_applied_due_to_existing_evidence"]``.
+Every main-verdict change is recorded in ``metadata["checks"]`` (including the
+prior verdict) and marks confidence stale.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from aivony.types import (
     CheckResult,
     CheckStatus,
     Claim,
+    ClaimType,
     ClaimVerdict,
     Confidence,
     DataCodeCheck,
@@ -28,6 +32,7 @@ from aivony.types import (
     PaperStatus,
     Recommendation,
     ReportingGap,
+    SourceKind,
     Span,
     VerdictReason,
     VerdictRecord,
@@ -98,9 +103,11 @@ def apply_checks(
     A check changes a verdict only when its status is ``ok``, it carries a valid
     tier and basis code, and its locator resolves to a visible stored span whose
     text hash matches. A non-ok check that a claim depends on downgrades that
-    claim to ``Cannot be assessed``. A contradiction becomes a scientific
-    ``Contradicted`` only for author, processed, or independent data; a weaker
-    tier leaves the verdict in place and records a data-integrity gap.
+    claim to ``Cannot be assessed``; a claim whose existing citation already
+    satisfies the matrix keeps its verdict and the check is logged as not
+    applied. A contradiction becomes a scientific ``Contradicted`` only for
+    author, processed, or independent data; a weaker tier leaves the verdict in
+    place and records a data-integrity gap.
 
     Applying the same checks twice returns the record unchanged.
     """
@@ -114,6 +121,8 @@ def apply_checks(
         and cast(dict[str, Any], previous).get("applied_ids") == check_ids
     ):
         return record
+
+    not_applied: list[dict[str, str]] = []
 
     by_locator: dict[str, Span] = {
         locator_stable_str(span.to_locator()): span for span in spans_by_id.values() if span.visible
@@ -171,6 +180,19 @@ def apply_checks(
             # verdict; it is kept as failed for audit only.
             continue
 
+        if _has_matrix_support(claim, verdict):
+            # A supplementary check that did not run cannot overturn evidence the
+            # reviewer already cited and the matrix already accepts. Keep the
+            # verdict, record the check as not applied, and add no gap.
+            not_applied.append(
+                {
+                    "claim_id": claim.id,
+                    "check_id": effective.check_id,
+                    "status": effective.status.value,
+                }
+            )
+            continue
+
         downgraded = _downgrade(effective, verdict)
         if downgraded is None:
             continue
@@ -193,7 +215,12 @@ def apply_checks(
             )
 
     if not verdict_changes and not new_gaps and not evidence_added:
-        return _with_section(record, resolved_checks, applied_ids=check_ids)
+        return _with_section(
+            record,
+            resolved_checks,
+            applied_ids=check_ids,
+            not_applied=not_applied,
+        )
 
     entries = [
         ClaimVerdict(claim_id=entry.claim_id, verdict=verdicts.get(entry.claim_id, entry.verdict))
@@ -232,6 +259,7 @@ def apply_checks(
         "confidence_stale": bool(main_changed or main_downgraded),
         "summary_regenerated": bool(main_changed),
         "recommendation_recomputed": recommendation_recomputed,
+        "not_applied_due_to_existing_evidence": _not_applied_meta(not_applied),
     }
     metadata: dict[str, Any] = dict(record.metadata)
     metadata["checks"] = checks_meta
@@ -253,6 +281,7 @@ def _with_section(
     checks: list[CheckResult],
     *,
     applied_ids: list[str],
+    not_applied: list[dict[str, str]],
 ) -> DossierRecord:
     """Return the record with the check section and applied-id marker only."""
     metadata: dict[str, Any] = dict(record.metadata)
@@ -264,6 +293,7 @@ def _with_section(
         "confidence_stale": False,
         "summary_regenerated": False,
         "recommendation_recomputed": False,
+        "not_applied_due_to_existing_evidence": _not_applied_meta(not_applied),
     }
     return record.model_copy(
         update={
@@ -320,6 +350,54 @@ def _invalid(check: CheckResult, reason: str) -> CheckResult:
             "evidence_ref": None,
         }
     )
+
+
+def _has_matrix_support(claim: Claim, verdict: VerdictRecord) -> bool:
+    """Whether the current ``Verified`` verdict already meets the evidence matrix.
+
+    Only a matching, non-vision reference whose tier and basis satisfy the policy
+    counts. A ``Verified`` verdict without that support keeps the historical
+    downgrade behavior for a check that did not run.
+    """
+    if verdict.value is not VerdictValue.VERIFIED or claim.claim_type is None:
+        return False
+    basis = _support_basis(claim.claim_type, verdict)
+    return any(
+        reference.matches_claim is True
+        and reference.source_kind is not SourceKind.VISION_TRANSCRIPTION
+        and policy_module.verified_allowed(claim.claim_type, reference.tier, basis)
+        for reference in verdict.evidence_refs
+    )
+
+
+def _support_basis(claim_type: ClaimType, verdict: VerdictRecord) -> BasisCode:
+    """Return the basis the matrix should evaluate for an existing citation.
+
+    A reviewer can omit the basis code for a descriptive claim whose support is
+    the paper's own table or a transcription. Synthesis records the conservative
+    ``internal_consistency`` fallback; evaluating it here too keeps both stages
+    consistent so a non-ok check cannot degrade support the matrix already
+    accepts.
+    """
+    if verdict.basis_code is not BasisCode.NONE:
+        return verdict.basis_code
+    table_support = any(
+        reference.matches_claim is True
+        and reference.source_kind is not SourceKind.VISION_TRANSCRIPTION
+        and reference.tier in {EvidenceTier.PAPER_TABLE, EvidenceTier.TRANSCRIPTION}
+        for reference in verdict.evidence_refs
+    )
+    if claim_type is ClaimType.DESCRIPTIVE and table_support:
+        return BasisCode.INTERNAL_CONSISTENCY
+    return BasisCode.NONE
+
+
+def _not_applied_meta(not_applied: list[dict[str, str]]) -> dict[str, list[str]]:
+    """Summarize the checks kept out of the verdict because support already existed."""
+    return {
+        "claim_ids": list(dict.fromkeys(entry["claim_id"] for entry in not_applied)),
+        "check_ids": list(dict.fromkeys(entry["check_id"] for entry in not_applied)),
+    }
 
 
 def _support(

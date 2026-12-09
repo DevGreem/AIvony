@@ -28,6 +28,7 @@ from aivony.types import (
     AppConfig,
     BasisCode,
     Caps,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimType,
@@ -553,7 +554,7 @@ def test_apply_weak_mismatch_stays_a_finding() -> None:
     assert applied.metadata["checks"]["verdict_changes"] == []
 
 
-def test_apply_unrun_and_failed_checks_downgrade_with_the_right_reason(tmp_path: Path) -> None:
+def test_apply_non_ok_checks_downgrade_only_unsupported_claims(tmp_path: Path) -> None:
     parsed = _fixture_parsed("groups.csv")
     claim = _claim(text="The mean score was 12.4 in the intervention group.", value=12.4)
     spans = _spans_by_id(parsed)
@@ -579,10 +580,19 @@ def test_apply_unrun_and_failed_checks_downgrade_with_the_right_reason(tmp_path:
         confidence=Confidence.HIGH,
         refs=[strong_ref],
     )
-    applied_strong = apply_checks(_record(claim, verdict=prior_strong), unrun, spans)
+    strong_record = _record(claim, verdict=prior_strong)
+    applied_strong = apply_checks(strong_record, unrun, spans)
+    # A valid cited reference survives a check that did not run; the check is
+    # recorded as not applied instead of becoming a no_evidence gap.
+    assert applied_strong.evidence_check[0].verdict.value is VerdictValue.VERIFIED
     assert applied_strong.evidence_check[0].verdict.evidence_confidence is Confidence.HIGH
-    assert applied_strong.recommendation is not None
-    assert applied_strong.recommendation.confidence is Confidence.MEDIUM
+    assert applied_strong.reporting_gaps == strong_record.reporting_gaps
+    assert applied_strong.recommendation == strong_record.recommendation
+    skipped = cast(dict[str, Any], applied_strong.metadata["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped["check_ids"] == [unrun[0].check_id]
+    assert skipped["claim_ids"] == [claim.id]
 
     _ = shutil.copyfile(_CHECKS / "unreadable.bin", tmp_path / "unreadable.xlsx")
     failed_records = [_file("unreadable.xlsx", EvidenceTier.AUTHOR_DATA)]
@@ -606,6 +616,119 @@ def test_apply_unrun_and_failed_checks_downgrade_with_the_right_reason(tmp_path:
     assert (
         applied_disabled.evidence_check[0].verdict.reason_code is VerdictReason.EXECUTION_DISABLED
     )
+
+
+def test_apply_failed_check_keeps_a_verified_claim_with_valid_evidence() -> None:
+    parsed = _fixture_parsed("groups.csv")
+    claim = _claim(text="The mean score was 12.4 in the intervention group.", value=12.4)
+    span = parsed.spans[0]
+    reference = EvidenceRef(
+        span_id=span.span_id,
+        locator=span.to_locator(),
+        text=span.text,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.FILE,
+        matches_claim=True,
+    )
+    prior = _verdict(
+        value=VerdictValue.VERIFIED,
+        reason=VerdictReason.EVIDENCE_SUPPORTS,
+        confidence=Confidence.HIGH,
+        refs=[reference],
+    )
+    record = _record(claim, verdict=prior, decision=RecommendationDecision.ACCEPT)
+    failed = CheckResult(
+        check_id="K1",
+        claim_id=claim.id,
+        template_id="group_comparison",
+        inputs={"reason": "unreadable_data: bad zip"},
+        status=CheckStatus.FAILED,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    applied = apply_checks(record, [failed], _spans_by_id(parsed))
+
+    assert applied.evidence_check[0].verdict == prior
+    assert applied.data_code_check.checks[0].status is CheckStatus.FAILED
+    assert applied.reporting_gaps == record.reporting_gaps
+    assert applied.recommendation == record.recommendation
+    skipped = cast(dict[str, Any], applied.metadata["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped["check_ids"] == ["K1"]
+    assert skipped["claim_ids"] == [claim.id]
+    assert cast(dict[str, Any], applied.metadata["checks"])["verdict_changes"] == []
+    assert cast(dict[str, Any], applied.metadata["checks"])["gap_ids"] == []
+    assert apply_checks(applied, [failed], _spans_by_id(parsed)) == applied
+
+
+def test_apply_failed_check_downgrades_a_verified_claim_without_evidence() -> None:
+    parsed = _fixture_parsed("groups.csv")
+    claim = _claim(text="The mean score was 12.4 in the intervention group.", value=12.4)
+    prior = _verdict(
+        value=VerdictValue.VERIFIED,
+        reason=VerdictReason.EVIDENCE_SUPPORTS,
+        confidence=Confidence.HIGH,
+    )
+    failed = CheckResult(
+        check_id="K1",
+        claim_id=claim.id,
+        template_id="group_comparison",
+        inputs={"reason": "unreadable_data: bad zip"},
+        status=CheckStatus.FAILED,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    applied = apply_checks(_record(claim, verdict=prior), [failed], _spans_by_id(parsed))
+
+    verdict = applied.evidence_check[0].verdict
+    assert verdict.value is VerdictValue.CANNOT_ASSESS
+    assert verdict.reason_code is VerdictReason.EVIDENCE_UNREADABLE
+    assert applied.reporting_gaps[0].gap_type is GapType.MISSING_INFORMATION
+    skipped = cast(dict[str, Any], applied.metadata["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped == {"claim_ids": [], "check_ids": []}
+
+
+def test_apply_ok_match_adds_evidence_to_an_already_verified_claim() -> None:
+    parsed = _fixture_parsed("groups.csv")
+    claim = _claim(text="The mean score was 12.4 in the intervention group.", value=12.4)
+    span = parsed.spans[0]
+    prior_reference = EvidenceRef(
+        span_id=span.span_id,
+        locator=span.to_locator(),
+        text=span.text,
+        tier=EvidenceTier.PAPER_TABLE,
+        source_kind=SourceKind.TEXT,
+        matches_claim=True,
+    )
+    prior = _verdict(
+        value=VerdictValue.VERIFIED,
+        reason=VerdictReason.EVIDENCE_SUPPORTS,
+        confidence=Confidence.MEDIUM,
+        refs=[prior_reference],
+    ).model_copy(update={"basis_code": BasisCode.INTERNAL_CONSISTENCY})
+    checks = run_checks(
+        parsed,
+        [claim],
+        [_file("groups.csv", EvidenceTier.AUTHOR_DATA)],
+        Caps(),
+    )
+
+    applied = apply_checks(_record(claim, verdict=prior), checks, _spans_by_id(parsed))
+
+    verdict = applied.evidence_check[0].verdict
+    assert verdict.value is VerdictValue.VERIFIED
+    assert len(verdict.evidence_refs) == 2
+    assert verdict.evidence_refs[0] == prior_reference
+    assert verdict.evidence_refs[1].tier is EvidenceTier.AUTHOR_DATA
+    assert verdict.evidence_confidence is Confidence.MEDIUM
+    assert cast(list[str], applied.metadata["checks"]["evidence_added"]) == [claim.id]
 
 
 def test_apply_invalid_locator_does_not_change_a_verdict() -> None:
@@ -785,10 +908,17 @@ def test_service_no_checks_records_not_run_and_keeps_lint_clean(
         for entry in cast(list[Any], payload["evidence_check"])
         if cast(dict[str, Any], entry)["claim_id"] == "C1"
     )
-    assert cast(dict[str, Any], verdict)["value"] == "Cannot be assessed"
+    # The reviewer already cited paper-table evidence, so disabling the optional
+    # check does not erase a support the matrix accepts.
+    assert cast(dict[str, Any], verdict)["value"] == "Verified"
+    assert cast(dict[str, Any], verdict)["basis_code"] == "internal_consistency"
+    skipped = cast(dict[str, Any], payload["metadata"]["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped["check_ids"] == [cast(dict[str, Any], checks[0])["check_id"]]
 
 
-def test_service_failed_check_downgrades_and_passes_lint(
+def test_service_failed_check_keeps_existing_paper_evidence(
     tmp_path: Path,
     fixture_llm: LLMClient,
 ) -> None:
@@ -812,8 +942,12 @@ def test_service_failed_check_downgrades_and_passes_lint(
         for entry in cast(list[Any], payload["evidence_check"])
         if cast(dict[str, Any], entry)["claim_id"] == "C1"
     )
-    assert cast(dict[str, Any], verdict)["value"] == "Cannot be assessed"
-    assert cast(dict[str, Any], verdict)["reason_code"] == "evidence_unreadable"
+    assert cast(dict[str, Any], verdict)["value"] == "Verified"
+    assert cast(dict[str, Any], verdict)["basis_code"] == "internal_consistency"
+    skipped = cast(dict[str, Any], payload["metadata"]["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped["check_ids"] == [cast(dict[str, Any], checks[0])["check_id"]]
 
 
 def test_cli_no_checks_flag_reaches_the_service_and_json(
