@@ -127,6 +127,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
         resolve_enabled: bool | None = None,
+        no_cache: bool = False,
     ) -> ReviewService:
         return real_service(
             config,
@@ -143,6 +144,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             execution_consent=execution_consent,
             vision_enabled=vision_enabled,
             resolve_enabled=resolve_enabled,
+            no_cache=no_cache,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)
@@ -314,6 +316,62 @@ def test_review_records_the_resolution_toggle(
     assert json.loads(default.stdout)["resolve_enabled"] is False
     assert json.loads(enabled.stdout)["resolve_enabled"] is True
     assert json.loads(disabled.stdout)["resolve_enabled"] is False
+
+
+def test_review_help_documents_the_cache_bypass() -> None:
+    result = _invoke(["review", "--help"])
+
+    assert result.exit_code == 0
+    assert "--no-cache" in result.stdout
+    assert "cache" in result.stdout.lower()
+
+
+def test_review_forwards_the_cache_bypass_to_the_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    captured: list[bool] = []
+    real_service = _REAL_REVIEW_SERVICE
+
+    def factory(
+        config: AppConfig,
+        *,
+        mock: bool,
+        allow_in_repo: bool,
+        manifest: str | Path | None,
+        out: str | Path | None,
+        debug: bool,
+        vision_enabled: bool | None = None,
+        resolve_enabled: bool | None = None,
+        no_cache: bool = False,
+    ) -> ReviewService:
+        captured.append(no_cache)
+        return real_service(
+            config,
+            mock=mock,
+            allow_in_repo=allow_in_repo,
+            manifest=manifest,
+            out=out,
+            debug=debug,
+            llm=fixture_llm,
+            vision_enabled=vision_enabled,
+            resolve_enabled=resolve_enabled,
+            no_cache=no_cache,
+        )
+
+    monkeypatch.setattr(main_module, "ReviewService", factory)
+
+    default = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "default"), "--json"])
+    bypassed = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "bypassed"), "--no-cache", "--json"]
+    )
+
+    assert default.exit_code == 0
+    assert bypassed.exit_code == 0
+    assert captured == [False, True]
+    assert json.loads(bypassed.stdout)["cache_hits"] == 0
 
 
 def test_review_refuses_conflicting_resolution_flags(

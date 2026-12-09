@@ -848,10 +848,12 @@ def test_service_mock_uses_make_client_without_a_key(
         mock: bool,
         responses_path: Path | None = None,
         call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
     ) -> LLMClient:
         captured["mock"] = mock
         captured["responses_path"] = responses_path
         captured["call_sink"] = call_sink
+        captured["use_cache"] = use_cache
         return fixture_llm
 
     monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
@@ -863,6 +865,47 @@ def test_service_mock_uses_make_client_without_a_key(
     assert captured["mock"] is True
     assert captured["responses_path"] == responses
     assert captured["call_sink"] is not None
+    assert captured["use_cache"] is True
+
+
+@pytest.mark.parametrize(
+    ("no_cache", "expected"),
+    [(False, True), (True, False)],
+)
+def test_service_forwards_the_cache_bypass_to_make_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+    no_cache: bool,
+    expected: bool,
+) -> None:
+    captured: dict[str, object] = {}
+    responses = tmp_path / "mock.json"
+    _ = responses.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(responses))
+
+    def fake_make_client(
+        config: AppConfig,
+        *,
+        mock: bool,
+        responses_path: Path | None = None,
+        call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
+    ) -> LLMClient:
+        captured["use_cache"] = use_cache
+        return fixture_llm
+
+    monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
+
+    result = ReviewService(
+        _config(tmp_path),
+        mock=True,
+        out=tmp_path / "run",
+        no_cache=no_cache,
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert captured["use_cache"] is expected
 
 
 def test_service_mock_missing_responses_fails_preflight(

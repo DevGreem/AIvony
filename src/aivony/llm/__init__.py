@@ -51,25 +51,31 @@ def make_client(
     call_sink: Callable[[LLMCall], None] | None = None,
     cache: ResponseCache | None = None,
     limiter: RateLimiter | None = None,
+    use_cache: bool = True,
 ) -> LLMClient:
     """Build the real or mock client without reading a provider key in mock mode.
 
     Mock responses come from ``responses_path``, then ``AIVONY_MOCK_RESPONSES``,
     then the repository's ``tests/fixtures/mock_responses.json`` when present.
     The real client gets the response cache and the rate limiter, both rooted at
-    the configured data root; the mock client never uses either.
+    the configured data root; the mock client never uses either. ``use_cache``
+    set to ``False`` bypasses the cache entirely: nothing is created, read, or
+    written, and the client is told not to auto-create it from ``data_root``.
     """
 
     if not mock:
         data_root = _data_root(config)
-        real_cache = cache if cache is not None else ResponseCache.under_data_root(data_root)
+        real_cache: ResponseCache | None = None
+        if use_cache:
+            real_cache = cache if cache is not None else ResponseCache.under_data_root(data_root)
+            _ = real_cache.prune()
         real_limiter = limiter if limiter is not None else RateLimiter(data_root)
-        _ = real_cache.prune()
         return OpenAICompatibleClient(
             config,
             call_sink=call_sink,
             cache=real_cache,
             limiter=real_limiter,
+            use_cache=use_cache,
         )
 
     path = responses_path if responses_path is not None else _default_mock_responses_path()

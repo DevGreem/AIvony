@@ -65,6 +65,7 @@ def _run(
     *,
     exit_code: int = 0,
     errors: list[str] | None = None,
+    cache_hits: int = 0,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -73,6 +74,7 @@ def _run(
         papers=papers,
         exit_code=exit_code,
         errors=[] if errors is None else errors,
+        cache_hits=cache_hits,
     )
 
 
@@ -94,6 +96,20 @@ def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
     assert "Readable" in (view.papers[0].markdown.text or "")
     assert view.papers[1].json_artifact.available
     assert view.errors == ()
+
+
+def test_run_view_copies_the_cache_hits_and_options_default_to_on(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+
+    cached = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)], cache_hits=2))
+    uncached = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert cached.cache_hits == 2
+    assert uncached.cache_hits == 0
+    assert RunOptions().use_cache is True
+    assert RunOptions(use_cache=False).use_cache is False
 
 
 def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> None:

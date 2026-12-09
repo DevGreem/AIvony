@@ -189,6 +189,7 @@ class OpenAICompatibleClient:
         pricing_table: PricingTable | None = None,
         cache: ResponseCache | None = None,
         limiter: RateLimiter | None = None,
+        use_cache: bool = True,
     ) -> None:
         self._config: AppConfig = config
         self._call_sink: Callable[[LLMCall], None] | None = call_sink
@@ -197,7 +198,12 @@ class OpenAICompatibleClient:
         # The cache and the limiter are opt-in for a caller that constructs the
         # client directly. A configured data root turns the real cache on so a
         # service and a hand-built client share the same on-disk store.
-        if cache is None and config.data_root is not None:
+        # ``use_cache=False`` is an explicit bypass: it wins over both an
+        # injected cache and the data-root auto-creation, so no read or write
+        # can happen.
+        if not use_cache:
+            cache = None
+        elif cache is None and config.data_root is not None:
             cache = ResponseCache.under_data_root(config.data_root)
             _ = cache.prune()
         self._cache: ResponseCache | None = cache

@@ -164,7 +164,8 @@ def build_pages(
             ui.label(
                 "This form calls the same ReviewService as the CLI. Mock replays "
                 "recorded responses; real mode reads the provider keys from the "
-                "environment through the service."
+                "environment through the service. The response cache is on by "
+                "default; turn it off to force a fresh provider call."
             ).classes("text-sm text-grey-7 whitespace-pre-wrap")
             folder = ui.input(
                 "Paper folder",
@@ -176,6 +177,11 @@ def build_pages(
                 value=True,
             )
             mock.mark("ui-mock")
+            use_cache = ui.switch(
+                "Use response cache (reuse a recorded response instead of calling the model)",
+                value=True,
+            )
+            use_cache.mark("ui-use-cache")
             out = ui.input(
                 "Output directory (optional)",
                 placeholder="Leave empty for <out_root>/<folder>-<timestamp>-<hex>",
@@ -210,6 +216,7 @@ def build_pages(
                     manifest=_optional_text(manifest.value),
                     debug=bool(debug.value),
                     allow_in_repo=bool(allow_in_repo.value),
+                    use_cache=bool(use_cache.value),
                 )
                 try:
                     service = factory(
@@ -218,6 +225,7 @@ def build_pages(
                         manifest=options.manifest,
                         out=options.out,
                         debug=options.debug,
+                        no_cache=not options.use_cache,
                     )
                     resolved = await asyncio.to_thread(service.resolve_out, folder_value)
                 except Exception as error:  # noqa: BLE001 - the page reports it
@@ -739,11 +747,13 @@ def _render_run(container: Any, session: RunSession) -> None:
 
 def _render_view(session: RunSession, view: RunView) -> None:
     """Render a completed run: summary, errors, papers, and optional artifacts."""
-    with ui.card().classes("w-full"), ui.row().classes("items-center gap-6"):
-        ui.label(f"Run {view.run_id}").classes("font-semibold break-all")
-        _status_badge(view.status)
-        ui.label(f"exit code {view.exit_code}")
-        ui.label(f"{len(view.papers)} paper(s)")
+    with ui.card().classes("w-full"):
+        with ui.row().classes("items-center gap-6"):
+            ui.label(f"Run {view.run_id}").classes("font-semibold break-all")
+            _status_badge(view.status)
+            ui.label(f"exit code {view.exit_code}")
+            ui.label(f"{len(view.papers)} paper(s)")
+        _render_cache_hits(session, view)
     if view.errors:
         with ui.card().classes("w-full border-l-4 border-red"):
             ui.label("Run errors").classes("font-semibold")
@@ -753,6 +763,25 @@ def _render_view(session: RunSession, view: RunView) -> None:
     for paper in view.papers:
         _paper_card(session, paper)
     _optional_artifacts_card(view)
+
+
+def _render_cache_hits(session: RunSession, view: RunView) -> None:
+    """Show cache hits and never invent a count for a previous run.
+
+    A live run carries the exact ``cache_hits`` recorded by the service. A
+    history run is rebuilt from published files that do not record the count,
+    so it stays explicitly unknown instead of being reported as zero.
+    """
+    if session.history:
+        hits = "cache hits: unknown (previous run)"
+    elif view.cache_hits:
+        hits = f"cache hits: {view.cache_hits}"
+    else:
+        hits = "no cache hits"
+    ui.label(hits).classes("text-sm").mark("ui-cache-hits")
+    ui.label(
+        "A cache hit replays a recorded response: no model call and no tokens are spent."
+    ).classes("text-xs text-grey-7")
 
 
 def _paper_card(session: RunSession, paper: PaperView) -> None:

@@ -187,6 +187,16 @@ def review_command(
             help="Disable deterministic data checks and record them as not run.",
         ),
     ] = False,
+    no_cache: Annotated[
+        bool,
+        typer.Option(
+            "--no-cache",
+            help=(
+                "Bypass the response cache: every request goes to the provider and "
+                "nothing is read from or written to the cache."
+            ),
+        ),
+    ] = False,
     vision: Annotated[
         bool,
         typer.Option(
@@ -335,6 +345,8 @@ def review_command(
             service_kwargs["execution_consent"] = execution_consent
         if resolution_requested is not None:
             service_kwargs["resolve_enabled"] = resolution_requested
+        if no_cache:
+            service_kwargs["no_cache"] = True
         service_kwargs["vision_enabled"] = vision_enabled
         service = ReviewService(config, **service_kwargs)  # pyright: ignore[reportArgumentType]
         resolved_out = service.resolve_out(folder)
@@ -569,6 +581,7 @@ def ui_command(
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        no_cache: bool = False,
     ) -> ReviewService:
         """Build the service from the configuration on disk for this run.
 
@@ -582,6 +595,7 @@ def ui_command(
             manifest=manifest,
             out=out,
             debug=debug,
+            no_cache=no_cache,
         )
 
     try:

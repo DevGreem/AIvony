@@ -49,6 +49,7 @@ class ServiceFactory(Protocol):
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        no_cache: bool = False,
     ) -> ReviewServiceLike: ...
 
 
@@ -233,6 +234,7 @@ class RunView:
     run_log: Artifact
     cost: str | None
     vision: str | None
+    cache_hits: int
     debug_paths: tuple[str, ...]
 
     def paper(self, paper_id: str) -> PaperView | None:
@@ -278,6 +280,7 @@ class RunOptions:
     manifest: str | None = None
     debug: bool = False
     allow_in_repo: bool = False
+    use_cache: bool = True
 
 
 @dataclass(slots=True)
@@ -541,6 +544,7 @@ def build_run_view(result: RunResult) -> RunView:
         run_log=run_log,
         cost=cost,
         vision=vision,
+        cache_hits=result.cache_hits,
         debug_paths=_debug_paths(base),
     )
 

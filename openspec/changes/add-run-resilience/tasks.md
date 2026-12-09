@@ -12,6 +12,7 @@
 - [x] 2.1 Implement `llm/cache.py` with the content-addressed key, atomic write, read, and corrupt-entry handling; verify hit, miss, and corrupt cases. — `llm/cache.py`; `tests/test_cache.py::test_cache_miss_then_hit_makes_one_provider_request`, `test_corrupt_cache_entry_is_a_miss_and_is_replaced`.
 - [x] 2.2 Wire the cache into the gateway and record hits with zero provider cost; verify a repeated prompt makes no provider request. — `llm/gateway.py:complete`; `tests/test_cache.py::test_cache_miss_then_hit_makes_one_provider_request`.
 - [x] 2.3 Add cache cleanup/retention and a size cap; verify old entries do not break a new run. — `llm/cache.py:prune`; `tests/test_cache.py::test_prune_drops_expired_entries_and_enforces_the_cap`.
+- [x] 2.4 Add an explicit cache bypass (`review --no-cache` and the New run switch) and show the cache hits in the CLI and run page; verify a bypass makes no read or write and `--resume` still re-evaluates only pending papers. — `llm/__init__.py:make_client`, `llm/gateway.py:OpenAICompatibleClient`, `service/review_service.py:ReviewService`, `cli/main.py:review_command`, `ui/state.py:RunOptions`, `ui/screens.py`; `tests/test_cache.py::test_no_cache_client_calls_the_provider_every_time`, `tests/test_service.py::test_service_forwards_the_cache_bypass_to_make_client`, `tests/test_cli.py::test_review_forwards_the_cache_bypass_to_the_service`, `tests/test_ui_pages.py::test_new_run_cache_switch_defaults_on_and_forwards_the_bypass`.
 
 ## 3. Resume and partial runs
 
