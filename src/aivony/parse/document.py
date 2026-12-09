@@ -110,6 +110,18 @@ class _FigureIds:
 
 
 @dataclass
+class _TableIds:
+    """Monotonic deterministic table-ID allocator shared by every PDF."""
+
+    value: int = 0
+
+    def next(self) -> str:
+        """Return the next ``T<n>`` identifier."""
+        self.value += 1
+        return f"T{self.value}"
+
+
+@dataclass
 class _PdfResult:
     """Internal per-PDF parse result before global span numbering."""
 
@@ -135,7 +147,9 @@ def parse_folder(
     text_docs: list[TextDoc] = []
     figure_ids = _FigureIds()
 
-    for record in files:
+    # A stable file order keeps span and figure IDs reproducible even when the
+    # caller hands the file records in a different order.
+    for record in sorted(files, key=lambda item: item.path):
         if not record.visible:
             continue
         path = _resolve_path(folder, record.path)
@@ -167,13 +181,21 @@ def parse_folder(
                 spans.extend(_section_spans(ids, result.record.path, page))
 
     tables: list[Table] = []
+    table_ids = _TableIds()
     for result in pdf_results:
         for table in result.tables:
+            table_id = table_ids.next()
             cells = [
-                cell.model_copy(update={"span_id": ids.next(), "file": result.record.path})
+                cell.model_copy(
+                    update={
+                        "span_id": ids.next(),
+                        "file": result.record.path,
+                        "table_id": table_id,
+                    }
+                )
                 for cell in table.cell_spans
             ]
-            final_table = replace(table, cell_spans=cells)
+            final_table = replace(table, table_id=table_id, cell_spans=cells)
             tables.append(final_table)
             spans.extend(cells)
 
@@ -201,6 +223,7 @@ def parse_folder(
             page_figures = [figure for figure in result.figures if figure.page == page.page]
             parse_quality.append(
                 PageQuality(
+                    file=result.record.path,
                     page=page.page,
                     chars=len(page.text),
                     tables=page_tables,

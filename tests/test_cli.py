@@ -197,9 +197,11 @@ def test_plan_json_reports_inventory(
     payload: dict[str, Any] = json.loads(result.stdout)
     assert payload["ok"] is True
     assert payload["papers"][0]["paper_id"] == "mini_paper"
+    assert payload["papers"][0]["pages_by_file"] == {"paper.pdf": 3}
+    assert payload["papers"][0]["estimated_cost_usd"] is None
     assert payload["estimated_calls"] == 3
     assert payload["estimated_cost_usd"] is None
-    assert payload["cost_note"] == "pricing deferred"
+    assert "cost unavailable" in payload["cost_note"]
 
 
 def test_plan_json_uses_an_explicit_manifest(

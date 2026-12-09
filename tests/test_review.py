@@ -246,7 +246,7 @@ def _parsed() -> ParsedDocument:
         tables=[table],
         figures=[figure],
         spans=spans,
-        parse_quality=[PageQuality(page=1, chars=len(ABSTRACT))],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=len(ABSTRACT))],
         data_documents=[sheet],
         text_docs=[],
     )
@@ -642,7 +642,7 @@ def test_failure_dossier_is_an_empty_failed_record() -> None:
         "mini_paper",
         "no_main_claims",
         policy.POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=10)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=10)],
         excluded_files=[
             ExcludedFile(
                 path="supplements/correction.pdf",

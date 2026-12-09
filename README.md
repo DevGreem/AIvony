@@ -40,8 +40,11 @@ uv run aivony review examples/mini_paper --mock
 - `doctor --mock` checks the interpreter, runtime packages, output writability,
   and the recorded responses. It requires no provider key and makes no network
   call.
-- `plan` inventories the folder and estimates calls and tokens without calling a
-  model. Cost is reported as unavailable (`pricing deferred`).
+- `plan` inventories the folder, counts pages per PDF, and estimates calls and
+  tokens without calling a model. Cost is estimated from
+  [`pricing.json`](pricing.json) when every required role resolves to a priced
+  model; otherwise the report names the unpriced roles and marks cost
+  unavailable.
 - `review` publishes one dossier pair per paper under `<out_root>/<paper_id>/`.
   `--out` is optional: without it the run directory is
   `<out_root>/<folder>-<YYYYmmdd-HHMMSS>-<hex>` (for example
@@ -61,6 +64,40 @@ and its canonical
 [`dossier.json`](examples/expected_out/mini_paper/dossier.json). The mock
 responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
 can point `--mock` at another recording.
+
+## Browser UI (optional)
+
+The local browser UI is an optional extra. It starts a local NiceGUI server,
+binds to `127.0.0.1`, and prints a one-time URL:
+
+```bash
+uv sync --extra ui
+uv run aivony ui --port 0 --no-open
+```
+
+Open the printed `http://127.0.0.1:<port>/__aivony/auth?token=...` URL. The
+token is exchanged for an HttpOnly, `SameSite=Strict` cookie; later requests and
+the WebSocket handshake are checked against that cookie and the `Host` header.
+Without `--no-open`, the default browser opens automatically. `--host` exists
+for explicit overrides, but a non-loopback bind is unsafe.
+
+The screens cover the current lifecycle: the runs started from this UI session,
+a new run (folder, mock/real, optional output directory and manifest, debug,
+allow-in-repo), the running/result view with each paper's status and validation,
+and a read-only dossier viewer. Dossier Markdown is escaped before rendering;
+the raw `dossier.json` is collapsible and read-only. The UI calls
+`ReviewService` only; it never reads the SQLite store or imports the pipeline.
+
+Features the UI does not read yet are shown as “not available” instead of a
+fabricated value: collection index and summary, `run_log.json`, checks,
+per-run cost, and vision. Per-paper progress is coarse by design: the result
+appears when `start()` returns. A separate index/failure/settings screen is
+deferred.
+
+The core install and every CLI command work without the extra; `aivony ui`
+exits with code 2 and an install hint when NiceGUI is missing. To try the
+offline path, start the UI as above and use folder `examples/mini_paper` with
+**Mock** enabled.
 
 ## Real provider
 
@@ -128,6 +165,75 @@ The provider must expose an OpenAI-compatible `POST /chat/completions` endpoint
 `reviewer`; a role may name its own provider and model, otherwise
 `default_provider` applies.
 
+## Prices and cost
+
+Cost is data, not code. The committed [`pricing.json`](pricing.json) holds one
+row per provider, model, tier, and effective date:
+
+```json
+{
+  "provider_id": "openrouter",
+  "model": "qwen/qwen4-35b-a3b",
+  "tier": "paid",
+  "effective_from": "2026-12-08",
+  "input_usd_per_mtok": 0.024,
+  "cached_usd_per_mtok": 0.0012,
+  "output_usd_per_mtok": 0.144,
+  "reasoning_usd_per_mtok": 0.144,
+  "image_usd_per_mtok": 0.024,
+  "source_url": "https://openrouter.ai/qwen/qwen4-35b-a3b",
+  "retrieved_at": "2026-12-09"
+}
+```
+
+The lookup uses the configured model first, then the model version returned by
+the provider, then an exact alias (for example a dated snapshot to its base
+model). It picks the latest row not after the run date. A generic router such as
+`openrouter/auto` is deliberately absent: its real model is only known after the
+call, so the attempt is priced from the returned model when possible and marked
+unavailable otherwise. No code contains a fallback price.
+
+Each attempt records two independent numbers:
+
+- `cost_free_usd` is what the configured provider tier pays. A free tier
+  records a measured `0.0` even when the table has no free row; a paid tier
+  needs its paid row, otherwise the value is `null`.
+- `cost_paid_usd` is the paid-equivalent price of the same usage. It is never
+  added to the free value.
+- `null` means unavailable, never zero. A measured `0.0` is reserved for a free
+  tier, a cache hit, or usage that consumed no billable tokens.
+- A cached response records zero provider cost and sets `cache_hit` in the call
+  record. This slice does not ship a local response cache yet, so the column is
+  ready for it but no run currently hits it.
+
+`plan` estimates paid-equivalent cost from the same table. It assumes three
+calls per paper, splits the parsed-token estimate across the required roles,
+adds 800 output tokens per call, and assumes zero cached, reasoning, and image
+tokens. The `cost_note` states the assumption. If any required role has no paid
+price, the per-paper and collection estimates are `null` and the note names the
+roles; `doctor` reports the same roles as a warning and still exits successfully.
+A row whose `effective_from` is older than `freshness_days` (180 by default) is
+reported as stale but still used, so the plan never silently presents old data
+as current.
+
+Paper records store the sum of `cost_paid_usd` in `papers.cost_usd`. If one call
+in the paper is unpriced, the paper total is `null` (partial) instead of a
+misleading sum; the per-call rows keep the known free and paid values. The run
+database is the machine-readable surface; the index and run log build on the
+same rows in a later change.
+
+To price a different model, add a row with its public per-million prices, source
+URL, and retrieval date, then point the role at that model. The example
+configuration uses `openrouter/auto`, which intentionally has no row; replace it
+with a concrete priced model (for example `qwen/qwen4-35b-a3b`) to get an
+estimate. `AIVONY_PRICING` points the loader at another table, which is useful
+for an offline or institutional price list; a missing or malformed table never
+blocks a run, but every cost is then reported unavailable.
+
+The committed rows were checked against OpenRouter's public model list
+(`https://openrouter.ai/api/v1/models`) on 2026-12-09. Prices change without
+notice: treat `pricing.json` as data to refresh, not as a billing guarantee.
+
 ## Environment variables
 
 Names only; see [`.env.example`](.env.example).
@@ -139,6 +245,7 @@ Names only; see [`.env.example`](.env.example).
 | `AIVONY_OUT` | Output root when the config does not set `out_root` (default `~/.aivony/out`); `review` uses it as the default parent for its run directory |
 | `AIVONY_MANIFEST` | Optional `sources.csv` manifest path |
 | `AIVONY_MOCK_RESPONSES` | Recorded responses used by `--mock` |
+| `AIVONY_PRICING` | Price table path when it is not the committed `pricing.json` |
 | `AIVONY_<PROVIDER>_KEY` | Key named by a provider's `api_key_env` |
 
 ## Output tree
@@ -226,7 +333,9 @@ claims already satisfy the matrix and it has no gaps.
 
 ## Limitations of this slice
 
-- No UI, web app, or `inspect` command.
+- No `inspect` command and no native desktop window. The optional browser UI
+  (`aivony ui`) is local-only and read-mostly; a separate index/failure/settings
+  screen is not implemented yet.
 - No inspector/resolver loop and no vision: figures are cited by caption only;
   figure-body claims become `Cannot be assessed` with `vision_disabled`.
 - No collection summary, index, or run log artifact.
@@ -236,9 +345,11 @@ claims already satisfy the matrix and it has no gaps.
 - The mock path needs no key. Reviewing a paper from the local collection, kept
   outside the repository, requires a configured provider and its key; without
   it the run reports the missing variable and does not fabricate a dossier.
-- The slice targets **one visible PDF per paper**. A paper with more than one
-  visible PDF (for example an article plus PDF supplements) is not supported
-  yet: `parse_quality` records a page number per paper, not per file.
+- A paper may ship several visible PDFs (the article plus PDF supplements).
+  Each PDF keeps its own 1-based page numbering and relative path; parse
+  quality, page citations, and table/figure IDs are keyed per file, so a
+  supplement page 1 and the article page 1 do not collide. Locators always
+  name the file, so a citation can point into a supplement table.
 - The gateway's `quarantine_texts` guard is defense in depth and is not armed by
   the pipeline in this slice. The effective exclusion guarantee is the visible
   span manifest plus the linter.

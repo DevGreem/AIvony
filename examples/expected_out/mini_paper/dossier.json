@@ -272,6 +272,7 @@
   ],
   "parse_quality": [
     {
+      "file": "paper.pdf",
       "page": 1,
       "chars": 532,
       "tables": 1,
@@ -280,6 +281,7 @@
       "skipped_reason": null
     },
     {
+      "file": "paper.pdf",
       "page": 2,
       "chars": 487,
       "tables": 0,
@@ -288,6 +290,7 @@
       "skipped_reason": null
     },
     {
+      "file": "paper.pdf",
       "page": 3,
       "chars": 313,
       "tables": 0,

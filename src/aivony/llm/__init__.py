@@ -13,6 +13,19 @@ from pathlib import Path
 from ..types import AppConfig, LLMCall, LLMRequest, LLMResponse
 from .gateway import LLMClient, LLMError, OpenAICompatibleClient, prompt_hash
 from .mock import MockLLMClient, load_mock_responses
+from .pricing import (
+    ENV_PRICING,
+    PriceEntry,
+    PricingAlias,
+    PricingError,
+    PricingTable,
+    Tier,
+    TokenUsage,
+    attempt_cost,
+    entry_cost,
+    load_pricing_table,
+    resolve_pricing_path,
+)
 from .providers import (
     ProviderConfigError,
     ProviderKeyError,
@@ -20,6 +33,7 @@ from .providers import (
     ResolvedProvider,
     load_provider_section,
     resolve_provider,
+    resolve_provider_config,
     validate_capabilities,
 )
 
@@ -59,6 +73,7 @@ def _default_mock_responses_path() -> Path | None:
 
 
 __all__ = [
+    "ENV_PRICING",
     "LLMCall",
     "LLMClient",
     "LLMError",
@@ -66,14 +81,25 @@ __all__ = [
     "LLMResponse",
     "MockLLMClient",
     "OpenAICompatibleClient",
+    "PriceEntry",
+    "PricingAlias",
+    "PricingError",
+    "PricingTable",
     "ProviderConfigError",
     "ProviderKeyError",
     "ProviderSection",
     "ResolvedProvider",
+    "Tier",
+    "TokenUsage",
+    "attempt_cost",
+    "entry_cost",
     "load_mock_responses",
+    "load_pricing_table",
     "load_provider_section",
     "make_client",
     "prompt_hash",
+    "resolve_pricing_path",
     "resolve_provider",
+    "resolve_provider_config",
     "validate_capabilities",
 ]

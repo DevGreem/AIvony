@@ -191,7 +191,9 @@ def _dossier() -> DossierRecord:
             )
         ],
         parse_quality=[
-            PageQuality(page=1, chars=1800, tables=1, figures=1, figures_with_caption=1)
+            PageQuality(
+                file="paper.pdf", page=1, chars=1800, tables=1, figures=1, figures_with_caption=1
+            )
         ],
         metadata={"manifest": "sources.csv"},
     )

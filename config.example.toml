@@ -48,6 +48,12 @@ max_output_tokens = 8192
 
 # Roles used by the core slice. `model` is optional and overrides the default
 # model for that provider.
+#
+# `openrouter/auto` is intentionally absent from pricing.json: a router has no
+# fixed public price, and the real model is only known after the call. Replace
+# it with a concrete model that has a pricing.json row (for example
+# `qwen/qwen4-35b-a3b`) to get a plan estimate; otherwise plan and doctor name
+# these roles as unpriced and cost is reported unavailable.
 [roles.classifier]
 provider_id = "openrouter"
 model = "openrouter/auto"

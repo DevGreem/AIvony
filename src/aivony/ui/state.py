@@ -1,0 +1,489 @@
+"""Read-only view models for the browser UI.
+
+The module is a boundary: it consumes the public ``RunResult``/``PaperResult``
+types and the published files under the run directory. It never imports the
+store, the parser, the reviewer, or the validator, never opens SQLite, and
+never imports NiceGUI. Keeping it dependency-free lets the offline test suite
+exercise the view models without the optional ``ui`` extra.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, cast
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from aivony.service import PaperResult, RunResult
+
+# A dossier with a very large citation table is still readable; the cap only
+# stops one pathological artifact from freezing the browser.
+_MAX_ARTIFACT_CHARS = 2_000_000
+
+
+class ReviewServiceLike(Protocol):
+    """The two public service methods the UI needs."""
+
+    def resolve_out(self, folder: str | Path) -> Path: ...
+
+    def start(self, folder: str | Path) -> RunResult: ...
+
+
+class ServiceFactory(Protocol):
+    """Build a service for one run, mirroring the CLI construction."""
+
+    def __call__(
+        self,
+        *,
+        mock: bool,
+        allow_in_repo: bool,
+        manifest: str | Path | None,
+        out: str | Path | None,
+        debug: bool,
+    ) -> ReviewServiceLike: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Artifact:
+    """One published file, or an explicit unavailable marker.
+
+    ``text`` is ``None`` when the artifact is missing; screens must render the
+    ``note`` instead of inventing content. An empty published file is still
+    available (``text == ""``).
+    """
+
+    label: str
+    path: str | None
+    text: str | None
+    note: str
+
+    @property
+    def available(self) -> bool:
+        """Whether the file was read successfully."""
+        return self.text is not None
+
+    @classmethod
+    def unavailable(
+        cls,
+        label: str,
+        note: str = "not available",
+        *,
+        path: str | None = None,
+    ) -> Artifact:
+        """Build the marker shown when a feature or file is absent."""
+        return cls(label=label, path=path, text=None, note=note)
+
+
+@dataclass(frozen=True, slots=True)
+class ChecksView:
+    """The recorded data/code execution status without inferring success."""
+
+    execution_status: str | None
+    check_count: int | None
+    outcomes: tuple[str, ...]
+
+    @property
+    def status_text(self) -> str:
+        """The recorded execution status, never a fabricated one."""
+        return "not available" if self.execution_status is None else self.execution_status
+
+    @property
+    def count_text(self) -> str:
+        """Describe how many checks were recorded, without claiming they passed."""
+        if self.check_count is None:
+            return "not available"
+        if self.check_count == 0:
+            return "none recorded"
+        return f"{self.check_count} recorded"
+
+
+@dataclass(frozen=True, slots=True)
+class PaperView:
+    """Display data for one paper and its published dossier files."""
+
+    paper_id: str
+    status: str
+    validation_status: str
+    error: str | None
+    dossier_paths: Mapping[str, str]
+    markdown: Artifact
+    json_artifact: Artifact
+    validation: Artifact
+    checks: ChecksView
+
+
+@dataclass(frozen=True, slots=True)
+class RunView:
+    """Display data for one completed run."""
+
+    run_id: str
+    out_dir: str
+    exit_code: int
+    status: str
+    errors: tuple[str, ...]
+    papers: tuple[PaperView, ...]
+    index: Artifact
+    collection_summary: Artifact
+    run_log: Artifact
+    cost: str | None
+    vision: str | None
+    debug_paths: tuple[str, ...]
+
+    def paper(self, paper_id: str) -> PaperView | None:
+        """Return the view for ``paper_id`` or ``None`` when it is unknown."""
+        for paper in self.papers:
+            if paper.paper_id == paper_id:
+                return paper
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ErrorView:
+    """A user-facing error rendered as problem, cause, and fix.
+
+    The service composes these strings and never includes a key, a provider
+    payload, or paper body text. No traceback is stored or rendered here.
+    """
+
+    problem: str
+    cause: str
+    fix: str
+    exit_code: int | None
+
+    @classmethod
+    def from_exception(cls, error: BaseException) -> ErrorView:
+        """Build a safe error view from an application or unexpected exception."""
+        problem = _text_attribute(error, "problem") or str(error).strip() or type(error).__name__
+        exit_code = getattr(error, "exit_code", None)
+        return cls(
+            problem=problem,
+            cause=_text_attribute(error, "cause"),
+            fix=_text_attribute(error, "fix"),
+            exit_code=exit_code if isinstance(exit_code, int) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RunOptions:
+    """Options selected in the new-run form and forwarded to the service."""
+
+    mock: bool = True
+    out: str | None = None
+    manifest: str | None = None
+    debug: bool = False
+    allow_in_repo: bool = False
+
+
+@dataclass(slots=True)
+class RunSession:
+    """One run started from this UI process.
+
+    There is no store query behind the run list: this session registry is the
+    UI's only memory of runs, so it can never expose a run the service did not
+    produce in this process.
+    """
+
+    ui_id: str
+    folder: str
+    out_dir: str
+    options: RunOptions
+    created_at: str
+    view: RunView | None = None
+    error: ErrorView | None = None
+
+    @property
+    def status(self) -> str:
+        """Return running, error, or the completed run status."""
+        if self.error is not None:
+            return "error"
+        if self.view is None:
+            return "running"
+        return self.view.status
+
+    def finish(self, view: RunView) -> None:
+        """Attach the completed view and clear an earlier error."""
+        self.view = view
+        self.error = None
+
+    def fail(self, error: ErrorView) -> None:
+        """Attach a start failure; the run never produced a view."""
+        self.error = error
+
+
+def _empty_runs() -> dict[str, RunSession]:
+    """Typed factory for the empty run registry."""
+    return {}
+
+
+@dataclass(slots=True)
+class UiState:
+    """The runs started by this server process, in start order."""
+
+    runs: dict[str, RunSession] = field(default_factory=_empty_runs)
+
+    def create(
+        self,
+        *,
+        folder: str,
+        options: RunOptions,
+        out_dir: str,
+    ) -> RunSession:
+        """Register a running session and return it."""
+        session = RunSession(
+            ui_id=uuid4().hex[:12],
+            folder=folder,
+            out_dir=out_dir,
+            options=options,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        self.runs[session.ui_id] = session
+        return session
+
+    def get(self, ui_id: str) -> RunSession | None:
+        """Return one session by its UI id."""
+        return self.runs.get(ui_id)
+
+    def all(self) -> tuple[RunSession, ...]:
+        """Return every session in start order."""
+        return tuple(self.runs.values())
+
+    def __len__(self) -> int:
+        """Number of runs started in this process."""
+        return len(self.runs)
+
+
+def build_run_view(result: RunResult) -> RunView:
+    """Build the read-only view for a completed run.
+
+    Dossier paths come from the service. A path outside the run directory is
+    treated as unavailable rather than followed, so a bad record cannot make
+    the UI read an arbitrary local file.
+    """
+    base = Path(result.out_dir).expanduser()
+    papers = tuple(_paper_view(paper, base) for paper in result.papers)
+    run_log = read_artifact(base / "run_log.json", base, label="Run log")
+    cost, vision = _optional_run_values(run_log)
+    return RunView(
+        run_id=result.run_id,
+        out_dir=str(base),
+        exit_code=result.exit_code,
+        status=_run_status(result),
+        errors=tuple(result.errors),
+        papers=papers,
+        index=read_artifact(base / "index.md", base, label="Collection index"),
+        collection_summary=read_artifact(
+            base / "collection_summary.md",
+            base,
+            label="Collection summary",
+        ),
+        run_log=run_log,
+        cost=cost,
+        vision=vision,
+        debug_paths=_debug_paths(base),
+    )
+
+
+def read_artifact(path: str | Path, base: str | Path, *, label: str) -> Artifact:
+    """Read one published artifact, refusing paths outside ``base``.
+
+    Missing, unreadable, out-of-tree, and oversized files degrade to an
+    ``Artifact`` with an explicit "not available" note.
+    """
+    base_path = Path(base).expanduser()
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_path / candidate
+    try:
+        base_resolved = base_path.resolve(strict=False)
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Artifact.unavailable(label, "not available: the path could not be resolved")
+    if not resolved.is_relative_to(base_resolved):
+        return Artifact.unavailable(
+            label,
+            "not available: the artifact is outside the run directory",
+            path=str(candidate),
+        )
+    if not resolved.is_file():
+        return Artifact.unavailable(
+            label,
+            f"not available: {resolved.name} was not published",
+            path=str(resolved),
+        )
+    try:
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return Artifact.unavailable(
+            label,
+            "not available: the artifact could not be read",
+            path=str(resolved),
+        )
+    if len(text) > _MAX_ARTIFACT_CHARS:
+        text = text[:_MAX_ARTIFACT_CHARS] + "\n\n[truncated for display]"
+    return Artifact(label=label, path=str(resolved), text=text, note="")
+
+
+def escape_markdown(text: str) -> str:
+    """Escape HTML before Markdown rendering.
+
+    The result is safe to pass to a Markdown renderer: ``<script>`` becomes
+    literal text, while Markdown syntax such as headings and tables still
+    renders. The dossier viewer also asks NiceGUI for client-side sanitization
+    as defense in depth.
+    """
+    return html.escape(text, quote=False)
+
+
+def _paper_view(paper: PaperResult, base: Path) -> PaperView:
+    """Build one paper view from the result and its published dossier files."""
+    paths = dict(paper.dossier_paths)
+    markdown = _dossier_artifact(paths, "markdown", base, label=f"{paper.paper_id} dossier")
+    json_artifact = _dossier_artifact(paths, "json", base, label=f"{paper.paper_id} JSON")
+    validation = _dossier_artifact(
+        paths,
+        "validation",
+        base,
+        label=f"{paper.paper_id} validation",
+    )
+    return PaperView(
+        paper_id=paper.paper_id,
+        status=paper.status,
+        validation_status=paper.validation_status,
+        error=paper.error,
+        dossier_paths=paths,
+        markdown=markdown,
+        json_artifact=json_artifact,
+        validation=validation,
+        checks=_checks_view(json_artifact),
+    )
+
+
+def _dossier_artifact(
+    paths: Mapping[str, str],
+    key: str,
+    base: Path,
+    *,
+    label: str,
+) -> Artifact:
+    """Resolve one dossier path, or mark the missing key as unavailable."""
+    raw = paths.get(key)
+    if raw is None or not raw.strip():
+        return Artifact.unavailable(label, f"not available: no {key} dossier path was published")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    return read_artifact(candidate, base, label=label)
+
+
+def _json_document(artifact: Artifact) -> dict[str, Any] | None:
+    """Parse an artifact as a JSON object, or return ``None`` on any problem."""
+    if artifact.text is None:
+        return None
+    try:
+        document: object = json.loads(artifact.text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    return cast(dict[str, Any], document)
+
+
+def _checks_view(json_artifact: Artifact) -> ChecksView:
+    """Extract the recorded execution status and check count from the dossier."""
+    document = _json_document(json_artifact)
+    if document is None:
+        return ChecksView(execution_status=None, check_count=None, outcomes=())
+    raw = document.get("data_code_check")
+    if not isinstance(raw, dict):
+        return ChecksView(execution_status=None, check_count=None, outcomes=())
+    section = cast(dict[str, Any], raw)
+    execution = section.get("execution_status")
+    status = execution if isinstance(execution, str) else None
+    checks = section.get("checks")
+    check_list = cast(list[object], checks) if isinstance(checks, list) else None
+    count = len(check_list) if check_list is not None else None
+    raw_outcomes = section.get("outcomes")
+    outcomes: list[str] = []
+    if isinstance(raw_outcomes, list):
+        for item in cast(list[object], raw_outcomes):
+            if isinstance(item, str):
+                outcomes.append(item)
+    return ChecksView(execution_status=status, check_count=count, outcomes=tuple(outcomes))
+
+
+def _optional_run_values(run_log: Artifact) -> tuple[str | None, str | None]:
+    """Read cost and vision from ``run_log.json`` when the artifact records them.
+
+    This slice does not publish a run log, so both values normally stay
+    ``None`` and render as "not available". A measured zero is displayed as
+    zero; a missing value is never replaced by one.
+    """
+    document = _json_document(run_log)
+    if document is None:
+        return None, None
+    cost: str | None = None
+    for key in ("cost_usd", "total_cost_usd"):
+        value = document.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cost = f"{float(value):.4f} USD"
+            break
+    vision: str | None = None
+    enabled = document.get("vision_enabled")
+    if isinstance(enabled, bool):
+        vision = "enabled" if enabled else "disabled"
+    return cost, vision
+
+
+def _debug_paths(base: Path) -> tuple[str, ...]:
+    """Return existing debug artifact paths only; their content is not read."""
+    try:
+        resolved = base.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return ()
+    return tuple(
+        str(resolved / name)
+        for name in ("debug.json", "debug.jsonl")
+        if (resolved / name).is_file()
+    )
+
+
+def _run_status(result: RunResult) -> str:
+    """Map papers and the exit code to complete, partial, or failed."""
+    failed = [paper for paper in result.papers if paper.status != "ok"]
+    if not failed and result.exit_code == 0:
+        return "complete"
+    if failed and len(failed) == len(result.papers):
+        return "failed"
+    if failed:
+        return "partial"
+    # An inconsistent result: every paper is ok but the service returned a
+    # non-zero exit code. Report the run as failed rather than claiming success.
+    return "failed"
+
+
+def _text_attribute(error: BaseException, name: str) -> str:
+    """Read an optional non-empty string attribute from an exception."""
+    value = getattr(error, name, None)
+    return value.strip() if isinstance(value, str) else ""
+
+
+__all__ = [
+    "Artifact",
+    "ChecksView",
+    "ErrorView",
+    "PaperView",
+    "ReviewServiceLike",
+    "RunOptions",
+    "RunSession",
+    "RunView",
+    "ServiceFactory",
+    "UiState",
+    "build_run_view",
+    "escape_markdown",
+    "read_artifact",
+]
