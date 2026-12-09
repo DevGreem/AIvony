@@ -794,7 +794,7 @@ def _write_reasoning(
     *,
     truncated: bool = False,
 ) -> Path:
-    """Write reasoning/<paper_id>.json (or collection.json) and return the path."""
+    """Write a reasoning artifact under ``.reasoning/`` and return the path."""
     artifact = ReasoningArtifact.model_validate(
         {
             "run_id": out.name,
@@ -803,7 +803,10 @@ def _write_reasoning(
             "calls": calls,
         }
     )
-    path = out / "reasoning" / ("collection.json" if paper_id is None else f"{paper_id}.json")
+    if paper_id is None:
+        path = out / ".reasoning" / "collection.json"
+    else:
+        path = out / ".reasoning" / "papers" / f"{paper_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(artifact.model_dump_json(), encoding="utf-8")
     return path
@@ -896,11 +899,14 @@ def test_reasoning_text_is_rendered_as_escaped_plain_text(
             await user.should_see(script)
             await user.should_see("Checked `the` table.")
             codes = [
-                element
-                for element in user.client.elements.values()
-                if isinstance(element, ui.code)
+                element for element in user.client.elements.values() if isinstance(element, ui.code)
             ]
             code = next(element for element in codes if script in element.content)
+            markdown = code.markdown
+            assert isinstance(markdown, ui.markdown)
+            rendered = str(markdown._props.get("innerHTML", ""))
+            assert "&lt;script&gt;" in rendered
+            assert "<script>" not in rendered.lower()
             fenced = code.markdown.content
             assert fenced.lstrip().startswith("```")
             assert script in fenced
@@ -940,11 +946,9 @@ def test_reasoning_panel_reports_both_truncation_notices(
         async with _user(factory=factory, state=state, build_pages=build_pages) as user:
             await user.open(f"/runs/{session.ui_id}/papers/paper")
             user.find(marker="ui-reasoning").click()
-            await user.should_see(
-                "The artifact reached its size cap; later reasoning was omitted."
-            )
+            await user.should_see("The artifact reached its size cap; later reasoning was omitted.")
             await user.should_see("64000 reasoning tokens")
-            await user.should_see("· truncated")
+            await user.should_see("reviewer · stub-model · 64000 reasoning tokens · truncated")
 
     asyncio.run(scenario())
 

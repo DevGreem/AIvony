@@ -569,7 +569,7 @@ def build_run_view(result: RunResult) -> RunView:
     the UI read an arbitrary local file.
     """
     base = Path(result.out_dir).expanduser()
-    papers = tuple(_paper_view(paper, base) for paper in result.papers)
+    papers = tuple(_paper_view(paper, base, result.run_id) for paper in result.papers)
     run_log = read_artifact(base / "run_log.json", base, label="Run log")
     cost, vision = _optional_run_values(run_log)
     return RunView(
@@ -591,18 +591,31 @@ def build_run_view(result: RunResult) -> RunView:
         cache_hits=result.cache_hits,
         debug_paths=_debug_paths(base),
         collection_reasoning=build_reasoning_view(
-            base / "reasoning" / "collection.json",
+            base / ".reasoning" / "collection.json",
             base,
             label="Collection summary reasoning",
+            expected_run_id=result.run_id,
+            expected_paper_id=None,
         ),
     )
 
 
-def build_reasoning_view(path: Path, base: Path, *, label: str) -> ReasoningView:
+def build_reasoning_view(
+    path: Path,
+    base: Path,
+    *,
+    label: str,
+    expected_run_id: str | None = None,
+    expected_paper_id: str | None = None,
+) -> ReasoningView:
     """Read and validate one published reasoning artifact.
 
     A missing, out-of-tree, malformed, or empty artifact degrades to an
-    unavailable view with an explicit note; this function never raises.
+    unavailable view with an explicit note; this function never raises. When
+    ``expected_run_id`` or ``expected_paper_id`` are given, an artifact that
+    belongs to another run or paper also degrades to an unavailable view, so a
+    copied file is never shown under the wrong run or paper. A collection
+    artifact (``expected_paper_id`` is ``None``) must not carry a paper id.
     """
     artifact = read_artifact(path, base, label=label)
     artifact_path = artifact.path or str(path)
@@ -622,6 +635,17 @@ def build_reasoning_view(path: Path, base: Path, *, label: str) -> ReasoningView
             calls=(),
             truncated=False,
             note="not available: the reasoning artifact is malformed",
+            path=artifact_path,
+        )
+    if (expected_run_id is not None and document.run_id != expected_run_id) or (
+        # The collection artifact must carry no paper id at all.
+        expected_paper_id != document.paper_id
+    ):
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: the reasoning artifact belongs to another run or paper",
             path=artifact_path,
         )
     if not document.calls:
@@ -701,7 +725,7 @@ def escape_markdown(text: str) -> str:
     return html.escape(text, quote=False)
 
 
-def _paper_view(paper: PaperResult, base: Path) -> PaperView:
+def _paper_view(paper: PaperResult, base: Path, run_id: str) -> PaperView:
     """Build one paper view from the result and its published dossier files."""
     paths = dict(paper.dossier_paths)
     markdown = _dossier_artifact(paths, "markdown", base, label=f"{paper.paper_id} dossier")
@@ -723,9 +747,11 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         validation=validation,
         checks=_checks_view(json_artifact),
         reasoning=build_reasoning_view(
-            base / "reasoning" / f"{paper.paper_id}.json",
+            base / ".reasoning" / "papers" / f"{paper.paper_id}.json",
             base,
             label=f"{paper.paper_id} reasoning",
+            expected_run_id=run_id,
+            expected_paper_id=paper.paper_id,
         ),
     )
 

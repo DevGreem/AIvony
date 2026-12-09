@@ -103,12 +103,13 @@ def _reasoning_call(
 def _reasoning_artifact(
     calls: list[dict[str, Any]],
     *,
+    run_id: str = "run",
     paper_id: str | None = None,
     truncated: bool = False,
 ) -> dict[str, Any]:
     """Build one reasoning artifact payload."""
     return {
-        "run_id": "run",
+        "run_id": run_id,
         "paper_id": paper_id,
         "truncated": truncated,
         "calls": calls,
@@ -116,10 +117,12 @@ def _reasoning_artifact(
 
 
 def _write_reasoning(out: Path, name: str, payload: dict[str, Any] | str) -> Path:
-    """Write ``reasoning/<name>.json`` under the run directory."""
-    reasoning_dir = out / "reasoning"
-    reasoning_dir.mkdir(parents=True, exist_ok=True)
-    path = reasoning_dir / f"{name}.json"
+    """Write a reasoning artifact under ``.reasoning/`` in the run directory."""
+    if name == "collection":
+        path = out / ".reasoning" / "collection.json"
+    else:
+        path = out / ".reasoning" / "papers" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     text = payload if isinstance(payload, str) else json.dumps(payload)
     _ = path.write_text(text, encoding="utf-8")
     return path
@@ -600,7 +603,7 @@ def test_paper_reasoning_reads_calls_in_order(tmp_path: Path) -> None:
     assert reasoning.available
     assert reasoning.note is None
     assert reasoning.truncated is False
-    assert reasoning.path.endswith("reasoning/alpha.json")
+    assert reasoning.path.endswith(".reasoning/papers/alpha.json")
     assert [call.role for call in reasoning.calls] == ["reviewer", "inspector"]
     assert reasoning.calls[0].model == "model-a"
     assert reasoning.calls[0].text == "first thought"
@@ -625,7 +628,7 @@ def test_collection_reasoning_is_read_from_the_run_root(tmp_path: Path) -> None:
 
     assert view.collection_reasoning.available
     assert view.collection_reasoning.note is None
-    assert view.collection_reasoning.path.endswith("reasoning/collection.json")
+    assert view.collection_reasoning.path.endswith(".reasoning/collection.json")
     assert [call.role for call in view.collection_reasoning.calls] == ["summarizer"]
 
 
@@ -642,7 +645,7 @@ def test_missing_reasoning_is_not_available(tmp_path: Path) -> None:
     assert reasoning.truncated is False
     assert reasoning.note is not None
     assert "was not published" in reasoning.note
-    assert "reasoning/paper.json" in reasoning.path
+    assert "reasoning/papers/paper.json" in reasoning.path
 
 
 def test_malformed_reasoning_degrades_without_raising(tmp_path: Path) -> None:
@@ -666,7 +669,7 @@ def test_malformed_reasoning_degrades_without_raising(tmp_path: Path) -> None:
 def test_empty_reasoning_is_not_available(tmp_path: Path) -> None:
     out = tmp_path / "run"
     dossier = _write_dossier(out, "paper")
-    _ = _write_reasoning(out, "paper", _reasoning_artifact([]))
+    _ = _write_reasoning(out, "paper", _reasoning_artifact([], paper_id="paper"))
 
     view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
 
@@ -697,3 +700,67 @@ def test_truncated_reasoning_flag_is_copied(tmp_path: Path) -> None:
     assert reasoning.available
     assert reasoning.truncated is True
     assert reasoning.calls[0].truncated is True
+
+
+def test_reasoning_from_another_run_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact(
+            [_reasoning_call("call-1")],
+            run_id="another-run",
+            paper_id="paper",
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
+
+
+def test_reasoning_for_another_paper_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact([_reasoning_call("call-1")], paper_id="another-paper"),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
+
+
+def test_collection_reasoning_with_a_paper_id_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "collection",
+        _reasoning_artifact([_reasoning_call("call-1", role="summarizer")], paper_id="paper"),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.collection_reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
