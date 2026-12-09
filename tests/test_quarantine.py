@@ -21,7 +21,10 @@ import aivony.cli.main as main_module
 from aivony.classify import classify_pages
 from aivony.cli.main import app
 from aivony.llm import LLMClient, LLMError, LLMRequest, LLMResponse
-from aivony.llm.gateway import OpenAICompatibleClient
+from aivony.llm.gateway import (
+    OpenAICompatibleClient,
+    _contains_quarantined_text,  # pyright: ignore[reportPrivateUsage]
+)
 from aivony.parse import PageText, ParsedDocument, text_hash
 from aivony.service import PreflightError, ReleaseHeldService, ReleaseResult, ReviewService
 from aivony.service.review_service import _quarantine_texts  # pyright: ignore[reportPrivateUsage]
@@ -561,6 +564,69 @@ def test_short_quarantined_cells_are_not_registered_with_the_guard() -> None:
 
     assert "0" not in texts
     assert longer_body in texts
+
+
+def test_guard_ignores_the_page_span_that_carries_a_prohibited_body() -> None:
+    file = "paper.pdf"
+    body = "Replication of genome-wide association studies in type 2 diabetes: synthetic cohort."
+    filler = "Synthetic filler sentence. " * 30
+    other_text = "Discussion\nThe synthetic cohort was small."
+    page_text = f"Results\n{filler}\n{body}\n{other_text}\n"
+    page_span = Span(
+        span_id="S1",
+        file=file,
+        kind=LocatorKind.PAGE_SPAN,
+        page=1,
+        char_start=0,
+        char_end=len(page_text),
+        text=page_text,
+        text_hash=text_hash(page_text),
+    )
+    prohibited_span = Span(
+        span_id="S2",
+        file=file,
+        kind=LocatorKind.SECTION_SPAN,
+        page=1,
+        char_start=page_text.index(body),
+        char_end=page_text.index(body) + len(body),
+        text=body,
+        text_hash=text_hash(body),
+        section="Results",
+    )
+    other_span = Span(
+        span_id="S3",
+        file=file,
+        kind=LocatorKind.SECTION_SPAN,
+        page=1,
+        text=other_text,
+        text_hash=text_hash(other_text),
+        section="Discussion",
+    )
+    parsed = ParsedDocument(
+        paper_id="crafted",
+        files=[FileRecord(path=file, name=file, sha256="0" * 64)],
+        pages=[PageText(page=1, text=page_text)],
+        tables=[],
+        figures=[],
+        spans=[page_span, prohibited_span, other_span],
+        parse_quality=[],
+        data_documents=[],
+        text_docs=[],
+        warnings=[],
+    )
+    manifests = classify_pages(parsed)
+
+    visible_text = "\n".join(span.text for span in manifests.visible_spans)
+    assert visible_text == other_text
+    texts = _quarantine_texts(parsed, manifests)
+    assert body in texts
+
+    request = LLMRequest(
+        messages=[LLMMessage(role="user", content=visible_text)],
+        quarantine_texts=texts,
+    )
+
+    assert not _contains_quarantined_text(request)
 
 
 def test_guard_rejects_a_registered_quarantine_body_before_the_network(
