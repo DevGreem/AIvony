@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Protocol
 from .native import DesktopStartError, DesktopUnavailable, run_desktop
 
 if TYPE_CHECKING:
-    from .state import ConfigStore, ServiceFactory
+    from .state import ConfigStore, RunHistory, ServiceFactory
 
 
 class UiUnavailable(RuntimeError):
@@ -28,6 +28,7 @@ class UiRunner(Protocol):
         *,
         factory: ServiceFactory,
         config_store: ConfigStore | None = None,
+        history: RunHistory | None = None,
         host: str,
         port: int,
         open_browser: bool,

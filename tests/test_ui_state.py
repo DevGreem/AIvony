@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from aivony.service import PaperResult, RunResult
+from aivony.types import RunHistoryEntry
 from aivony.ui.state import (
     ErrorView,
     RunOptions,
@@ -347,6 +348,63 @@ def test_ui_state_tracks_running_and_finished_sessions(tmp_path: Path) -> None:
     other.fail(ErrorView.from_exception(ValueError("boom")))
     assert other.status == "error"
     assert len(state) == 2
+
+
+def _history_entry(out: Path) -> RunHistoryEntry:
+    """Build a published-run entry without touching the filesystem."""
+    return RunHistoryEntry(
+        run_id=out.name,
+        out_dir=str(out),
+        status="complete",
+        paper_count=2,
+        created_at="2026-12-09T10:00:00+00:00",
+        has_run_log=True,
+        has_index=True,
+        has_collection_summary=False,
+    )
+
+
+def test_ui_state_registers_history_and_dedupes_by_out_dir(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    entry = _history_entry(out)
+
+    session = state.register_history(entry)
+
+    assert session.history
+    assert session.status_hint == "complete"
+    assert session.status == "complete"
+    assert session.folder == ""
+    assert session.created_at == entry.created_at
+    assert state.get(session.ui_id) is session
+    assert state.find_by_out_dir(str(out)) is session
+    assert state.find_by_out_dir(str(out / "missing")) is None
+    assert state.history() == (session,)
+    assert state.all() == (session,)
+    assert len(state) == 1
+
+    again = state.register_history(entry)
+
+    assert again is session
+    assert len(state) == 1
+
+
+def test_ui_state_history_does_not_duplicate_a_live_run(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    live = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+
+    session = state.register_history(_history_entry(out))
+
+    assert session is live
+    assert not session.history
+    assert state.history() == ()
+    assert state.all() == (live,)
+    assert len(state) == 1
 
 
 def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:

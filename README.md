@@ -230,16 +230,31 @@ Without `--no-open`, the default browser opens automatically. `--host` exists
 for explicit overrides, but a non-loopback bind is unsafe.
 
 The screens cover the current lifecycle: the runs started from this UI session,
+the runs already published under `out_root` (including after the UI restarts),
 a new run (folder, mock/real, optional output directory and manifest, debug,
 allow-in-repo), the running/result view with each paper's status and validation,
 and a read-only dossier viewer. Dossier Markdown is escaped before rendering;
 the raw `dossier.json` is collapsible and read-only. The UI calls
 `ReviewService` only; it never reads the SQLite store or imports the pipeline.
 
-Features the UI does not read yet are shown as “not available” instead of a
-fabricated value: the collection index and summary, `run_log.json`, checks,
-per-run cost, and vision. Per-paper progress is coarse by design: the result
-appears when `start()` returns. A separate index/failure screen is deferred.
+The runs page lists two groups: **Runs in this session** and **Previous runs**.
+The history reader scans only immediate children of `out_root`, accepts a
+directory when it has `run_log.json` or a paper dossier, and skips hidden
+directories such as `.staging`. It validates that every loaded path resolves
+inside `out_root`, rebuilds the view from `run_log.json`, and falls back to the
+dossier files (and `validation.json`) for older runs that predate the run log.
+It never opens SQLite, so a UI restart shows the same published runs.
+
+Dossier, collection index, and collection summary text remains selectable,
+including inside the native desktop window: the `.aivony-selectable` rule sets
+`user-select: text !important` on the Markdown and its descendants. The dossier
+page also has a **Copy dossier** button that copies the full Markdown to the
+clipboard and reports `copied` or a copy error.
+
+The collection index, collection summary, `run_log.json`, checks, and measured
+cost are read from the published files when present; a missing value stays “not
+available”. Per-paper progress is coarse by design: the result appears when
+`start()` returns. A separate index/failure screen is deferred.
 
 ### Settings
 

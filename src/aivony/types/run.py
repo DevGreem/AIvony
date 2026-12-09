@@ -475,3 +475,23 @@ class LLMResponse(BaseModel):
     provider_model_version: str
     latency_ms: int
     call: LLMCall
+
+
+class RunHistoryEntry(BaseModel):
+    """One published run discovered under the output root.
+
+    The entry is built from the published files only: it never comes from
+    SQLite and never carries prompt text, a key, or a provider payload. It is
+    shared by the service that scans the tree and the UI that lists it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    out_dir: str
+    status: str
+    paper_count: int
+    created_at: str
+    has_run_log: bool = False
+    has_index: bool = False
+    has_collection_summary: bool = False

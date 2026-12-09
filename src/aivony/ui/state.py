@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 
+from aivony.types import RunHistoryEntry
+
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
 
@@ -71,6 +73,19 @@ class ConfigStore(Protocol):
     def export_text(self, text: str) -> str: ...
 
     def reset(self) -> str: ...
+
+
+class RunHistory(Protocol):
+    """The published-run backend injected into the Runs and dossier screens.
+
+    The implementation scans the output tree and never opens SQLite. The UI
+    only consumes the shared ``RunHistoryEntry`` and public ``RunResult``; a
+    missing or unreadable run returns ``None`` instead of raising.
+    """
+
+    def list_runs(self) -> list[RunHistoryEntry]: ...
+
+    def load_run(self, out_dir: str) -> RunResult | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,11 +282,12 @@ class RunOptions:
 
 @dataclass(slots=True)
 class RunSession:
-    """One run started from this UI process.
+    """One run known to this UI process.
 
-    There is no store query behind the run list: this session registry is the
-    UI's only memory of runs, so it can never expose a run the service did not
-    produce in this process.
+    A live session is created by the new-run form and owned by this process. A
+    history session is a published run discovered under the output root; it has
+    no in-memory result until the run page loads it, so ``status_hint`` carries
+    the status recorded in ``run_log.json`` (or ``published`` for older runs).
     """
 
     ui_id: str
@@ -281,15 +297,21 @@ class RunSession:
     created_at: str
     view: RunView | None = None
     error: ErrorView | None = None
+    history: bool = False
+    status_hint: str | None = None
 
     @property
     def status(self) -> str:
-        """Return running, error, or the completed run status."""
+        """Return error, the loaded status, the recorded hint, or running."""
         if self.error is not None:
             return "error"
-        if self.view is None:
-            return "running"
-        return self.view.status
+        if self.view is not None:
+            return self.view.status
+        if self.status_hint is not None:
+            return self.status_hint
+        if self.history:
+            return "published"
+        return "running"
 
     def finish(self, view: RunView) -> None:
         """Attach the completed view and clear an earlier error."""
@@ -297,7 +319,7 @@ class RunSession:
         self.error = None
 
     def fail(self, error: ErrorView) -> None:
-        """Attach a start failure; the run never produced a view."""
+        """Attach a start or load failure; the run never produced a view."""
         self.error = error
 
 
@@ -308,7 +330,7 @@ def _empty_runs() -> dict[str, RunSession]:
 
 @dataclass(slots=True)
 class UiState:
-    """The runs started by this server process, in start order."""
+    """The runs known to this server process, in registration order."""
 
     runs: dict[str, RunSession] = field(default_factory=_empty_runs)
 
@@ -330,17 +352,59 @@ class UiState:
         self.runs[session.ui_id] = session
         return session
 
+    def register_history(self, entry: RunHistoryEntry) -> RunSession:
+        """Register a published run, returning the existing session on a match.
+
+        Deduplication is by output directory so a run completed in this process
+        is never listed twice, and reloading the runs page does not grow the
+        registry.
+        """
+        existing = self.find_by_out_dir(entry.out_dir)
+        if existing is not None:
+            return existing
+        session = RunSession(
+            ui_id=uuid4().hex[:12],
+            folder="",
+            out_dir=entry.out_dir,
+            options=RunOptions(),
+            created_at=entry.created_at,
+            history=True,
+            status_hint=entry.status,
+        )
+        self.runs[session.ui_id] = session
+        return session
+
     def get(self, ui_id: str) -> RunSession | None:
         """Return one session by its UI id."""
         return self.runs.get(ui_id)
 
+    def find_by_out_dir(self, out_dir: str) -> RunSession | None:
+        """Return the session published at ``out_dir``, live or historical."""
+        key = _out_dir_key(out_dir)
+        for session in self.runs.values():
+            if _out_dir_key(session.out_dir) == key:
+                return session
+        return None
+
     def all(self) -> tuple[RunSession, ...]:
-        """Return every session in start order."""
+        """Return every session in registration order, live and historical."""
         return tuple(self.runs.values())
 
+    def history(self) -> tuple[RunSession, ...]:
+        """Return only the sessions discovered from the output tree."""
+        return tuple(session for session in self.runs.values() if session.history)
+
     def __len__(self) -> int:
-        """Number of runs started in this process."""
+        """Number of runs known to this process."""
         return len(self.runs)
+
+
+def _out_dir_key(path: str) -> str:
+    """Normalize an output directory for live/history deduplication."""
+    try:
+        return str(Path(path).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        return path
 
 
 def build_config_summary(text: str) -> ConfigSummary | None:
@@ -676,6 +740,8 @@ __all__ = [
     "ErrorView",
     "PaperView",
     "ReviewServiceLike",
+    "RunHistory",
+    "RunHistoryEntry",
     "RunOptions",
     "RunSession",
     "RunView",

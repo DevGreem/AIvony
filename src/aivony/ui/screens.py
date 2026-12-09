@@ -9,6 +9,8 @@ element.
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .state import (
@@ -37,7 +39,51 @@ _nicegui: Any = __import__("nicegui")
 ui: Any = _nicegui.ui
 
 if TYPE_CHECKING:
-    from .state import ReviewServiceLike, ServiceFactory
+    from aivony.types import RunHistoryEntry
+
+    from .state import ReviewServiceLike, RunHistory, ServiceFactory
+
+# Quasar and NiceGUI layouts disable selection on several containers. The run
+# text must stay selectable, including inside the native desktop window, so the
+# rule wins with !important and applies to Markdown descendants too.
+_SELECTABLE_CSS = """
+.aivony-selectable,
+.aivony-selectable * {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+"""
+
+# The clipboard API is only available in secure contexts; 127.0.0.1 qualifies,
+# but the native WebView can still be older. The legacy textarea path keeps the
+# fallback working and returns a result the button can report.
+_COPY_SCRIPT = """
+(async () => {
+  const text = __AIVONY_TEXT__;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return 'copied';
+    }
+  } catch (error) {
+    // Fall through to the legacy path below.
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.top = '-1000px';
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } finally {
+    area.remove();
+  }
+  return ok ? 'copied' : 'failed';
+})()
+"""
 
 _STATUS_COLORS: dict[str, str] = {
     "complete": "green",
@@ -57,34 +103,57 @@ def build_pages(
     factory: ServiceFactory,
     state: UiState,
     config_store: ConfigStore | None = None,
+    history: RunHistory | None = None,
 ) -> None:
     """Register every page on the global NiceGUI app.
 
     Called once before the server starts. Page functions close over ``factory``
     and ``state``; no page reads the service store. ``config_store`` is the
     injected Settings backend; when it is ``None`` the Settings page renders an
-    unavailable state and every other page keeps working.
+    unavailable state and every other page keeps working. ``history`` lists and
+    loads runs published under the output root; when it is ``None`` the UI still
+    works with the runs started in this process.
     """
+    ui.add_css(_SELECTABLE_CSS, shared=True)
 
     @ui.page("/")
     def runs_page() -> None:
-        """List the runs started from this UI session."""
+        """List this session's runs and the runs published under out_root."""
         _header()
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
             ui.label("Runs").classes("text-2xl font-bold")
             ui.label(
-                "Runs started from this browser session. The UI does not read the "
-                "run database; open a dossier from the run that produced it."
+                "Runs started from this browser session, plus the runs already "
+                "published under the configured output root. The UI reads only "
+                "the published files; it never opens the run database."
             ).classes("text-sm text-grey-7 whitespace-pre-wrap")
-            sessions = state.all()
-            if not sessions:
+            live = [session for session in state.all() if not session.history]
+            previous = _register_history(state, history)
+            if not live and not previous:
                 with ui.card().classes("w-full"):
-                    ui.label("No runs in this session yet.").classes("text-lg")
-                    ui.label("Start one from the New run page.").classes("text-sm text-grey-7")
+                    if history is None:
+                        ui.label("No runs in this session yet.").classes("text-lg")
+                        ui.label("Start one from the New run page.").classes("text-sm text-grey-7")
+                    else:
+                        ui.label("No runs found.").classes("text-lg")
+                        ui.label(
+                            "This session has no runs and the output root has no "
+                            "published run with a run log or dossier yet."
+                        ).classes("text-sm text-grey-7 whitespace-pre-wrap")
                     ui.button("New run", on_click=lambda: ui.navigate.to("/new-run"))
                 return
-            for session in reversed(sessions):
-                _run_row(session)
+            if live:
+                ui.label("Runs in this session").classes("text-lg font-semibold")
+                for session in reversed(live):
+                    _run_row(session)
+            if history is not None:
+                ui.label("Previous runs").classes("text-lg font-semibold")
+                if not previous:
+                    ui.label("No previous runs were found under the output root.").classes(
+                        "text-sm text-grey-7"
+                    )
+                for entry, session in previous:
+                    _run_row(session, entry)
 
     @ui.page("/new-run")
     def new_run_page() -> None:
@@ -168,7 +237,7 @@ def build_pages(
             ui.button("Start run", on_click=start_run).mark("ui-start-run")
 
     @ui.page("/runs/{ui_id}")
-    def run_page(ui_id: str) -> None:
+    async def run_page(ui_id: str) -> None:
         """Show running state, then per-paper results and optional artifacts."""
         _header()
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
@@ -177,9 +246,11 @@ def build_pages(
                 _not_found("This run is not part of this UI session.")
                 return
             ui.link("← All runs", "/")
+            if session.history and session.view is None and session.error is None:
+                await _load_history_session(session, history)
             body = ui.column().classes("w-full gap-4")
             _render_run(body, session)
-            if session.status == "running":
+            if not session.history and session.status == "running":
                 timer: Any = None
 
                 def refresh() -> None:
@@ -191,12 +262,20 @@ def build_pages(
                 timer = ui.timer(0.75, refresh, immediate=False)
 
     @ui.page("/runs/{ui_id}/papers/{paper_id}")
-    def dossier_page(ui_id: str, paper_id: str) -> None:
+    async def dossier_page(ui_id: str, paper_id: str) -> None:
         """Render one published dossier read-only with escaped Markdown."""
         _header()
         with ui.column().classes("w-full max-w-5xl mx-auto p-4 gap-4"):
             session = state.get(ui_id)
-            if session is None or session.view is None:
+            if session is None:
+                _not_found("This run is not part of this UI session.")
+                return
+            if session.history and session.view is None and session.error is None:
+                await _load_history_session(session, history)
+            if session.error is not None:
+                _error_card(session.error, title="Run not loaded")
+                return
+            if session.view is None:
                 _not_found("This run is not part of this UI session or has no result yet.")
                 return
             paper = session.view.paper(paper_id)
@@ -212,17 +291,22 @@ def build_pages(
                         if paper.validation_status != "ok":
                             _status_badge(paper.validation_status)
                 if paper.error:
-                    ui.label(paper.error).classes("text-negative whitespace-pre-wrap")
+                    ui.label(paper.error).classes(
+                        "text-negative whitespace-pre-wrap aivony-selectable"
+                    )
                 ui.label(
                     "Read-only view: the UI never edits a dossier or writes a finding."
                 ).classes("text-xs text-grey-7")
             with ui.card().classes("w-full"):
-                ui.label("Dossier (Markdown)").classes("text-lg font-semibold")
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Dossier (Markdown)").classes("text-lg font-semibold")
+                    if paper.markdown.available:
+                        _copy_dossier_button(paper)
                 if paper.markdown.available:
                     ui.markdown(
                         escape_markdown(paper.markdown.text or ""),
                         sanitize=True,
-                    ).classes("w-full")
+                    ).classes("w-full aivony-selectable").mark("ui-dossier-markdown")
                 else:
                     ui.label(paper.markdown.note).classes("text-grey-7")
             with ui.expansion("Raw dossier.json (read-only)", icon="data_object").classes("w-full"):
@@ -510,21 +594,116 @@ def _header() -> None:
             )
 
 
-def _run_row(session: RunSession) -> None:
-    """Render one run-list row."""
+def _run_row(session: RunSession, entry: RunHistoryEntry | None = None) -> None:
+    """Render one run-list row for a live or historical session."""
     with ui.card().classes("w-full"):
         with ui.row().classes("w-full items-start justify-between"):
             with ui.column().classes("gap-1"):
-                ui.label(session.folder or "(unknown folder)").classes(
-                    "text-lg font-semibold break-all"
-                )
+                if session.history:
+                    run_name = entry.run_id if entry is not None else Path(session.out_dir).name
+                    ui.label(run_name).classes("text-lg font-semibold break-all")
+                    ui.label("previous run").classes("text-xs text-grey-7")
+                else:
+                    ui.label(session.folder or "(unknown folder)").classes(
+                        "text-lg font-semibold break-all"
+                    )
                 ui.label(session.out_dir).classes("text-xs text-grey-7 break-all")
             _status_badge(session.status)
         with ui.row().classes("items-center gap-4"):
             ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
-            if session.view is not None:
-                ui.label(f"{len(session.view.papers)} paper(s)").classes("text-xs")
+            paper_count = entry.paper_count if entry is not None else None
+            if paper_count is None and session.view is not None:
+                paper_count = len(session.view.papers)
+            if paper_count is not None:
+                ui.label(f"{paper_count} paper(s)").classes("text-xs")
             ui.link("Open run", f"/runs/{session.ui_id}")
+
+
+def _register_history(
+    state: UiState,
+    history: RunHistory | None,
+) -> list[tuple[RunHistoryEntry, RunSession]]:
+    """Register the published runs that are not already known, in list order."""
+    if history is None:
+        return []
+    try:
+        entries = history.list_runs()
+    except Exception:  # noqa: BLE001 - an unreadable root must not break the page
+        return []
+    registered: list[tuple[RunHistoryEntry, RunSession]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        key = _out_dir_key(entry.out_dir)
+        if key in seen:
+            continue
+        seen.add(key)
+        session = state.register_history(entry)
+        if session.history:
+            registered.append((entry, session))
+    return registered
+
+
+def _out_dir_key(path: str) -> str:
+    """Normalize an output directory the same way ``UiState`` does."""
+    try:
+        return str(Path(path).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        return path
+
+
+async def _load_history_session(session: RunSession, history: RunHistory | None) -> None:
+    """Load a published run in a worker thread and attach its view."""
+    if history is None:
+        session.fail(
+            ErrorView(
+                problem="the run history backend is not available",
+                cause="the server was started without the published-run reader",
+                fix="restart the UI with the service backend to open previous runs",
+                exit_code=None,
+            )
+        )
+        return
+    try:
+        result = await asyncio.to_thread(history.load_run, session.out_dir)
+        if result is None:
+            session.fail(
+                ErrorView(
+                    problem=f"the published run at '{session.out_dir}' could not be loaded",
+                    cause=(
+                        "the directory is missing, outside the output root, or has no "
+                        "run log or dossier"
+                    ),
+                    fix="start a new run or check the configured out_root",
+                    exit_code=None,
+                )
+            )
+            return
+        view = await asyncio.to_thread(build_run_view, result)
+    except Exception as error:  # noqa: BLE001 - render problem/cause/fix, never crash
+        session.fail(ErrorView.from_exception(error))
+        return
+    session.finish(view)
+
+
+def _copy_dossier_button(paper: PaperView) -> None:
+    """Render a Copy dossier button with copied/error feedback."""
+    status = ui.label("").classes("text-xs text-grey-7").mark("ui-copy-status")
+
+    async def copy_dossier() -> None:
+        """Write the full Markdown to the clipboard and report the result."""
+        text = paper.markdown.text or ""
+        script = _COPY_SCRIPT.replace("__AIVONY_TEXT__", json.dumps(text))
+        try:
+            result = await ui.run_javascript(script, timeout=5.0)
+        except Exception as error:  # noqa: BLE001 - the fallback reports the failure
+            status.set_text(f"copy failed: {type(error).__name__}")
+            return
+        if result == "copied":
+            status.set_text("copied")
+        else:
+            status.set_text("copy failed: the clipboard is not available")
+
+    ui.button("Copy dossier", on_click=copy_dossier).mark("ui-copy-dossier")
 
 
 def _render_run(container: Any, session: RunSession) -> None:
@@ -534,9 +713,11 @@ def _render_run(container: Any, session: RunSession) -> None:
         with ui.card().classes("w-full"):
             with ui.row().classes("w-full items-start justify-between"):
                 with ui.column().classes("gap-1"):
-                    ui.label(session.folder or "(unknown folder)").classes(
-                        "text-xl font-semibold break-all"
-                    )
+                    if session.history:
+                        title = Path(session.out_dir).name or "(unknown run)"
+                    else:
+                        title = session.folder or "(unknown folder)"
+                    ui.label(title).classes("text-xl font-semibold break-all")
                     ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
                 _status_badge(session.status)
             ui.label(f"Output: {session.out_dir}").classes("text-xs break-all")
@@ -584,7 +765,7 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
                 if paper.validation_status != "ok":
                     _status_badge(paper.validation_status)
         if paper.error:
-            ui.label(paper.error).classes("text-negative whitespace-pre-wrap")
+            ui.label(paper.error).classes("text-negative whitespace-pre-wrap aivony-selectable")
         with ui.row().classes("items-center gap-4"):
             if paper.markdown.available:
                 ui.link(
@@ -653,7 +834,9 @@ def _markdown_artifact(title: str, artifact: Artifact) -> None:
     """Render an optional Markdown artifact or its unavailable note."""
     ui.label(title).classes("font-semibold")
     if artifact.available:
-        ui.markdown(escape_markdown(artifact.text or ""), sanitize=True).classes("w-full")
+        ui.markdown(escape_markdown(artifact.text or ""), sanitize=True).classes(
+            "w-full aivony-selectable"
+        )
     else:
         ui.label(artifact.note).classes("text-xs text-grey-7")
 
