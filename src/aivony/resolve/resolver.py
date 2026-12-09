@@ -358,14 +358,14 @@ class Resolver:
     def __init__(
         self,
         *,
-        cache_dir: Path,
+        cache_dir: Path | str,
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout: float = MAX_SECONDS,
         max_bytes: int = MAX_BYTES,
         max_metadata_bytes: int = MAX_METADATA_BYTES,
     ) -> None:
-        self._cache_dir: Path = cache_dir
+        self._cache_dir: Path = Path(cache_dir)
         self._client: httpx.Client | None = client
         self._transport: httpx.BaseTransport | None = transport
         self._owns_client: bool = client is None
