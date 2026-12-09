@@ -364,6 +364,20 @@ cost are read from the published files when present; a missing value stays “no
 available”. Per-paper progress is coarse by design: the result appears when
 `start()` returns. A separate index/failure screen is deferred.
 
+### Stopping a run
+
+While a run is in progress, the run page has a **Stop run** button. It requests
+a cooperative stop: the service checks a cancel token before each paper and
+before each model call, so a call already in flight may finish and no new call
+starts. The button disables itself and the page says it is stopping after the
+current model call; the partial result is rendered when `start()` returns.
+
+A stopped run is a partial run. Dossiers already published stay on disk, every
+unprocessed paper is `not_reviewed`, and the index and collection summary are
+published from the papers that finished. The service records
+`stop_reason = "stopped_by_user"` and returns exit code `3`. The UI does not
+kill the worker thread, and a stop is not a paper failure.
+
 ### Model reasoning
 
 Some providers return the model's reasoning text next to the answer, as
@@ -383,9 +397,13 @@ While a run is in progress, the run page shows a **Live model reasoning (not
 evidence)** panel with the latest calls: paper or collection, role, model,
 reasoning tokens, and the escaped text. It updates at the UI polling rate; it is
 not token-by-token streaming, because each event carries a completed model call.
-The panel is ephemeral: when the run finishes it is replaced by the final
-dossier and collection reasoning panels, and the `.reasoning/` artifacts remain
-the source of truth.
+The page is built once and each poll appends only new events, so the page and
+the user's scroll position are not reset. Long text (reasoning, code, errors,
+and paths) wraps inside the viewport through the `.aivony-wrap` rule, and
+Markdown tables keep their own horizontal scroll inside the table container
+instead of widening the page. The panel is ephemeral: when the run finishes it
+is replaced by the final dossier and collection reasoning panels, and the
+`.reasoning/` artifacts remain the source of truth.
 
 Reasoning is stored only when the text is non-empty:
 `.reasoning/papers/<paper_id>.json` per paper and `.reasoning/collection.json`
@@ -973,7 +991,7 @@ uv run aivony review examples/mini_paper --mock --no-checks
 | --- | --- |
 | `0` | Every paper produced a lint-clean dossier |
 | `2` | Configuration, key, preflight, resume, or output-directory error |
-| `3` | A paper failed, is too long, or the run stopped on budget/deadline |
+| `3` | A paper failed, is too long, or the run stopped on budget, deadline, or user request |
 | `4` | A dossier failed validation |
 
 ## Limitations of this slice
