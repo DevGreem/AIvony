@@ -176,37 +176,68 @@ def summarizer_configured(config: AppConfig) -> bool:
     return bool(provider.id.strip())
 
 
+def _role_readiness(config: AppConfig, role: Role) -> str:
+    """Return ``ready`` or the reason a role cannot drive the tool loop."""
+    role_config = config.roles.get(role)
+    if role_config is None:
+        return f"no_{role.value}_role"
+    if role_config.model is None or not role_config.model.strip():
+        return f"{role.value}_role_has_no_model"
+    try:
+        provider, model = resolve_provider_config(config, role)
+    except ProviderConfigError:
+        return f"{role.value}_provider_not_configured"
+    if not model.strip():
+        return f"{role.value}_role_has_no_model"
+    if not provider.supports_tools:
+        return "provider_lacks_supports_tools"
+    return "ready"
+
+
+def tool_loop_role(
+    config: AppConfig,
+    *,
+    allow_exec: bool,
+    mock: bool = False,
+) -> tuple[Role | None, str]:
+    """Choose the role that drives the tool loop, or explain why none can.
+
+    The dedicated ``inspector`` role is preferred. When it is absent, has no
+    model, or its provider cannot call tools, the ``reviewer`` acts as the tool
+    model if it is tool-capable and ``caps.reviewer_tool_calls`` is positive.
+    A mock run has no tool-calling transport, and the fallback never runs
+    without explicit execution consent.
+    """
+    if not allow_exec:
+        return None, "execution_disabled"
+    if mock:
+        return None, "mock_mode_has_no_tool_calling"
+    inspector_reason = _role_readiness(config, Role.INSPECTOR)
+    if inspector_reason == "ready":
+        return Role.INSPECTOR, "ready"
+    if _role_readiness(config, Role.REVIEWER) == "ready":
+        if config.caps.reviewer_tool_calls <= 0:
+            return None, "reviewer_fallback_disabled"
+        return Role.REVIEWER, "reviewer_fallback"
+    if Role.INSPECTOR not in config.roles:
+        return None, "no_inspector_role"
+    return None, inspector_reason
+
+
 def inspector_available(
     config: AppConfig,
     *,
     allow_exec: bool,
     mock: bool = False,
 ) -> tuple[bool, str]:
-    """Whether the optional inspector loop can run before any token is spent.
+    """Whether the optional tool loop can run before any token is spent.
 
-    The inspector needs an explicitly configured role whose provider declares
-    ``supports_tools``. A mock run has no tool-calling transport, so it always
-    uses the deterministic path. Every failure is a fallback reason, never a
-    reason to start a half-working loop.
+    The loop needs a tool-capable role: the dedicated ``inspector`` role, or
+    the ``reviewer`` as its consented fallback. Every failure is a fallback
+    reason, never a reason to start a half-working loop.
     """
-    if not allow_exec:
-        return False, "execution_disabled"
-    if mock:
-        return False, "mock_mode_has_no_tool_calling"
-    role_config = config.roles.get(Role.INSPECTOR)
-    if role_config is None:
-        return False, "no_inspector_role"
-    if role_config.model is None or not role_config.model.strip():
-        return False, "inspector_role_has_no_model"
-    try:
-        provider, model = resolve_provider_config(config, Role.INSPECTOR)
-    except ProviderConfigError:
-        return False, "inspector_provider_not_configured"
-    if not model.strip():
-        return False, "inspector_role_has_no_model"
-    if not provider.supports_tools:
-        return False, "provider_lacks_supports_tools"
-    return True, "ready"
+    role, reason = tool_loop_role(config, allow_exec=allow_exec, mock=mock)
+    return role is not None, reason
 
 
 def vision_role_configured(config: AppConfig) -> bool:
@@ -362,7 +393,7 @@ def _plan_paper(
     detected_code = any(_is_code_file(record.path) for record in paper.files)
     execution_available = detected_code and config.execution_policy.strip().lower() != "disabled"
     try:
-        parsed = parse_folder(paper.files, paper.paper_id, paper.path)
+        parsed = parse_folder(paper.files, paper.paper_id, paper.path, caps=config.caps)
         manifests = classify_pages(parsed)
     except Exception as error:  # noqa: BLE001 - one broken paper must not hide the others
         warning = f"paper {paper.paper_id}: cannot inventory ({type(error).__name__}: {error})"
@@ -791,21 +822,29 @@ def _execution_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
             True,
             "mock mode: no subprocess runs; tool calling is not simulated",
         )
-    ready, reason = inspector_available(config, allow_exec=True, mock=False)
+    role, reason = tool_loop_role(config, allow_exec=True, mock=False)
     disclosure = (
         "process isolation is not a security boundary"
         if tier.value == "process"
         else "Docker --network=none with CPU/memory/time limits"
     )
-    if ready:
+    if role is not None:
         try:
-            _ = resolve_provider(config, Role.INSPECTOR)
+            _ = resolve_provider(config, role)
         except ProviderKeyError as error:
             return DoctorCheck(
                 "execution",
                 True,
-                f"inspector role configured but {error.variable} is not set; "
+                f"{role.value} role configured but {error.variable} is not set; "
                 f"--allow-exec will fall back (sandbox tier {tier.value})",
+            )
+        if role is Role.REVIEWER:
+            return DoctorCheck(
+                "execution",
+                True,
+                "reviewer role ready as the tool-loop fallback "
+                f"(caps.reviewer_tool_calls = {config.caps.reviewer_tool_calls}); "
+                f"sandbox tier {tier.value} ({disclosure})",
             )
         return DoctorCheck(
             "execution",
@@ -935,6 +974,7 @@ __all__ = [
     "mock_responses_path",
     "plan",
     "summarizer_configured",
+    "tool_loop_role",
     "vision_available",
     "vision_role_configured",
 ]

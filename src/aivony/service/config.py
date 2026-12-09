@@ -100,7 +100,8 @@ def validate_app_config(config: AppConfig) -> list[str]:
 
     The checks cover the three contract invariants: every role (and the
     default) names a known provider, every cap is positive, and every
-    configured root can be created or read.
+    configured root can be created or read. ``claims_per_paper`` may be as low
+    as 1: the extractor accepts any positive number of verified claims.
     """
     messages: list[str] = []
     provider_ids = {provider.id for provider in config.providers}

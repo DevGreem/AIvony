@@ -1,8 +1,9 @@
 """One bounded inspector loop over the closed tool set.
 
 The inspector is an optional agentic path for claims that the deterministic
-templates cannot answer. It runs with the ``inspector`` role, offers only the
-tools the run is allowed to use, and stops at the per-paper caps. Every tool call
+templates cannot answer. It runs with the ``inspector`` role, or with the
+``reviewer`` role as a consented fallback, offers only the tools the run is
+allowed to use, and stops at the per-paper cap for that role. Every tool call
 and result is recorded; an unknown tool, a bad path, or a quarantined file is a
 normal tool error and the loop continues.
 
@@ -133,13 +134,21 @@ def run_inspector(
     caps: Caps,
     sandbox: Sandbox,
     allow_exec: bool,
+    role: Role = Role.INSPECTOR,
+    max_calls: int | None = None,
     quarantined_files: frozenset[str] = frozenset(),
     timeout_seconds: float = MAX_LOOP_SECONDS,
     artifact_cap_bytes: int = MAX_ARTIFACT_BYTES,
     resolver_enabled: bool = False,
     resource_slices: dict[str, ResourceSlice] | None = None,
 ) -> InspectorOutcome:
-    """Run one bounded inspector loop and return its checks and executions."""
+    """Run one bounded inspector loop and return its checks and executions.
+
+    The dedicated ``inspector`` role is the default tool model. A run may pass
+    the ``reviewer`` role as a consented fallback; ``max_calls`` then bounds
+    that role's tool calls instead of ``caps.inspector_tool_calls``.
+    """
+    tool_cap = _tool_call_cap(caps, role) if max_calls is None else max(0, max_calls)
     targets = _targets(claims)
     if not targets:
         return InspectorOutcome(reason="no_quantitative_claims")
@@ -174,6 +183,7 @@ def run_inspector(
                 parsed,
                 files,
                 caps,
+                tool_cap,
                 quarantined_files,
                 sorted(resource_slices or {}),
             ),
@@ -203,7 +213,7 @@ def run_inspector(
             tools=specs,
         )
         try:
-            response = client.complete(Role.INSPECTOR, request)
+            response = client.complete(role, request)
         except LLMError as error:
             return InspectorOutcome(
                 executions=executions,
@@ -227,7 +237,7 @@ def run_inspector(
 
         if response.tool_calls:
             used_tools = True
-            budget = max(0, caps.inspector_tool_calls - tool_calls)
+            budget = max(0, tool_cap - tool_calls)
             selected = response.tool_calls[:budget]
             messages.append(
                 LLMMessage(
@@ -348,11 +358,19 @@ def _is_integer(value: float) -> bool:
     return math.isfinite(value) and float(value).is_integer()
 
 
+def _tool_call_cap(caps: Caps, role: Role) -> int:
+    """Return the tool-call cap that belongs to the model driving the loop."""
+    if role is Role.REVIEWER:
+        return max(0, caps.reviewer_tool_calls)
+    return max(0, caps.inspector_tool_calls)
+
+
 def _context_message(
     targets: list[_Target],
     parsed: ParsedDocument,
     files: list[FileRecord],
     caps: Caps,
+    tool_cap: int,
     quarantined_files: frozenset[str],
     resource_ids: list[str] | None = None,
 ) -> str:
@@ -404,9 +422,9 @@ def _context_message(
         "code_files": code_files,
         "data_files": data_files,
         "caps": {
-            "tool_calls": caps.inspector_tool_calls,
+            "tool_calls": tool_cap,
             "checks": caps.data_checks_per_paper,
-            "executions": caps.inspector_tool_calls,
+            "executions": tool_cap,
         },
     }
     if resource_ids:
