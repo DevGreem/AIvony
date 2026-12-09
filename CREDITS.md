@@ -64,12 +64,27 @@ the competition organizers and the original paper authors.
 
 ## Model providers
 
-AIvony calls OpenAI-compatible endpoints. The example configuration references:
+AIvony calls OpenAI-compatible endpoints. The committed example configuration
+references:
 
 - **OpenRouter** (`https://openrouter.ai/api/v1`, free tier in the example) for
   the classifier, extractor, and reviewer roles.
 - **OpenAI** (`https://api.openai.com/v1`) as an optional paid-tier provider
   entry in the example; no role uses it by default.
+
+The **measured** paper-01 run did not use the example configuration. It used
+`opencode` at `https://opencode.ai/zen/v1` (paid tier) with these roles:
+
+| Role | Model |
+| --- | --- |
+| `classifier` | `deepseek-v4.1-flash` |
+| `extractor` | `deepseek-v4.1-flash` |
+| `reviewer` | `deepseek-v4-pro` |
+
+The key is read from `AIVONY_API_KEY`. The measured profile is recorded in
+[`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md); the example file stays OpenRouter
+because it is a portable, no-cost starting point. No key is stored in this
+repository.
 
 No provider is bundled or required for the offline mock path. Every model,
 model version, and provider used in a run is recorded in the run manifest.
@@ -84,9 +99,15 @@ only as provenance metadata: per-million-token prices, source URLs, and
 retrieval dates. The rows were re-verified against the live list on 2026-12-09.
 Prices belong to their providers, may change at any time, and are not a quote or
 a billing guarantee. `openrouter/auto` has no row because its price depends on
-the model the router selects. The test fixture
-`tests/fixtures/pricing_fixture.json` contains fictional prices and is not a
-source of real data.
+the model the router selects.
+
+There is **no `opencode` row** in the committed table. The measured run's
+`cost_free_usd` and `cost_paid_usd` are therefore `NULL`, and both this
+repository and the writeup report the cost as **unavailable**, never as zero.
+To price the measured profile, add public per-million prices for the three
+models with a source URL and retrieval date, or keep the honest unavailable
+value. The test fixture `tests/fixtures/pricing_fixture.json` contains fictional
+prices and is not a source of real data.
 
 ## Reused code and data
 
