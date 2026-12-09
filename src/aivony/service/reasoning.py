@@ -25,8 +25,10 @@ from aivony.types import (
     MAX_REASONING_CHARS_PER_ARTIFACT,
     LLMRequest,
     LLMResponse,
+    ProgressSink,
     ReasoningArtifact,
     ReasoningCall,
+    ReasoningProgress,
     Role,
 )
 
@@ -46,12 +48,23 @@ class ReasoningRecorder:
     ``request.paper_id`` wins when set, otherwise the last ``begin_paper`` or
     ``begin_run_scope`` decides. The initial scope is run-level, so a call
     emitted before any scope switch lands in ``.reasoning/collection.json``.
+
+    When an ``on_reasoning`` sink is configured, every recorded call is also
+    reported live. The sink runs on the run's thread, so it must return
+    quickly and must not block; a listener that raises is ignored.
     """
 
-    def __init__(self, delegate: LLMClient, out_dir: Path, run_id: str) -> None:
+    def __init__(
+        self,
+        delegate: LLMClient,
+        out_dir: Path,
+        run_id: str,
+        on_reasoning: ProgressSink | None = None,
+    ) -> None:
         self._delegate: LLMClient = delegate
         self._out_dir: Path = Path(out_dir)
         self._run_id: str = run_id
+        self._on_reasoning: ProgressSink | None = on_reasoning
         self._paper_id: str | None = None
         # Loaded lazily on the first write of a scope, so a resumed recorder
         # preserves what a previous process already wrote.
@@ -120,6 +133,16 @@ class ReasoningRecorder:
         updated = artifact.model_copy(update={"calls": [*artifact.calls, call]})
         self._write(scope, updated)
         self._artifacts[scope] = updated
+        self._emit(scope, call)
+
+    def _emit(self, paper_id: str | None, call: ReasoningCall) -> None:
+        """Report one recorded call without letting the listener affect the run."""
+        if self._on_reasoning is None:
+            return
+        try:
+            self._on_reasoning(ReasoningProgress(run_id=self._run_id, paper_id=paper_id, call=call))
+        except Exception:  # noqa: BLE001 - a live listener must never break a run
+            return
 
     def _load(self, scope: str | None) -> ReasoningArtifact:
         """Reuse the calls already on disk for this scope, or start fresh.

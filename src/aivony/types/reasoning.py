@@ -8,7 +8,8 @@ fields so an artifact written by one version stays readable by the next.
 
 from __future__ import annotations
 
-from typing import Final
+from collections.abc import Callable
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -46,3 +47,17 @@ class ReasoningArtifact(BaseModel):
     calls: list[ReasoningCall] = Field(  # pyright: ignore[reportUnknownVariableType]
         default_factory=list
     )
+
+
+class ReasoningProgress(BaseModel):
+    """One live reasoning event from a running review."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["reasoning"] = "reasoning"
+    run_id: str
+    paper_id: str | None = None
+    call: ReasoningCall
+
+
+ProgressSink = Callable[[ReasoningProgress], None]

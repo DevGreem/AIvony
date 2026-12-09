@@ -142,6 +142,7 @@ from aivony.types import (
     PageSpan,
     PaperRecord,
     PaperStatus,
+    ProgressSink,
     ResourceCard,
     ResourceSlice,
     Role,
@@ -538,6 +539,7 @@ class ReviewService:
         checks_enabled: bool = True,
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
+        progress: ProgressSink | None = None,
     ) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
@@ -546,7 +548,9 @@ class ReviewService:
         ``execution_consent`` is ``None`` when the user passed no execution
         flag; a new run then records ``disabled`` and a resumed run keeps the
         consent already stored in its manifest. ``vision_enabled`` overrides the
-        constructor toggle for this call; ``None`` keeps it.
+        constructor toggle for this call; ``None`` keeps it. ``progress``, when
+        set, receives one event per recorded reasoning call as it happens; it
+        runs on the run's thread and must return quickly.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -715,7 +719,12 @@ class ReviewService:
             assert paths is not None
             budget = _RunBudget(budget_config, self._config)
             recorder = CallRecorder(repository, paths.run_id, debug_log)
-            reasoning = ReasoningRecorder(self._client(recorder), paths.out_dir, paths.run_id)
+            reasoning = ReasoningRecorder(
+                self._client(recorder),
+                paths.out_dir,
+                paths.run_id,
+                on_reasoning=progress,
+            )
             client = _BudgetedClient(reasoning, budget)
             dossiers: list[DossierRecord] = []
             processed: set[str] = set()
