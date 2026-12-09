@@ -33,5 +33,17 @@ EGM artifact directory: .ai
 **Otros puntos de contexto**  
 - `docs/design/` — diseño o cambios realizados mediante egm para contextualizar el proyecto
 - `openspec/` — flujo spec-driven (specs y cambios) configurado en `openspec/config.yaml`;  
-   
- la configuración y los comandos `opsx-*` están en `.opencode/`.  
+ 
+ la configuración y los comandos `opsx-*` están en `.opencode/`.  
+
+## Estructura de ramas
+
+`main <- features <- <rama-cualquiera>`
+
+`<rama-cualquiera>` la crea cada usuario o agente al empezar una feature.
+
+## Reglas
+
+- Solo se integra en `main` y `features` mediante Pull Request; nunca push directo.
+- Nomenclatura de commits: Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`), con asunto en imperativo y sin punto final.
+
