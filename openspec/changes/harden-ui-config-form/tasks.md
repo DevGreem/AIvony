@@ -38,13 +38,18 @@
 
 ## 4. Live validation panel
 
-- [x] 4.1 Validate on provider/role/cap/budget/root changes with a 300 ms
-  one-shot timer in a stable hidden holder; render problems above the form
-  without blocking widgets. Save keeps its own store validation.
+- [x] 4.1 Validate on provider/role/cap/budget/root changes with one persistent
+  recurring timer (`ui.timer(0.3, ..., active=False)`) in a stable hidden
+  holder. `schedule` marks a pending flag and activates it; the tick validates,
+  updates the panel, and deactivates itself. No handler creates or deletes a
+  timer element.
 - [x] 4.2 Covered by
-  `tests/test_ui_config.py::test_live_validation_reports_a_non_positive_cap_without_saving`
-  and the live-problem assertion in
-  `::test_removing_a_provider_updates_role_options_and_warns`.
+  `tests/test_ui_config.py::test_live_validation_reports_a_non_positive_cap_without_saving`,
+  the live-problem assertion in
+  `::test_removing_a_provider_updates_role_options_and_warns`, and
+  `::test_repeated_provider_and_role_edits_keep_the_live_timer_healthy`
+  (several provider/role/cap edits with a completed debounce window in between;
+  the NiceGUI exception handler collects nothing and the panel updates).
 
 ## 5. Honest caps and execution policy
 
@@ -114,8 +119,8 @@
 ## 11. Verification
 
 - [x] 11.1 `uv sync --extra dev && uv run pytest -q` passes without the UI extra
-  (925 passed, 61 skipped: the NiceGUI and desktop suites skip by design).
-- [x] 11.2 `uv sync --extra dev --extra ui && uv run pytest -q` passes (983
+  (925 passed, 62 skipped: the NiceGUI and desktop suites skip by design).
+- [x] 11.2 `uv sync --extra dev --extra ui && uv run pytest -q` passes (984
   passed, 3 skipped at the time of writing; only the desktop smoke/native-window
   tests skip).
 - [x] 11.3 `uv run ruff check .` passes.

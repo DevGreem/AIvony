@@ -1295,3 +1295,53 @@ def test_header_title_links_back_to_runs(
             await user.should_see("No runs in this session yet.", retries=20)
 
     asyncio.run(scenario())
+
+
+def test_repeated_provider_and_role_edits_keep_the_live_timer_healthy(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    nicegui: Any = __import__("nicegui")
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+    errors: list[Exception] = []
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            nicegui.app.on_exception(errors.append)
+            await user.open("/settings")
+
+            # Let the first debounce window finish. The old implementation
+            # created a one-shot timer here and NiceGUI removed it by itself.
+            _set_value(user, "ui-config-cap-data_checks_per_paper", 4)
+            await asyncio.sleep(0.45)
+            _set_value(user, "ui-config-provider-id-0", "renamed")
+            await user.should_see(
+                "default_provider 'openrouter' is not a configured provider",
+                retries=20,
+            )
+
+            _set_value(user, "ui-config-role-provider-reviewer", "renamed")
+            _set_value(user, "ui-config-cap-data_checks_per_paper", 0)
+            await user.should_see(
+                "caps.data_checks_per_paper must be at least 1",
+                retries=20,
+            )
+
+            _click(user, "ui-config-provider-remove-0")
+            await user.should_see(
+                "provider 'renamed' no longer exists; choose another",
+                retries=2,
+            )
+            _click(user, "ui-config-provider-add")
+            _set_value(user, "ui-config-provider-id-0", "local")
+            await asyncio.sleep(0.5)
+
+    asyncio.run(scenario())
+
+    assert errors == []
