@@ -55,6 +55,15 @@ from .enums import (
     VerdictReason,
     VerdictValue,
 )
+from .execution import (
+    EXECUTION_ARTIFACT_SCHEMA_VERSION,
+    MAX_EXECUTION_CODE_CHARS,
+    MAX_EXECUTION_ENTRIES,
+    MAX_EXECUTION_OUTPUT_CHARS,
+    MAX_EXECUTION_OUTPUT_LINES,
+    ExecutionArtifact,
+    ExecutionEntry,
+)
 from .locators import (
     FigureCaption,
     FileLine,
@@ -110,6 +119,11 @@ from .run import (
 from .schema import check_schema, dossier_json_schema, write_schema
 
 __all__ = [
+    "EXECUTION_ARTIFACT_SCHEMA_VERSION",
+    "MAX_EXECUTION_CODE_CHARS",
+    "MAX_EXECUTION_ENTRIES",
+    "MAX_EXECUTION_OUTPUT_CHARS",
+    "MAX_EXECUTION_OUTPUT_LINES",
     "MAX_REASONING_CHARS_PER_ARTIFACT",
     "MAX_REASONING_CHARS_PER_CALL",
     "REASONING_SCHEMA_VERSION",
@@ -134,6 +148,8 @@ __all__ = [
     "EvidenceRef",
     "EvidenceTier",
     "ExcludedFile",
+    "ExecutionArtifact",
+    "ExecutionEntry",
     "ExecutionRecord",
     "FetchRecord",
     "FigureCaption",

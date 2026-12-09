@@ -129,6 +129,30 @@ as a data check. A failed execution is recorded with one stable class (`timeout`
 `sandbox_error`); a claim that depends on it becomes `Cannot be assessed` and
 is never `Contradicted` because the script failed.
 
+**Execution results in the UI.** A paper that recorded at least one bounded
+execution gets a local `<run-dir>/<paper_id>/executions.json` beside its
+dossier; the UI opens that file read-only, and a paper that ran no code gets no
+file. The browser UI exposes it through **Ver resultados de ejecución**: the
+button appears on each paper of the run page and on the **Data and code check**
+card of the dossier page, and opens a modal titled
+`Resultados de ejecución — <paper_id>`. Entries are collapsed to the executed
+file name and its result (`succeeded` or `failed`, exit code or failure class,
+and duration); when the audit trail has no path, the command is used as the
+name. Expanding an entry shows the visible source that ran, escaped and
+syntax-highlighted for `.py` or `.r`, then `Output (up to 20 lines)` when the
+sandbox recorded output. The dialog never re-runs code, writes a file, or edits
+the dossier. If the artifact is absent, malformed, or empty, the dialog shows
+an explicit note and invents no result; an empty list is not a pass or a
+failure. Runs published before the artifact existed still load and report it as
+not available.
+
+The artifact is bounded: at most 100 entries; 20 lines and 4,000 characters of
+redacted output per entry; and 20,000 characters of code per entry, with
+per-entry truncation flags and a top-level flag when entries were dropped.
+Full stdout/stderr, prompts, keys, provider payloads, and quarantine bodies are
+never written. The file stays in the local run directory and contains code and
+text from the paper, so treat it like the rest of the run output.
+
 ## Vision (opt-in)
 
 Vision is **off by default**. `--vision` enables a demand-driven figure stage;
@@ -309,8 +333,12 @@ execution, vision, and resource resolution switches), the running/result view
 with each paper's status and validation, and a read-only dossier viewer.
 Dossier Markdown is escaped before rendering; the raw `dossier.json` is
 collapsible and read-only. Each paper has a primary **Open Dossier** button
-instead of a decorative link. The UI calls `ReviewService` only; it never reads
-the SQLite store or imports the pipeline.
+instead of a decorative link, plus **Ver resultados de ejecución**: the second
+opens a read-only dialog whose entries stay collapsed to the code file and
+result until expanded, then show the code and at most 20 output lines. A paper
+with no artifact or no executions shows an explicit not-available note. The UI
+calls `ReviewService` only; it never reads the SQLite store or imports the
+pipeline.
 
 The runs page lists two groups: **Runs in this session** and **Previous runs**.
 The history reader scans only immediate children of `out_root`, accepts a
@@ -652,6 +680,7 @@ Names only; see [`.env.example`](.env.example).
     dossier.md
     dossier.json                          # canonical artifact
     validation.json                       # only when the linter rejects the dossier
+    executions.json                       # optional; only when the paper recorded executions
   index.md                                # one row per input paper
   collection_summary.md                   # conflicts, shared data, further evidence
   run_log.json                            # store projection of models, tokens, cost
@@ -667,6 +696,13 @@ verdicts while the other papers are still published. The linter validates the
 raw record with placeholders intact before publication; repair only expands
 those placeholders for the published JSON and Markdown. A rejected dossier is
 replaced by that failed record plus `validation.json`.
+
+`executions.json` is an optional sibling of the dossier pair: it is published
+atomically with them only when the paper recorded at least one code execution,
+and it stays absent otherwise. It is local, contains bounded code and redacted
+output from the paper, and does not alter the dossier content, verdicts, policy,
+run log, or exit codes. Runs published before it existed still load and report
+execution results as not available.
 
 ### Collection artifacts
 
@@ -905,8 +941,8 @@ Policy matrix. A mismatch becomes `Contradicted` only for `author_data`,
 `processed_data`, or `independent_data`; weaker tiers stay data-integrity
 findings. A claim that depends on a check that did not run becomes
 `Cannot be assessed` with the check status as the reason, confidence capped at
-`medium`. Script execution is still disabled in this slice, so a code-dependent
-claim keeps `execution_disabled`.
+`medium`. The check stage itself runs no script; a code-dependent claim without
+an opt-in execution keeps `execution_disabled`.
 
 Results are stored in the `check_results` table (keyed by
 `run_id, paper_id, check_id`) and rendered in the dossier's data and code
@@ -946,11 +982,11 @@ uv run aivony review examples/mini_paper --mock --no-checks
 - The collection summary is `not_assessed` when fewer than two papers produce a
   dossier. The `summarizer` role is optional; without it the summary uses
   deterministic prose and the run continues.
-- Data and code execution is disabled (`execution_policy = "disabled"`).
+- Code execution is opt-in and off by default (`execution_policy = "disabled"`).
   Deterministic checks run on visible CSV/workbook data without executing
-  anything; no sandbox or subprocess runs a paper's script. A claim that can
-  only be checked by running a script records `execution_disabled`, never a
-  fabricated check.
+  anything; without `--allow-exec`, no sandbox or subprocess runs a paper's
+  script, and a claim that can only be checked by running one records
+  `execution_disabled`, never a fabricated check.
 - Each paper is reviewed independently. A partial run can be continued with
   `--resume <run-dir>`; the run database is the only checkpoint.
 - The mock path needs no key. Reviewing a paper from the local collection, kept

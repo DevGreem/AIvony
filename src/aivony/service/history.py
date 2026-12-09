@@ -32,6 +32,7 @@ _COLLECTION_SUMMARY: Final[str] = "collection_summary.md"
 _DOSSIER_JSON: Final[str] = "dossier.json"
 _DOSSIER_MARKDOWN: Final[str] = "dossier.md"
 _VALIDATION_JSON: Final[str] = "validation.json"
+_EXECUTIONS_JSON: Final[str] = "executions.json"
 
 
 class DefaultRunHistory:
@@ -251,6 +252,7 @@ def _dossier_paths(paper_dir: Path) -> dict[str, str]:
         ("json", _DOSSIER_JSON),
         ("markdown", _DOSSIER_MARKDOWN),
         ("validation", _VALIDATION_JSON),
+        ("executions", _EXECUTIONS_JSON),
     ):
         path = paper_dir / name
         if path.is_file():
