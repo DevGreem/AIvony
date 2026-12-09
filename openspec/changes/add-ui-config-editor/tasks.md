@@ -27,32 +27,40 @@
 
 ## 2. Settings screen
 
-- [ ] 2.1 Add a `ConfigStore` protocol to `src/aivony/ui/state.py` using only
+- [x] 2.1 Add a `ConfigStore` protocol to `src/aivony/ui/state.py` using only
   strings and the problem/cause/fix shape; keep the module free of service,
-  store, parser, reviewer, and validator imports.
-- [ ] 2.2 Extend `run_ui(..., config_store=None)` and the `UiRunner` protocol;
+  store, parser, reviewer, and validator imports. (evidence: `ui/state.py`
+  `ConfigStore`; `tests/test_ui_imports.py` and `tests/test_ui_state.py`.)
+- [x] 2.2 Extend `run_ui(..., config_store=None)` and the `UiRunner` protocol;
   a missing store renders a clear "settings backend not available" state
-  instead of failing the server.
-- [ ] 2.3 Add the Settings page: TOML editor, resolved path, read-only summary
+  instead of failing the server. (evidence: `ui/app.py`, `ui/__init__.py`,
+  `tests/test_ui_app.py`, `tests/test_ui_config.py`.)
+- [x] 2.3 Add the Settings page: TOML editor, resolved path, read-only summary
   of providers/roles/caps/budget/roots/toggles, Save, Validate, Import, Export,
   Reset (confirmation), and Load example (preview only); show success and
-  problem/cause/fix errors.
-- [ ] 2.4 Add a header link to Settings on every page; keep the existing runs,
-  new-run, run, and dossier pages unchanged.
-- [ ] 2.5 In `cli/main.py`, construct the real store for `aivony ui` and make
+  problem/cause/fix errors. (evidence: `ui/screens.py`, `build_config_summary`
+  in `ui/state.py`, `tests/test_ui_config.py`.)
+- [x] 2.4 Add a header link to Settings on every page; keep the existing runs,
+  new-run, run, and dossier pages unchanged. (evidence: `_header` in
+  `ui/screens.py`; `tests/test_ui_config.py` header test.)
+- [x] 2.5 In `cli/main.py`, construct the real store for `aivony ui` and make
   the service factory reload `load_app_config()` on every run; verify a saved
-  change is used by the next run without a restart.
-- [ ] 2.6 Add `tests/test_ui_config.py` with a fake store covering save,
+  change is used by the next run without a restart. (evidence: `ui_command`
+  and `_load_config_store`; `tests/test_ui_cli.py` reload and injection tests.)
+- [x] 2.6 Add `tests/test_ui_config.py` with a fake store covering save,
   invalid input, import, export, reset confirmation, load example, and the
-  missing-store state; skip without NiceGUI.
-- [ ] 2.7 Verify the core suite and the import-boundary test still pass without
-  NiceGUI; the UI package must import no service module.
+  missing-store state; skip without NiceGUI. (evidence:
+  `tests/test_ui_config.py`, 11 tests.)
+- [x] 2.7 Verify the core suite and the import-boundary test still pass without
+  NiceGUI; the UI package must import no service module. (evidence: full suite
+  and `tests/test_ui_imports.py` pass with and without the `ui` extra.)
 
 ## 3. Documentation
 
-- [ ] 3.1 Update `README.md` with the Settings screen, the resolved file path,
+- [x] 3.1 Update `README.md` with the Settings screen, the resolved file path,
   save/import/export/reset behavior, the backup name, and the rule that keys
-  remain environment variables.
+  remain environment variables. (evidence: `README.md` "Settings" subsection
+  and the updated limitations.)
 - [ ] 3.2 Verify the documented commands (`uv sync --extra ui`, `aivony ui`,
   `aivony desktop`) still work.
 

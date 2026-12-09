@@ -1,16 +1,18 @@
-"""Read-only view models for the browser UI.
+"""Read-only view models and injected boundaries for the browser UI.
 
 The module is a boundary: it consumes the public ``RunResult``/``PaperResult``
 types and the published files under the run directory. It never imports the
-store, the parser, the reviewer, or the validator, never opens SQLite, and
-never imports NiceGUI. Keeping it dependency-free lets the offline test suite
-exercise the view models without the optional ``ui`` extra.
+store, the parser, the reviewer, the validator, or the service that edits the
+configuration, never opens SQLite, and never imports NiceGUI. Keeping it
+dependency-free lets the offline test suite exercise the view models without
+the optional ``ui`` extra.
 """
 
 from __future__ import annotations
 
 import html
 import json
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -46,6 +48,90 @@ class ServiceFactory(Protocol):
         out: str | Path | None,
         debug: bool,
     ) -> ReviewServiceLike: ...
+
+
+class ConfigStore(Protocol):
+    """The configuration backend injected into the Settings screen.
+
+    The UI never imports the service that implements this protocol. Every
+    method deals in strings; a failure is an exception whose optional
+    ``problem``/``cause``/``fix`` attributes are rendered by ``ErrorView``.
+    """
+
+    def path(self) -> str: ...
+
+    def load_text(self) -> str: ...
+
+    def example_text(self) -> str: ...
+
+    def save_text(self, text: str) -> None: ...
+
+    def import_text(self, text: str) -> None: ...
+
+    def export_text(self, text: str) -> str: ...
+
+    def reset(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigField:
+    """One label/value pair in the read-only configuration preview."""
+
+    label: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigProviderView:
+    """The non-secret fields of one provider in the Settings preview."""
+
+    provider_id: str
+    base_url: str
+    api_key_env: str
+    tier: str
+    supports: tuple[str, ...]
+    max_context: str
+    max_output_tokens: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigRoleView:
+    """One role assignment in the Settings preview."""
+
+    role: str
+    provider_id: str
+    model: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSummary:
+    """The parsed document shown under the TOML editor.
+
+    ``None`` from :func:`build_config_summary` means the text is not TOML, so
+    the screen shows "preview unavailable" instead of guessing values. The
+    summary never carries a key value; providers expose ``api_key_env`` only.
+    """
+
+    providers: tuple[ConfigProviderView, ...]
+    roles: tuple[ConfigRoleView, ...]
+    caps: tuple[ConfigField, ...]
+    budget: tuple[ConfigField, ...]
+    roots: tuple[ConfigField, ...]
+    toggles: tuple[ConfigField, ...]
+
+
+_CAP_KEYS: tuple[str, ...] = (
+    "claims_per_paper",
+    "vision_calls_per_paper",
+    "reviewer_tool_calls",
+    "inspector_tool_calls",
+    "data_checks_per_paper",
+    "preview_rows",
+    "preview_chars",
+)
+_BUDGET_KEYS: tuple[str, ...] = ("max_requests", "budget_usd", "deadline_seconds")
+_ROOT_KEYS: tuple[str, ...] = ("default_provider", "data_root", "out_root", "manifest_path")
+_TOGGLE_KEYS: tuple[str, ...] = ("execution_policy", "vision_enabled", "too_long_threshold")
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +341,113 @@ class UiState:
     def __len__(self) -> int:
         """Number of runs started in this process."""
         return len(self.runs)
+
+
+def build_config_summary(text: str) -> ConfigSummary | None:
+    """Parse a TOML configuration document for the read-only preview.
+
+    Only the fields the screen knows how to describe are copied. A provider's
+    key is never read: the preview exposes ``api_key_env`` (the variable name)
+    and never looks for an ``api_key`` or environment value. Invalid TOML
+    returns ``None`` so the caller can render "preview unavailable".
+    """
+    try:
+        document = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+
+    providers: list[ConfigProviderView] = []
+    raw_providers = document.get("providers")
+    if isinstance(raw_providers, list):
+        for raw_provider in cast(list[object], raw_providers):
+            if isinstance(raw_provider, Mapping):
+                providers.append(_provider_view(cast(Mapping[str, object], raw_provider)))
+
+    roles: list[ConfigRoleView] = []
+    raw_roles = document.get("roles")
+    if isinstance(raw_roles, Mapping):
+        role_table = cast(Mapping[str, object], raw_roles)
+        for role_name in sorted(role_table):
+            raw_role = role_table[role_name]
+            if isinstance(raw_role, Mapping):
+                roles.append(_role_view(role_name, cast(Mapping[str, object], raw_role)))
+
+    return ConfigSummary(
+        providers=tuple(providers),
+        roles=tuple(roles),
+        caps=_table_fields(document, "caps", _CAP_KEYS),
+        budget=_table_fields(document, "budget", _BUDGET_KEYS),
+        roots=_table_fields(document, "", _ROOT_KEYS),
+        toggles=_table_fields(document, "", _TOGGLE_KEYS),
+    )
+
+
+def _provider_view(raw: Mapping[str, object]) -> ConfigProviderView:
+    """Copy the non-secret provider fields, applying the documented defaults."""
+    supports: list[str] = []
+    if _as_bool(raw.get("supports_json"), default=True):
+        supports.append("json")
+    if _as_bool(raw.get("supports_json_schema"), default=False):
+        supports.append("json_schema")
+    if _as_bool(raw.get("supports_vision"), default=False):
+        supports.append("vision")
+    if _as_bool(raw.get("supports_tools"), default=False):
+        supports.append("tools")
+    return ConfigProviderView(
+        provider_id=_text_or(raw.get("id"), "not set"),
+        base_url=_text_or(raw.get("base_url"), "not set"),
+        api_key_env=_text_or(raw.get("api_key_env"), "not set"),
+        tier=_text_or(raw.get("tier"), "free"),
+        supports=tuple(supports),
+        max_context=_display(raw.get("max_context")),
+        max_output_tokens=_display(raw.get("max_output_tokens")),
+    )
+
+
+def _role_view(role_name: str, raw: Mapping[str, object]) -> ConfigRoleView:
+    """Copy one role's provider and optional model."""
+    model = raw.get("model")
+    return ConfigRoleView(
+        role=role_name,
+        provider_id=_text_or(raw.get("provider_id"), "not set"),
+        model=model if isinstance(model, str) else None,
+    )
+
+
+def _table_fields(
+    document: Mapping[str, object],
+    table_name: str,
+    keys: tuple[str, ...],
+) -> tuple[ConfigField, ...]:
+    """Read the requested keys from a table, keeping absent values explicit."""
+    raw_table: object = document if not table_name else document.get(table_name)
+    table: Mapping[str, object] = (
+        cast(Mapping[str, object], raw_table) if isinstance(raw_table, Mapping) else {}
+    )
+    return tuple(ConfigField(label=key, value=_display(table.get(key))) for key in keys)
+
+
+def _as_bool(value: object, *, default: bool) -> bool:
+    """Read a boolean, falling back to the documented default."""
+    return value if isinstance(value, bool) else default
+
+
+def _text_or(value: object, fallback: str) -> str:
+    """Return a non-empty string value or the fallback label."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return fallback
+
+
+def _display(value: object) -> str:
+    """Render a scalar for the preview without inventing a value."""
+    if value is None:
+        return "not set"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return "not set"
 
 
 def build_run_view(result: RunResult) -> RunView:
@@ -475,6 +668,11 @@ def _text_attribute(error: BaseException, name: str) -> str:
 __all__ = [
     "Artifact",
     "ChecksView",
+    "ConfigField",
+    "ConfigProviderView",
+    "ConfigRoleView",
+    "ConfigStore",
+    "ConfigSummary",
     "ErrorView",
     "PaperView",
     "ReviewServiceLike",
@@ -483,6 +681,7 @@ __all__ = [
     "RunView",
     "ServiceFactory",
     "UiState",
+    "build_config_summary",
     "build_run_view",
     "escape_markdown",
     "read_artifact",
