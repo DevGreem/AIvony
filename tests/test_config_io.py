@@ -498,10 +498,10 @@ def test_save_document_preserves_keys_the_form_did_not_send(
     initial = _full_document(tmp_path)
     save_document(initial)
 
-    save_document({"caps": {"claims_per_paper": 6}})
+    save_document({"caps": {"claims_per_paper": 4}})
 
     restored = load_document()
-    assert restored["caps"]["claims_per_paper"] == 6
+    assert restored["caps"]["claims_per_paper"] == 4
     assert restored["custom"] == initial["custom"]
     assert restored["providers"] == initial["providers"]
     assert restored["roles"] == initial["roles"]

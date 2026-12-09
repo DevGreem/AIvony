@@ -136,19 +136,32 @@ def test_extract_accepts_exact_substring_and_rejects_paraphrase() -> None:
     assert "<<<PAPER_DATA" in llm.requests[0].messages[-1].content
 
 
-def test_extract_rejects_fewer_than_five_claims() -> None:
+def test_extract_accepts_a_single_claim() -> None:
+    spans = [_span("S1", FIVE_CLAIMS[0], section="Abstract")]
+    payload = {"claims": [_item(FIVE_CLAIMS[0], "S1", is_main=True)]}
+
+    claims = extract_claims(_parsed(), spans, FakeLLM(payload), policy)
+
+    assert [claim.id for claim in claims] == ["C1"]
+    assert claims[0].text == FIVE_CLAIMS[0]
+    assert claims[0].is_main
+    assert claims[0].is_central
+
+
+def test_extract_accepts_four_claims() -> None:
     spans = [_span("S1", FIVE_CLAIMS_TEXT, section="Abstract")]
     payload = {
         "claims": [_item(text, "S1", is_main=True) for text in FIVE_CLAIMS[:4]],
     }
 
-    with pytest.raises(ClaimExtractionError) as error:
-        extract_claims(_parsed(), spans, FakeLLM(payload), policy)
+    claims = extract_claims(_parsed(), spans, FakeLLM(payload), policy)
 
-    assert error.value.failure_class == "too_few_claims"
+    assert [claim.id for claim in claims] == ["C1", "C2", "C3", "C4"]
+    assert [claim.text for claim in claims] == list(FIVE_CLAIMS[:4])
+    assert all(claim.is_main for claim in claims)
 
 
-def test_extract_requires_at_least_five_main_claims() -> None:
+def test_extract_accepts_a_subset_of_main_claims() -> None:
     spans = [_span("S1", SIX_CLAIMS_TEXT, section="Results")]
     payload = {
         "claims": [
@@ -157,10 +170,11 @@ def test_extract_requires_at_least_five_main_claims() -> None:
         ]
     }
 
-    with pytest.raises(ClaimExtractionError) as error:
-        extract_claims(_parsed(), spans, FakeLLM(payload), policy)
+    claims = extract_claims(_parsed(), spans, FakeLLM(payload), policy)
 
-    assert error.value.failure_class == "too_few_claims"
+    assert len(claims) == 6
+    assert [claim.id for claim in claims if claim.is_main] == ["C1", "C2", "C3", "C4"]
+    assert [claim.id for claim in claims if not claim.is_main] == ["C5", "C6"]
 
 
 def test_extract_deduplicates_claims_by_normalized_text() -> None:
@@ -177,17 +191,17 @@ def test_extract_deduplicates_claims_by_normalized_text() -> None:
     assert all(claim.text != DUPLICATE_VARIANT for claim in claims)
 
 
-def test_extract_duplicates_do_not_count_toward_the_minimum() -> None:
+def test_extract_drops_a_duplicate_after_four_unique_claims() -> None:
     text = f"{FOUR_CLAIMS_TEXT}\n{DUPLICATE_VARIANT}"
     spans = [_span("S1", text, section="Abstract")]
     items = [_item(claim, "S1", is_main=True) for claim in FIVE_CLAIMS[:4]]
     items.append(_item(DUPLICATE_VARIANT, "S1", is_main=True))
     payload = {"claims": items}
 
-    with pytest.raises(ClaimExtractionError) as error:
-        extract_claims(_parsed(), spans, FakeLLM(payload), policy)
+    claims = extract_claims(_parsed(), spans, FakeLLM(payload), policy)
 
-    assert error.value.failure_class == "too_few_claims"
+    assert len(claims) == 4
+    assert all(claim.text != DUPLICATE_VARIANT for claim in claims)
 
 
 def test_extract_caps_claims_at_twelve() -> None:
@@ -231,7 +245,7 @@ def test_extract_honors_the_claims_per_paper_cap() -> None:
     assert all(claim.text != "Finding number 7 was observed." for claim in claims)
 
 
-def test_extract_honors_the_minimum_cap_of_five() -> None:
+def test_extract_honors_a_five_claim_cap() -> None:
     text = "\n".join(f"Finding number {index} was observed." for index in range(1, 8))
     spans = [_span("S1", text, section="Results")]
     payload = {
@@ -254,7 +268,7 @@ def test_extract_honors_the_minimum_cap_of_five() -> None:
     assert [claim.id for claim in claims] == ["C1", "C2", "C3", "C4", "C5"]
 
 
-def test_extract_below_the_minimum_cap_fails_as_too_few_claims() -> None:
+def test_extract_honors_a_four_claim_cap() -> None:
     text = "\n".join(f"Finding number {index} was observed." for index in range(1, 8))
     spans = [_span("S1", text, section="Results")]
     payload = {
@@ -264,16 +278,17 @@ def test_extract_below_the_minimum_cap_fails_as_too_few_claims() -> None:
         ]
     }
 
-    with pytest.raises(ClaimExtractionError) as error:
-        extract_claims(
-            _parsed(),
-            spans,
-            FakeLLM(payload),
-            policy,
-            Caps(claims_per_paper=3),
-        )
+    claims = extract_claims(
+        _parsed(),
+        spans,
+        FakeLLM(payload),
+        policy,
+        Caps(claims_per_paper=4),
+    )
 
-    assert error.value.failure_class == "too_few_claims"
+    assert len(claims) == 4
+    assert [claim.id for claim in claims] == ["C1", "C2", "C3", "C4"]
+    assert all(claim.is_main for claim in claims)
 
 
 def test_extract_limits_main_claims_to_eight() -> None:
@@ -311,11 +326,23 @@ def test_extract_marks_single_central_claim_from_abstract() -> None:
     assert central[0].id == "C3"
 
 
-def test_extract_without_main_claims_fails() -> None:
-    spans = [_span("S1", FIVE_CLAIMS_TEXT, section="Abstract")]
+def test_extract_promotes_the_first_claim_when_no_main_is_marked() -> None:
+    spans = [_span("S1", FIVE_CLAIMS_TEXT, section="Results")]
     payload = {
         "claims": [_item(text, "S1", is_main=False) for text in FIVE_CLAIMS],
     }
+
+    claims = extract_claims(_parsed(), spans, FakeLLM(payload), policy)
+
+    assert len(claims) == 5
+    assert [claim.id for claim in claims if claim.is_main] == ["C1"]
+    assert [claim.id for claim in claims if claim.is_central] == ["C1"]
+    assert claims[0].text == FIVE_CLAIMS[0]
+
+
+def test_extract_without_any_claim_fails() -> None:
+    spans = [_span("S1", FIVE_CLAIMS_TEXT, section="Abstract")]
+    payload: dict[str, Any] = {"claims": []}
 
     with pytest.raises(ClaimExtractionError) as error:
         extract_claims(_parsed(), spans, FakeLLM(payload), policy)

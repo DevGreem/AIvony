@@ -19,15 +19,24 @@ Operators could lower a cap in `config.toml` and see no effect, which is worse
 than not offering the cap at all: the dossier still reports a bounded run that
 was not actually bounded.
 
+A real run (`data-20261209-203611-0d38`, paper 4) also failed because the
+extractor demanded five verified claims and the model returned fewer. The hard
+floor was stricter than the review needs: a paper can have one or a few claims
+whose evidence is worth assessing, and the dossier can still be honest about
+them. The floor is removed here: any positive number of verified claims is
+accepted, and the first claim is promoted to main/central when the model marks
+none.
+
 ## What Changes
 
 - `extract_claims` accepts the run caps and bounds accepted claims at
-  `min(caps.claims_per_paper, MAX_CLAIMS)`. The main-claim band is
-  `min(MAX_MAIN_CLAIMS, limit)`; the five-claim and one-main floors are
-  unchanged. The service passes `self._config.caps`.
-- `validate_app_config` rejects `claims_per_paper < 5`: the extractor cannot
-  satisfy its own five-claim floor below that value, so it is a configuration
-  error, not a per-paper failure. The default of 12 is unchanged.
+  `min(caps.claims_per_paper, MAX_CLAIMS)`. It accepts any positive number of
+  verified claims: when none is marked `main`, the first accepted claim is
+  promoted to main and central instead of failing the paper. Zero verified
+  claims fail with `no_main_claims`; claims are never invented. At most
+  `MAX_MAIN_CLAIMS` claims stay main. The service passes `self._config.caps`.
+- `validate_app_config` allows `claims_per_paper >= 1`: a value of 1 or 4 is a
+  valid bound. The default of 12 is unchanged.
 - `parse_folder(..., caps=...)` passes a `PreviewLimits` built from the caps to
   the CSV, XLSX, XLS, and R data readers. The service and `preflight.plan`
   pass the configured caps, so the plan's preview estimate matches the run.
@@ -63,8 +72,8 @@ makes the implementation honor them. The change declares `skip_specs: true`.
 - `src/aivony/inspect/inspector.py`.
 - Tests in `tests/test_extract.py`, `tests/test_parse.py`, `tests/test_config.py`,
   `tests/test_preflight.py`, `tests/test_service.py`, and
-  `tests/test_inspector.py`. One existing fixture in `tests/test_config_io.py`
-  used an invalid `claims_per_paper = 4`; it now uses a valid value.
+  `tests/test_inspector.py`. The `tests/test_config_io.py` fixture keeps
+  `claims_per_paper = 4`, which is valid again.
 - No dossier-schema, policy-matrix, prompt, store-schema, or exit-code change.
 
 ## Sequencing

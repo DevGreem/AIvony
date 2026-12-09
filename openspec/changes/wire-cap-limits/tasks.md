@@ -4,19 +4,28 @@
 
 - [x] 1.1 Accept `caps: Caps | None` in `extract_claims` and bound accepted
   claims at `min(caps.claims_per_paper, MAX_CLAIMS)`; derive the main-claim
-  limit as `min(MAX_MAIN_CLAIMS, limit)` and keep the five-claim/one-main
-  floors. Evidence: `tests/test_extract.py::test_extract_honors_the_claims_per_paper_cap`
+  limit as `min(MAX_MAIN_CLAIMS, limit)`. Evidence:
+  `tests/test_extract.py::test_extract_honors_the_claims_per_paper_cap`
   (cap 6 accepts exactly six) and
-  `tests/test_extract.py::test_extract_honors_the_minimum_cap_of_five`.
-- [x] 1.2 Keep the default at 12 and the fixture unchanged. Evidence:
+  `tests/test_extract.py::test_extract_honors_a_five_claim_cap`.
+- [x] 1.2 Remove the five-claim floor: `MIN_CLAIMS` and `MIN_MAIN_CLAIMS` are 1,
+  so one, four, and five verified claims are all valid. Evidence:
+  `tests/test_extract.py::test_extract_accepts_a_single_claim`,
+  `tests/test_extract.py::test_extract_accepts_four_claims`,
+  `tests/test_extract.py::test_extract_accepts_a_subset_of_main_claims`, and
+  `tests/test_extract.py::test_extract_honors_a_four_claim_cap`.
+- [x] 1.3 Promote the first accepted claim to main and central when the model
+  marks none; zero verified claims fail with `no_main_claims`. Evidence:
+  `tests/test_extract.py::test_extract_promotes_the_first_claim_when_no_main_is_marked`
+  and `tests/test_extract.py::test_extract_without_any_claim_fails`.
+- [x] 1.4 Keep the default at 12 and the fixture unchanged. Evidence:
   `tests/test_extract.py::test_extract_caps_claims_at_twelve` still passes;
   the mock dossier diff is empty.
-- [x] 1.3 Reject `0 < claims_per_paper < 5` in `validate_app_config` and
-  document the minimum. Evidence:
-  `tests/test_config.py::test_validate_app_config_requires_at_least_five_claims_per_paper`;
-  direct misuse with cap 3 fails as `too_few_claims`
-  (`tests/test_extract.py::test_extract_below_the_minimum_cap_fails_as_too_few_claims`).
-- [x] 1.4 Pass `self._config.caps` from `ReviewService`. Evidence:
+- [x] 1.5 Allow `claims_per_paper >= 1` in `validate_app_config`; a cap of 4 is
+  valid again and `tests/test_config_io.py` keeps its `claims_per_paper = 4`
+  fixture. Evidence:
+  `tests/test_config.py::test_validate_app_config_accepts_a_low_claims_cap`.
+- [x] 1.6 Pass `self._config.caps` from `ReviewService`. Evidence:
   `tests/test_service.py::test_service_passes_the_configured_caps_to_parse_and_extract`.
 
 ## 2. preview_rows / preview_chars
@@ -65,6 +74,11 @@
 - [x] 4.2 The committed mock dossier is byte-identical. Evidence:
   `uv run aivony review examples/mini_paper --mock --out <tmp>` followed by
   `diff -q` on `dossier.json` and `dossier.md` (both silent).
+- [x] 4.3 The real-run regression (`data-20261209-203611-0d38`, paper 4,
+  `too_few_claims`) is covered: a paper with one or four claims is reviewed,
+  not failed. Evidence:
+  `tests/test_extract.py::test_extract_accepts_a_single_claim` and
+  `tests/test_extract.py::test_extract_accepts_four_claims`.
 
 ## 5. Verification
 
