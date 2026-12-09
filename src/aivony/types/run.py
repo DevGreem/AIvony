@@ -157,6 +157,147 @@ class RunManifest(BaseModel):
     ended_at: str | None = None
 
 
+class RunLogVersions(BaseModel):
+    """The versions that identify the code and policy behind a run log."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: str
+    pipeline_version: str
+    policy_version: str
+    prompt_version: str
+
+
+class RunLogProvider(BaseModel):
+    """A provider entry without its key variable or endpoint credentials."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    tier: Literal["free", "paid"] = "free"
+    supports_json: bool = True
+    supports_json_schema: bool = False
+    max_context: int = 128000
+
+
+class RunLogRole(BaseModel):
+    """The provider and model assigned to one role."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider_id: str
+    model: str | None = None
+
+
+class RunLogTokens(BaseModel):
+    """Token usage categories recorded for one provider attempt."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prompt: int = 0
+    cached: int = 0
+    output: int = 0
+    reasoning: int = 0
+    image: int = 0
+
+
+class RunLogCall(BaseModel):
+    """One model attempt as stored in ``model_calls``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    call_id: str
+    paper_id: str | None = None
+    role: str
+    provider_id: str
+    configured_model: str | None = None
+    returned_model: str | None = None
+    prompt_hash: str
+    tokens: RunLogTokens = RunLogTokens()
+    finish_reason: str | None = None
+    failure_class: str | None = None
+    latency_ms: int = 0
+    retry_count: int = 0
+    http_status: int | None = None
+    cost_free_usd: float | None = None
+    cost_paid_usd: float | None = None
+    created_at: str
+
+
+class RunLogPaper(BaseModel):
+    """One per-paper record as stored in ``papers``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paper_id: str
+    title: str | None = None
+    status: str
+    failure_reason: str | None = None
+    validation_status: str | None = None
+    started_at: str
+    ended_at: str | None = None
+    elapsed_ms: int | None = None
+    cost_usd: float | None = None
+
+
+class RunLogSummarizer(BaseModel):
+    """How the collection-summary prose was produced."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["model", "deterministic_fallback", "not_called"]
+    reason: str | None = None
+
+
+class RunLogSummary(BaseModel):
+    """Publication status of the collection summary."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["ok", "not_assessed", "failed"]
+    reason: str | None = None
+    summarizer: RunLogSummarizer
+
+
+class RunLogTotals(BaseModel):
+    """Aggregated run counters and token/cost totals.
+
+    A cost total is ``None`` (unavailable) when at least one contributing record
+    has no measured price; it is never a silently partial sum.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    papers: int = 0
+    published: int = 0
+    failed: int = 0
+    calls: int = 0
+    tokens: RunLogTokens = RunLogTokens()
+    cost_free_usd: float | None = None
+    cost_paid_usd: float | None = None
+    cost_usd: float | None = None
+
+
+class RunLog(BaseModel):
+    """The auditable ``run_log.json`` projection of a run database."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    status: str
+    versions: RunLogVersions
+    git_commit: str
+    config_hash: str
+    started_at: str
+    ended_at: str | None = None
+    providers: list[RunLogProvider] = []
+    roles: dict[str, RunLogRole] = {}
+    calls: list[RunLogCall] = []
+    papers: list[RunLogPaper] = []
+    summary: RunLogSummary | None = None
+    totals: RunLogTotals = RunLogTotals()
+
+
 class LLMMessage(BaseModel):
     """One chat message sent to a provider."""
 

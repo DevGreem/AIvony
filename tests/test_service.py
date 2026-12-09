@@ -23,6 +23,7 @@ from aivony.service import (
     format_error,
 )
 from aivony.service.review_service import (
+    _CallRecorder,  # pyright: ignore[reportPrivateUsage]
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
 from aivony.store import Database, Repository
@@ -39,6 +40,7 @@ from aivony.types import (
     QuarantineRecord,
     Role,
     RoleConfig,
+    RunManifest,
     Span,
 )
 
@@ -218,6 +220,16 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert Path(paper.dossier_paths["json"]).is_file()
     assert Path(paper.dossier_paths["markdown"]).is_file()
     assert not (out / "mini_paper" / "validation.json").exists()
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    for artifact_path in result.artifacts.values():
+        assert Path(artifact_path).is_file()
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "not_assessed" in summary
+    assert "fewer_than_two_dossiers" in summary
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["versions"]["policy_version"] == "1"
+    assert run_log["totals"]["papers"] == 1
+    assert run_log["totals"]["published"] == 1
 
     dossier: dict[str, Any] = json.loads(
         Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
@@ -849,3 +861,74 @@ def test_run_resolver_scopes_span_and_derived_ids_by_paper(tmp_path: Path) -> No
         assert resolver_b.is_quarantined(file="paper.pdf", page=3) is True
     finally:
         fixture.close()
+
+
+def test_service_publishes_collection_artifacts_on_a_partial_run(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    collection = _collection(tmp_path, "good", "bad")
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=_FailingLLM(fixture_llm, frozenset({"bad"})),
+    ).start(collection)
+
+    assert result.exit_code == 3
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    index = (out / "index.md").read_text(encoding="utf-8")
+    assert "good" in index
+    assert "bad" in index
+    assert "model_unavailable" in index
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["totals"]["papers"] == 2
+    assert run_log["totals"]["published"] == 1
+    assert run_log["totals"]["failed"] == 1
+    by_id = {paper["paper_id"]: paper for paper in run_log["papers"]}
+    assert by_id["good"]["status"] == "ok"
+    assert by_id["bad"]["status"] == "failed"
+    assert by_id["bad"]["validation_status"] == "not_run"
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "**Status:** not_assessed" in summary
+
+
+def test_call_recorder_clears_paper_scope_for_run_level_calls(tmp_path: Path) -> None:
+    db = Database(tmp_path / "run.sqlite")
+    db.migrate()
+    try:
+        repository = Repository(db)
+        repository.insert_run(
+            RunManifest(
+                run_id="run",
+                schema_version="1",
+                pipeline_version="test",
+                policy_version="1",
+                prompt_version="1",
+                git_commit="unknown",
+                config_hash="0" * 64,
+                started_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        recorder = _CallRecorder(repository, "run")
+        recorder.begin_paper("mini_paper")
+        recorder.begin_run_scope()
+        recorder(
+            LLMCall(
+                call_id="summary-call",
+                role=Role.SUMMARIZER,
+                provider_id="mock",
+                prompt_hash="hash",
+                created_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        row = (
+            db.connect()
+            .execute("SELECT paper_id FROM model_calls WHERE call_id = ?", ("summary-call",))
+            .fetchone()
+        )
+        assert row is not None
+        assert row["paper_id"] is None
+    finally:
+        db.close()

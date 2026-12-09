@@ -31,6 +31,7 @@ from aivony.types import (
     LLMCall,
     PageQuality,
     Role,
+    RunLog,
     RunManifest,
     Span,
 )
@@ -40,6 +41,7 @@ REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 TESTS_DIR: Final[Path] = Path(__file__).resolve().parent
 RESPONSES_PATH: Final[Path] = TESTS_DIR / "fixtures" / "mock_responses.json"
 EXPECTED_DIR: Final[Path] = REPO_ROOT / "examples" / "expected_out" / "mini_paper"
+EXPECTED_RUN_DIR: Final[Path] = EXPECTED_DIR.parent
 
 EMBEDDED_CANARY: Final[str] = "CORRECTION-CANARY-BODY-9f3a"
 SEPARATE_CANARY: Final[str] = "SEPARATE-CORRECTION-BODY-1c7b"
@@ -389,6 +391,65 @@ def _recommendation(payload: dict[str, Any]) -> Any:
     return payload["recommendation"]
 
 
+def _normalize_index(text: str) -> str:
+    """Replace the volatile time column and run-id heading before comparison."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("# Paper index:"):
+            line = "# Paper index: <run>"
+        elif line.startswith("| ") and not line.startswith("| Paper") and "| --- |" not in line:
+            cells = re.split(r"(?<!\\)\|", line)
+            if len(cells) == 16:
+                cells[13] = " <time> "
+                line = "|".join(cells)
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _stable_run_log(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep the stable projection of a run log; drop timestamps and call IDs."""
+    calls = [
+        {
+            "paper_id": call["paper_id"],
+            "role": call["role"],
+            "provider_id": call["provider_id"],
+            "configured_model": call["configured_model"],
+            "returned_model": call["returned_model"],
+            "prompt_hash": call["prompt_hash"],
+            "tokens": call["tokens"],
+            "finish_reason": call["finish_reason"],
+            "failure_class": call["failure_class"],
+            "retry_count": call["retry_count"],
+            "http_status": call["http_status"],
+            "cost_free_usd": call["cost_free_usd"],
+            "cost_paid_usd": call["cost_paid_usd"],
+        }
+        for call in payload["calls"]
+    ]
+    papers = [
+        {
+            "paper_id": paper["paper_id"],
+            "title": paper["title"],
+            "status": paper["status"],
+            "failure_reason": paper["failure_reason"],
+            "validation_status": paper["validation_status"],
+            "cost_usd": paper["cost_usd"],
+        }
+        for paper in payload["papers"]
+    ]
+    return {
+        "run_id": payload["run_id"],
+        "status": payload["status"],
+        "versions": payload["versions"],
+        "providers": payload["providers"],
+        "roles": payload["roles"],
+        "calls": calls,
+        "papers": papers,
+        "summary": payload["summary"],
+        "totals": payload["totals"],
+    }
+
+
 class _RecordingClient(Protocol):
     """The subset of the conftest recorder this test needs."""
 
@@ -533,6 +594,29 @@ def test_mock_run_reproduces_expected_dossier(
         == (EXPECTED_DIR / "dossier.md").read_bytes()
     )
     assert not (out / "mini_paper" / "validation.json").exists()
+
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    actual_index = (out / "index.md").read_text(encoding="utf-8")
+    expected_index = (EXPECTED_RUN_DIR / "index.md").read_text(encoding="utf-8")
+    assert _normalize_index(actual_index) == _normalize_index(expected_index)
+    actual_summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    expected_summary = (EXPECTED_RUN_DIR / "collection_summary.md").read_text(encoding="utf-8")
+    assert actual_summary == expected_summary
+    assert "**Status:** not_assessed" in actual_summary
+
+    raw_run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    expected_run_log: dict[str, Any] = json.loads(
+        (EXPECTED_RUN_DIR / "run_log.json").read_text(encoding="utf-8")
+    )
+    record = RunLog.model_validate(raw_run_log)
+    assert record.totals.papers == 1
+    assert record.totals.calls == 3
+    assert sorted(call.role for call in record.calls) == ["classifier", "extractor", "reviewer"]
+    assert record.summary is not None
+    assert record.summary.status == "not_assessed"
+    assert _stable_run_log(raw_run_log) == _stable_run_log(expected_run_log)
+    assert "api_key" not in json.dumps(raw_run_log).lower()
+    assert "messages" not in json.dumps(raw_run_log).lower()
 
     record, resolver = _expected_record()
     report = lint(record, resolver, "expected")

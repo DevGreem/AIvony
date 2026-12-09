@@ -10,12 +10,16 @@ from typing import Any, cast
 import pytest
 
 from aivony.render import (
+    IndexEntry,
     PlaceholderError,
     compute_derived,
     dossier_dict,
     dossier_json,
     expand_text,
+    render_collection_summary,
     render_dossier,
+    render_index,
+    run_log_json,
 )
 from aivony.types import (
     BasisCode,
@@ -26,6 +30,7 @@ from aivony.types import (
     ClaimType,
     ClaimTypeSource,
     ClaimVerdict,
+    CollectionSummaryRecord,
     Confidence,
     DataCodeCheck,
     DerivedValue,
@@ -36,13 +41,23 @@ from aivony.types import (
     GapType,
     LocatorKind,
     PageQuality,
+    PageSpan,
     PaperStatus,
     Recommendation,
     RecommendationDecision,
     ReportingGap,
+    RunLog,
+    RunLogCall,
+    RunLogPaper,
+    RunLogProvider,
+    RunLogRole,
+    RunLogTokens,
+    RunLogTotals,
+    RunLogVersions,
     SheetCell,
     SourceKind,
     Span,
+    SummaryAssertion,
     VerdictReason,
     VerdictRecord,
     VerdictValue,
@@ -494,3 +509,201 @@ def test_unsafe_free_values_render_as_inert_code() -> None:
     assert "\n# Injected" not in rendered
     without_code_span = rendered.replace("`![x](http://t/p)`", "")
     assert "![x](http://t/p)" not in without_code_span
+
+
+def test_index_lists_failed_and_unreviewed_papers() -> None:
+    entries = [
+        IndexEntry(
+            paper_id="good",
+            title="Good paper",
+            status="ok",
+            reason=None,
+            recommendation="Accept",
+            recommendation_confidence="high",
+            verified=2,
+            contradicted=0,
+            cannot_assess=1,
+            execution_status="not_run",
+            excluded=0,
+            validation_status="ok",
+            elapsed_ms=1200,
+            cost_usd=0.0,
+        ),
+        IndexEntry(
+            paper_id="bad",
+            title=None,
+            status="failed",
+            reason="model_unavailable",
+            recommendation=None,
+            recommendation_confidence=None,
+            verified=0,
+            contradicted=0,
+            cannot_assess=0,
+            execution_status="unavailable",
+            excluded=0,
+            validation_status="not_run",
+            elapsed_ms=None,
+            cost_usd=None,
+        ),
+        IndexEntry(
+            paper_id="skip",
+            title=None,
+            status="not_reviewed",
+            reason=None,
+            recommendation=None,
+            recommendation_confidence=None,
+            verified=None,
+            contradicted=None,
+            cannot_assess=None,
+            execution_status=None,
+            excluded=None,
+            validation_status=None,
+            elapsed_ms=None,
+            cost_usd=None,
+        ),
+    ]
+
+    rendered = render_index(entries, "run")
+
+    assert "good" in rendered
+    assert "bad" in rendered
+    assert "skip" in rendered
+    assert "model_unavailable" in rendered
+    assert "not_reviewed" in rendered
+    assert "$0.0000" in rendered
+    assert "unavailable" in rendered
+    assert "Total: 3 paper(s); 1 published; 1 failed; 1 not reviewed." in rendered
+
+
+def test_collection_summary_renders_assertions_and_fallback_metadata() -> None:
+    record = CollectionSummaryRecord(
+        conflicts=[
+            SummaryAssertion(
+                text="The papers disagree about the treatment effect.",
+                paper_refs=["p1", "p2"],
+                claim_refs=["p1:C1", "p2:C1"],
+                locators=[
+                    PageSpan(file="paper.pdf", page=1, char_start=0, char_end=10),
+                    PageSpan(file="paper.pdf", page=2, char_start=0, char_end=10),
+                ],
+            )
+        ],
+        shared_data=[
+            SummaryAssertion(
+                text="Both papers share the same input file.",
+                paper_refs=["p1", "p2"],
+                inference=True,
+                inference_reason="The shared file has no single document locator.",
+            )
+        ],
+    )
+
+    rendered = render_collection_summary(
+        record,
+        run_id="run",
+        status="ok",
+        reason=None,
+        assessed_papers=2,
+        summarizer_status="deterministic_fallback",
+        summarizer_reason="role_not_configured",
+        synthesis="The shared input is the only cross-paper link.",
+    )
+
+    assert "## Conflicting findings" in rendered
+    assert "## Shared data" in rendered
+    assert "## Further evidence needed" in rendered
+    assert "p1:C1" in rendered
+    assert "paper.pdf p. 1" in rendered
+    assert "paper.pdf p. 2" in rendered
+    assert "deterministic_fallback (role_not_configured)" in rendered
+    assert "The shared file has no single document locator." in rendered
+    assert "The shared input is the only cross-paper link." in rendered
+
+
+def test_collection_summary_marks_a_single_paper_run_as_not_assessed() -> None:
+    rendered = render_collection_summary(
+        CollectionSummaryRecord(),
+        run_id="run",
+        status="not_assessed",
+        reason="fewer_than_two_dossiers",
+        assessed_papers=1,
+        summarizer_status="not_called",
+        summarizer_reason=None,
+    )
+
+    assert "**Status:** not_assessed" in rendered
+    assert "fewer_than_two_dossiers" in rendered
+    assert "cannot be assessed" in rendered
+    assert "Verified" not in rendered
+    assert "Contradicted" not in rendered
+
+
+def test_run_log_json_is_stable_and_carries_no_prompt_or_key() -> None:
+    record = RunLog(
+        run_id="run",
+        status="complete",
+        versions=RunLogVersions(
+            schema_version="1",
+            pipeline_version="0.1.0",
+            policy_version="1",
+            prompt_version="1",
+        ),
+        git_commit="abc",
+        config_hash="0" * 64,
+        started_at="2025-01-01T00:00:00+00:00",
+        ended_at="2025-01-01T00:00:01+00:00",
+        providers=[RunLogProvider(id="mock")],
+        roles={"reviewer": RunLogRole(provider_id="mock", model="mock")},
+        calls=[
+            RunLogCall(
+                call_id="call-1",
+                paper_id="p1",
+                role="reviewer",
+                provider_id="mock",
+                configured_model="mock",
+                returned_model="mock",
+                prompt_hash="prompt-hash",
+                tokens=RunLogTokens(prompt=10, output=5),
+                finish_reason="stop",
+                latency_ms=10,
+                cost_free_usd=0.0,
+                cost_paid_usd=0.0,
+                created_at="2025-01-01T00:00:00+00:00",
+            )
+        ],
+        papers=[
+            RunLogPaper(
+                paper_id="p1",
+                title="Paper",
+                status="ok",
+                validation_status="ok",
+                started_at="2025-01-01T00:00:00+00:00",
+                ended_at="2025-01-01T00:00:01+00:00",
+                elapsed_ms=1000,
+                cost_usd=0.0,
+            )
+        ],
+        totals=RunLogTotals(
+            papers=1,
+            published=1,
+            calls=1,
+            tokens=RunLogTokens(prompt=10, output=5),
+            cost_free_usd=0.0,
+            cost_paid_usd=0.0,
+            cost_usd=0.0,
+        ),
+    )
+
+    first = run_log_json(record)
+    second = run_log_json(record)
+    payload: dict[str, Any] = json.loads(first)
+
+    assert first == second
+    assert first.endswith("\n")
+    assert payload["versions"]["policy_version"] == "1"
+    assert payload["roles"]["reviewer"]["provider_id"] == "mock"
+    assert payload["calls"][0]["prompt_hash"] == "prompt-hash"
+    assert payload["totals"]["calls"] == 1
+    assert "messages" not in first
+    assert '"content"' not in first
+    assert "api_key" not in first

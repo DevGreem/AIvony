@@ -26,6 +26,7 @@ from aivony.types import (
     ClaimStatus,
     ClaimType,
     ClaimTypeSource,
+    CollectionSummaryRecord,
     Confidence,
     DataCodeCheck,
     DerivedValue,
@@ -43,8 +44,10 @@ from aivony.types import (
     SectionSpan,
     SourceKind,
     Span,
+    SummaryAssertion,
     TableCell,
     ValidationFinding,
+    ValidationReport,
     VerdictReason,
     VerdictRecord,
     VerdictValue,
@@ -105,6 +108,38 @@ class SpanResolver(Protocol):
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         """Return the stored parse quality for one paper."""
+        ...
+
+
+class CollectionSummaryResolver(Protocol):
+    """Cross-paper lookup surface used to validate a collection summary.
+
+    Unlike the per-paper resolver, every lookup names the paper that owns the
+    span or claim. Span IDs restart per paper, so a resolver that ignored the
+    paper would validate or reject the wrong citation.
+    """
+
+    def has_paper(self, paper_id: str) -> bool:
+        """Whether the run contains ``paper_id``."""
+        ...
+
+    def get_claim(self, paper_id: str, claim_id: str) -> Claim | None:
+        """Return the stored claim of ``paper_id`` or ``None``."""
+        ...
+
+    def resolve_locator(self, paper_id: str, locator: Locator) -> Span | None:
+        """Return a stored span of ``paper_id`` that contains ``locator``."""
+        ...
+
+    def is_quarantined(
+        self,
+        paper_id: str,
+        *,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+    ) -> bool:
+        """Whether a span, file, or file page of ``paper_id`` is quarantined."""
         ...
 
 
@@ -1684,6 +1719,232 @@ def _finding(
         message=message,
         severity=severity,
         paper_id=context.record.paper_id,
+        claim_id=claim_id,
+        span_id=span_id,
+    )
+
+
+def validate_collection_summary(
+    record: CollectionSummaryRecord,
+    resolver: CollectionSummaryResolver,
+) -> ValidationReport:
+    """Validate every cross-paper assertion before publication.
+
+    An assertion must name at least one known paper and either (a) carry claim
+    references plus a resolvable, non-quarantined locator for every referenced
+    paper, or (b) be explicitly marked as inference with a reason. Any locator
+    that is supplied is always resolved and checked for quarantine, even on an
+    inference assertion.
+    """
+    findings: list[ValidationFinding] = []
+    for section, assertions in (
+        ("conflicts", record.conflicts),
+        ("shared_data", record.shared_data),
+        ("further_evidence", record.further_evidence),
+    ):
+        for index, assertion in enumerate(assertions, start=1):
+            findings.extend(
+                _check_collection_assertion(assertion, resolver, section=section, index=index)
+            )
+    return ValidationReport(paper_id="collection", findings=findings)
+
+
+def _check_collection_assertion(
+    assertion: SummaryAssertion,
+    resolver: CollectionSummaryResolver,
+    *,
+    section: str,
+    index: int,
+) -> list[ValidationFinding]:
+    """Validate one summary assertion and its cross-paper references."""
+    label = f"{section} assertion {index}"
+    findings: list[ValidationFinding] = []
+    if not assertion.text.strip():
+        findings.append(_collection_finding("collection_summary", f"{label} has no text"))
+    if not assertion.paper_refs:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} has no paper references",
+            )
+        )
+    for duplicate in _duplicates(assertion.paper_refs):
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} repeats paper reference {duplicate}",
+            )
+        )
+    for paper_id in assertion.paper_refs:
+        if not resolver.has_paper(paper_id):
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} references unknown paper {paper_id}",
+                )
+            )
+
+    if assertion.inference:
+        if not _text(assertion.inference_reason):
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} is inference without an inference_reason",
+                )
+            )
+    elif not assertion.claim_refs:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} needs a claim reference or an inference flag",
+            )
+        )
+
+    claim_papers: set[str] = set()
+    for reference in assertion.claim_refs:
+        paper_id, separator, claim_id = reference.rpartition(":")
+        if not separator or not paper_id or not claim_id:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} has a malformed claim reference {reference!r}; expected paper:claim",
+                )
+            )
+            continue
+        if paper_id not in assertion.paper_refs:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} claim reference {reference} names a paper outside paper_refs",
+                )
+            )
+        claim = resolver.get_claim(paper_id, claim_id)
+        if claim is None:
+            findings.append(
+                _collection_finding(
+                    "collection_summary",
+                    f"{label} references unknown claim {reference}",
+                    claim_id=claim_id,
+                )
+            )
+            continue
+        claim_papers.add(paper_id)
+        if claim.span_id is not None and resolver.is_quarantined(paper_id, span_id=claim.span_id):
+            findings.append(
+                _collection_finding(
+                    "quarantine",
+                    f"{label} cites a quarantined claim span",
+                    claim_id=claim_id,
+                    span_id=claim.span_id,
+                )
+            )
+        if claim.locator is not None and _collection_quarantined(resolver, paper_id, claim.locator):
+            findings.append(
+                _collection_finding(
+                    "quarantine",
+                    f"{label} cites a claim locator in quarantine",
+                    claim_id=claim_id,
+                )
+            )
+
+    locator_papers: set[str] = set()
+    if not assertion.inference and not assertion.locators:
+        findings.append(
+            _collection_finding(
+                "collection_summary",
+                f"{label} has no locator and is not marked as inference",
+            )
+        )
+    for locator in assertion.locators:
+        matched = False
+        for paper_id in assertion.paper_refs:
+            span = resolver.resolve_locator(paper_id, locator)
+            if span is None:
+                continue
+            matched = True
+            locator_papers.add(paper_id)
+            if not span.visible:
+                findings.append(
+                    _collection_finding(
+                        "locator_resolution",
+                        f"{label} locator resolves to a span that is not visible",
+                        span_id=span.span_id,
+                    )
+                )
+            if resolver.is_quarantined(paper_id, span_id=span.span_id):
+                findings.append(
+                    _collection_finding(
+                        "quarantine",
+                        f"{label} locator resolves to a quarantined span",
+                        span_id=span.span_id,
+                    )
+                )
+            if _collection_quarantined(resolver, paper_id, locator):
+                findings.append(
+                    _collection_finding(
+                        "quarantine",
+                        f"{label} locator points at quarantine",
+                    )
+                )
+        if not matched:
+            findings.append(
+                _collection_finding(
+                    "locator_resolution",
+                    f"{label} locator does not resolve in any referenced paper",
+                )
+            )
+
+    if not assertion.inference:
+        for paper_id in assertion.paper_refs:
+            if paper_id not in claim_papers:
+                findings.append(
+                    _collection_finding(
+                        "collection_summary",
+                        f"{label} has no claim reference for paper {paper_id}",
+                    )
+                )
+            if paper_id not in locator_papers:
+                findings.append(
+                    _collection_finding(
+                        "collection_summary",
+                        f"{label} has no locator for paper {paper_id}",
+                    )
+                )
+    return findings
+
+
+def _collection_quarantined(
+    resolver: CollectionSummaryResolver,
+    paper_id: str,
+    locator: Locator,
+) -> bool:
+    """Whether a locator intersects the quarantine manifest of one paper."""
+    if resolver.is_quarantined(paper_id, file=locator.file):
+        return True
+    page: int | None = None
+    if isinstance(
+        locator,
+        PageSpan | SectionSpan | TableCell | FigureCaption | ImageTranscription,
+    ):
+        page = locator.page
+    return bool(
+        page is not None and resolver.is_quarantined(paper_id, file=locator.file, page=page)
+    )
+
+
+def _collection_finding(
+    rule: str,
+    message: str,
+    *,
+    claim_id: str | None = None,
+    span_id: str | None = None,
+) -> ValidationFinding:
+    """Build a collection-level validation finding."""
+    return ValidationFinding(
+        rule=rule,
+        message=message,
+        severity="error",
+        paper_id="collection",
         claim_id=claim_id,
         span_id=span_id,
     )

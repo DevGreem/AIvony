@@ -152,6 +152,23 @@ def mock_responses_path() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def summarizer_configured(config: AppConfig) -> bool:
+    """Whether the optional summarizer role resolves to a provider and model.
+
+    The summarizer is deliberately not part of ``REQUIRED_ROLES``: a run without
+    it publishes deterministic prose. This helper only answers whether a call
+    should be attempted; the key is still read by the gateway at call time.
+    """
+    role_config = config.roles.get(Role.SUMMARIZER)
+    if role_config is None or role_config.model is None or not role_config.model.strip():
+        return False
+    try:
+        provider, _ = resolve_provider_config(config, Role.SUMMARIZER)
+    except ProviderConfigError:
+        return False
+    return bool(provider.id.strip())
+
+
 def doctor(
     config: AppConfig,
     out_root: str | Path,
@@ -643,4 +660,5 @@ __all__ = [
     "doctor",
     "mock_responses_path",
     "plan",
+    "summarizer_configured",
 ]
