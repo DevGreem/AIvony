@@ -147,6 +147,38 @@ exits with code 2 and an install hint when NiceGUI is missing. To try the
 offline path, start the UI as above and use folder `examples/mini_paper` with
 **Mock** enabled.
 
+### Native desktop window (optional)
+
+The `desktop` extra opens that same local server in a native
+[pywebview](https://pywebview.flowrl.com/) window. It is a shell, not a second
+UI: the window loads the existing tokenized `127.0.0.1` URL, so it reuses the
+same screens, view models, token, and `Host` validation as `aivony ui`.
+
+```bash
+uv sync --extra ui --extra desktop
+uv run aivony desktop --port 0
+```
+
+`--port 0` chooses a free port and prints the one-time local URL. The system
+browser is never opened; the native window is the default presentation.
+`--no-open` is the server-only diagnostic mode: it starts the local server and
+prints its URL without creating a window. It still requires the `desktop`
+extra and a usable platform webview, so a headless or unsupported machine gets
+the documented exit 2 fallback instead of a half-working shell.
+
+The native window also needs the platform webview: WebView2 on Windows,
+WebKit on macOS, and GTK 3 plus WebKitGTK 4.x on Linux. On Linux the extra
+installs pywebview itself but deliberately not PyGObject; the interpreter must
+be able to import `gi` and load the WebKit2 typelib (for example the distro
+`python3-gi` and `gir1.2-webkit2-4.1` packages, or pywebview's own `gtk`
+extra). When pywebview, PyGObject, WebKit2, or WebView2 is unavailable,
+`aivony desktop` prints the local URL and exits 2 with a hint to run
+`aivony ui`. The browser UI keeps working, and no provider key is passed to
+the window.
+
+The desktop shell is optional and not graded. The core install and `aivony ui`
+never import pywebview; only `aivony desktop` does.
+
 ## Real provider
 
 Copy the example configuration and edit it:
@@ -596,9 +628,10 @@ uv run aivony review examples/mini_paper --mock --no-checks
 
 ## Limitations of this slice
 
-- No `inspect` command and no native desktop window. The optional browser UI
-  (`aivony ui`) is local-only and read-mostly; a separate index/failure/settings
-  screen is not implemented yet.
+- No `inspect` command. The optional browser UI (`aivony ui`) is local-only and
+  read-mostly; the optional `aivony desktop` command wraps that same UI in a
+  native window instead of implementing a second one. A separate
+  index/failure/settings screen is not implemented yet.
 - No inspector/resolver loop and no vision: figures are cited by caption only;
   figure-body claims become `Cannot be assessed` with `vision_disabled`.
 - The collection summary is `not_assessed` when fewer than two papers produce a

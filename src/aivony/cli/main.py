@@ -26,7 +26,13 @@ from aivony.service import (
     plan,
     validate_app_config,
 )
-from aivony.ui import UiUnavailable, load_runner
+from aivony.ui import (
+    DesktopStartError,
+    DesktopUnavailable,
+    UiUnavailable,
+    load_desktop_runner,
+    load_runner,
+)
 
 from .output import emit_json, print_error, progress
 
@@ -438,6 +444,69 @@ def ui_command(
         raise typer.Exit(code=2) from None
 
 
+@app.command(name="desktop")
+def desktop_command(
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            help="Local port to bind; 0 chooses a free port.",
+        ),
+    ] = 0,
+    no_open: Annotated[
+        bool,
+        typer.Option(
+            "--no-open",
+            help="Start the local server without opening the native window.",
+        ),
+    ] = False,
+) -> None:
+    """Serve the local browser UI and open it in an optional native window."""
+    try:
+        # The browser UI owns the server and every screen. Verify its extra
+        # before spawning it; the desktop extra is checked once its URL exists.
+        _ = load_runner()
+        runner = load_desktop_runner()
+    except UiUnavailable as error:
+        typer.echo(f"Problem: {error}", err=True)
+        typer.echo(
+            'Fix: install the optional UI extra with "uv sync --extra ui" '
+            "or \"pip install -e '.[ui]'\".",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+
+    if port < 0 or port > 65535:
+        typer.echo(f"Problem: port {port} is out of range", err=True)
+        typer.echo("Fix: pass --port 0 for a free port or a value between 1 and 65535", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        runner(host="127.0.0.1", port=port, open_window=not no_open)
+    except DesktopUnavailable as error:
+        typer.echo(f"Problem: {error}", err=True)
+        typer.echo(
+            'Fix: install the desktop extra with "uv sync --extra ui --extra desktop" '
+            "or \"pip install -e '.[ui,desktop]'\".",
+            err=True,
+        )
+        typer.echo('Fix: use "aivony ui" to open the same UI in a browser.', err=True)
+        raise typer.Exit(code=2) from None
+    except DesktopStartError as error:
+        typer.echo(f"Problem: {error}", err=True)
+        typer.echo(
+            'Fix: run "aivony ui" to see the server error, or pass another --port.',
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+    except KeyboardInterrupt:
+        raise typer.Exit(code=130) from None
+    except OSError as error:
+        typer.echo(f"Problem: cannot start the local UI: {error}", err=True)
+        typer.echo("Fix: choose another --port.", err=True)
+        raise typer.Exit(code=2) from None
+
+
 def _doctor_payload(report: DoctorReport) -> dict[str, Any]:
     """Serialize a doctor report for ``--json``."""
     return {
@@ -545,6 +614,7 @@ def _pages_by_file(pages: dict[str, int]) -> str:
 
 __all__ = [
     "app",
+    "desktop_command",
     "doctor_command",
     "plan_command",
     "release_held_command",
