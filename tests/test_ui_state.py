@@ -14,11 +14,14 @@ from typing import Any
 from aivony.service import PaperResult, RunResult
 from aivony.types import RunHistoryEntry
 from aivony.ui.state import (
+    Artifact,
     ErrorView,
     RunOptions,
     UiState,
     build_config_summary,
+    build_executions_view,
     build_run_view,
+    clip_output_lines,
     escape_markdown,
     read_artifact,
 )
@@ -76,6 +79,75 @@ def _run(
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
     )
+
+
+def _execution_entry(
+    execution_id: str = "X0123456789abcdef",
+    *,
+    file: str | None = "analysis.py",
+    command: str = "python analysis.py",
+    isolation_tier: str = "process",
+    exit_code: int | None = 0,
+    duration_ms: int = 123,
+    failure_class: str | None = None,
+    outcome: str = "succeeded",
+    output: str = "42\n",
+    output_truncated: bool = False,
+    code: str | None = "print(6 * 7)\n",
+    code_truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one synthetic execution entry matching the frozen schema."""
+    return {
+        "execution_id": execution_id,
+        "file": file,
+        "command": command,
+        "isolation_tier": isolation_tier,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "failure_class": failure_class,
+        "outcome": outcome,
+        "output": output,
+        "output_truncated": output_truncated,
+        "code": code,
+        "code_truncated": code_truncated,
+    }
+
+
+def _executions_artifact(
+    executions: list[dict[str, Any]],
+    *,
+    truncated: bool = False,
+    schema_version: str = "execution-artifact-v1",
+) -> Artifact:
+    """Build an execution artifact from a synthetic document."""
+    document: dict[str, Any] = {
+        "schema_version": schema_version,
+        "run_id": "run-1",
+        "paper_id": "paper",
+        "truncated": truncated,
+        "executions": executions,
+    }
+    return Artifact(label="executions", path=None, text=json.dumps(document), note="")
+
+
+def _write_executions(
+    base: Path,
+    paper_id: str,
+    entries: list[dict[str, Any]],
+) -> str:
+    """Write a synthetic executions.json under the run directory and return its path."""
+    paper_dir = base / paper_id
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    path = paper_dir / "executions.json"
+    document: dict[str, Any] = {
+        "schema_version": "execution-artifact-v1",
+        "run_id": base.name,
+        "paper_id": paper_id,
+        "truncated": False,
+        "executions": entries,
+    }
+    _ = path.write_text(json.dumps(document), encoding="utf-8")
+    return str(path)
 
 
 def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
@@ -286,6 +358,240 @@ def test_checks_count_is_read_when_present(tmp_path: Path) -> None:
 
     assert paper is not None
     assert paper.checks.count_text == "2 recorded"
+
+
+def test_executions_view_reads_two_valid_entries() -> None:
+    """The two entry kinds the dialog must render: code plus a failed run."""
+    artifact = _executions_artifact(
+        [
+            _execution_entry(),
+            _execution_entry(
+                execution_id="Xfedcba9876543210",
+                file=None,
+                command="Rscript model.R",
+                isolation_tier="container",
+                exit_code=1,
+                duration_ms=250,
+                failure_class="timeout",
+                outcome="failed",
+                output="line\n",
+                code=None,
+            ),
+        ]
+    )
+
+    view = build_executions_view(artifact)
+
+    assert view.available
+    assert view.note == ""
+    assert view.truncated is False
+    assert len(view.entries) == 2
+    first = view.entries[0]
+    assert first.execution_id == "X0123456789abcdef"
+    assert first.name == "analysis.py"
+    assert first.language == "python"
+    assert first.outcome == "succeeded"
+    assert first.result_text == "succeeded · exit 0 · 123 ms"
+    assert first.command == "python analysis.py"
+    assert first.isolation_tier == "process"
+    assert first.exit_code == 0
+    assert first.duration_ms == 123
+    assert first.failure_class is None
+    assert first.output == "42\n"
+    assert first.output_truncated is False
+    assert first.code == "print(6 * 7)\n"
+    assert first.code_truncated is False
+    second = view.entries[1]
+    assert second.name == "Rscript model.R"
+    assert second.language == "r"
+    assert second.outcome == "failed"
+    assert second.result_text == "failed · timeout · 250 ms"
+    assert second.output == "line\n"
+    assert second.code is None
+
+
+def test_executions_view_accepts_an_empty_list() -> None:
+    view = build_executions_view(_executions_artifact([], truncated=True))
+
+    assert view.available
+    assert view.note == ""
+    assert view.entries == ()
+    assert view.truncated is True
+
+
+def test_executions_view_reports_a_missing_artifact() -> None:
+    view = build_executions_view(Artifact.unavailable("paper executions"))
+
+    assert not view.available
+    assert view.entries == ()
+    assert "not available" in view.note
+
+
+def test_executions_view_rejects_malformed_json() -> None:
+    artifact = Artifact(label="executions", path=None, text="{not json", note="")
+
+    view = build_executions_view(artifact)
+
+    assert not view.available
+    assert view.entries == ()
+    assert "not available" in view.note
+
+
+def test_executions_view_rejects_an_unknown_schema() -> None:
+    view = build_executions_view(_executions_artifact([], schema_version="execution-artifact-v2"))
+
+    assert not view.available
+    assert view.entries == ()
+    assert "schema" in view.note
+
+
+def test_executions_view_rejects_a_malformed_entry() -> None:
+    view = build_executions_view(_executions_artifact([{"execution_id": "X1"}]))
+
+    assert not view.available
+    assert view.entries == ()
+    assert "malformed" in view.note
+
+
+def test_executions_view_falls_back_from_file_to_command_to_id() -> None:
+    artifact = _executions_artifact(
+        [
+            _execution_entry(file="analysis.py"),
+            _execution_entry(execution_id="X2", file=None, command="python run.py"),
+            _execution_entry(execution_id="X3", file=None, command=""),
+        ]
+    )
+
+    view = build_executions_view(artifact)
+
+    assert [entry.name for entry in view.entries] == [
+        "analysis.py",
+        "python run.py",
+        "X3",
+    ]
+
+
+def test_executions_view_maps_the_code_language() -> None:
+    artifact = _executions_artifact(
+        [
+            _execution_entry(file="analysis.py"),
+            _execution_entry(file="model.r"),
+            _execution_entry(file="model.R"),
+            _execution_entry(file="notes.txt"),
+            _execution_entry(file=None, command="python -m analysis"),
+        ]
+    )
+
+    view = build_executions_view(artifact)
+
+    assert [entry.language for entry in view.entries] == [
+        "python",
+        "r",
+        "r",
+        "text",
+        "text",
+    ]
+
+
+def test_executions_view_clips_output_to_twenty_lines() -> None:
+    output = "\n".join(f"line {index}" for index in range(25)) + "\n"
+    artifact = _executions_artifact([_execution_entry(output=output)])
+
+    entry = build_executions_view(artifact).entries[0]
+
+    assert entry.output.splitlines() == [f"line {index}" for index in range(20)]
+    assert entry.output_truncated is True
+
+
+def test_executions_view_keeps_the_artifact_output_flag() -> None:
+    artifact = _executions_artifact([_execution_entry(output="one line\n", output_truncated=True)])
+
+    entry = build_executions_view(artifact).entries[0]
+
+    assert entry.output == "one line\n"
+    assert entry.output_truncated is True
+
+
+def test_executions_view_keeps_the_code_truncation_flag() -> None:
+    artifact = _executions_artifact([_execution_entry(code="x = 1\n", code_truncated=True)])
+
+    entry = build_executions_view(artifact).entries[0]
+
+    assert entry.code == "x = 1\n"
+    assert entry.code_truncated is True
+
+
+def test_executions_view_accepts_a_null_exit_code_for_timeouts() -> None:
+    artifact = _executions_artifact(
+        [
+            _execution_entry(
+                execution_id="Xtimeout",
+                exit_code=None,
+                duration_ms=250,
+                failure_class="timeout",
+                outcome="failed",
+                output="",
+                code=None,
+            )
+        ]
+    )
+
+    view = build_executions_view(artifact)
+
+    assert view.available
+    assert len(view.entries) == 1
+    entry = view.entries[0]
+    assert entry.exit_code is None
+    assert entry.failure_class == "timeout"
+    assert entry.result_text == "failed · timeout · 250 ms"
+
+
+def test_executions_view_reports_a_failed_entry_without_exit_or_class() -> None:
+    artifact = _executions_artifact(
+        [
+            _execution_entry(
+                exit_code=None,
+                failure_class=None,
+                outcome="failed",
+                output="",
+            )
+        ]
+    )
+
+    view = build_executions_view(artifact)
+
+    assert view.available
+    assert view.entries[0].result_text == "failed · no exit code · 123 ms"
+    assert view.entries[0].exit_code is None
+
+
+def test_clip_output_lines_reports_whether_it_cut() -> None:
+    assert clip_output_lines("one\ntwo\n") == ("one\ntwo\n", False)
+    assert clip_output_lines("one\ntwo\nthree", max_lines=2) == ("one\ntwo", True)
+
+
+def test_run_view_builds_executions_from_the_dossier_path(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    dossier["executions"] = _write_executions(out, "paper", [_execution_entry()])
+
+    paper = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)])).paper("paper")
+
+    assert paper is not None
+    assert paper.executions.available
+    assert [entry.name for entry in paper.executions.entries] == ["analysis.py"]
+
+
+def test_run_view_without_executions_key_is_unavailable(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    paper = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)])).paper("paper")
+
+    assert paper is not None
+    assert not paper.executions.available
+    assert paper.executions.entries == ()
+    assert "no executions dossier path" in paper.executions.note
 
 
 def test_script_tags_are_escaped_before_markdown_rendering() -> None:

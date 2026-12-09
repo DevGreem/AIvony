@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 from uuid import uuid4
 
 from aivony.types import RunHistoryEntry
@@ -28,6 +28,14 @@ if TYPE_CHECKING:
 # A dossier with a very large citation table is still readable; the cap only
 # stops one pathological artifact from freezing the browser.
 _MAX_ARTIFACT_CHARS = 2_000_000
+
+# The published execution artifact is frozen at this schema version. An
+# unknown version is rendered as unavailable instead of guessed.
+_EXECUTIONS_SCHEMA_VERSION = "execution-artifact-v1"
+_EXECUTION_OUTCOMES: tuple[str, ...] = ("succeeded", "failed")
+# Defense in depth: the artifact already clips its output, but the UI clips it
+# again so a hand-edited or older file can never flood the dialog.
+_MAX_EXECUTION_OUTPUT_LINES = 20
 
 
 class ReviewServiceLike(Protocol):
@@ -217,6 +225,46 @@ class ChecksView:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionEntryView:
+    """One recorded paper-code execution, bounded for display.
+
+    ``code`` and ``output`` are already clipped by the artifact; the UI clips
+    the output again and marks it truncated when either cap fired. The fields
+    are plain strings copied from the JSON artifact, never executed or parsed.
+    """
+
+    execution_id: str
+    name: str
+    language: str
+    outcome: str
+    result_text: str
+    command: str
+    isolation_tier: str
+    exit_code: int | None
+    duration_ms: int
+    failure_class: str | None
+    output: str
+    output_truncated: bool
+    code: str | None
+    code_truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionsView:
+    """The execution results published for one paper.
+
+    ``available`` is true when the artifact was read and parsed; it may still
+    contain zero entries. When it is false, ``note`` explains why and no entry
+    is invented.
+    """
+
+    available: bool
+    note: str
+    entries: tuple[ExecutionEntryView, ...]
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PaperView:
     """Display data for one paper and its published dossier files."""
 
@@ -229,6 +277,7 @@ class PaperView:
     json_artifact: Artifact
     validation: Artifact
     checks: ChecksView
+    executions: ExecutionsView
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,6 +680,12 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         base,
         label=f"{paper.paper_id} validation",
     )
+    executions = _dossier_artifact(
+        paths,
+        "executions",
+        base,
+        label=f"{paper.paper_id} executions",
+    )
     return PaperView(
         paper_id=paper.paper_id,
         status=paper.status,
@@ -641,6 +696,7 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         json_artifact=json_artifact,
         validation=validation,
         checks=_checks_view(json_artifact),
+        executions=build_executions_view(executions),
     )
 
 
@@ -695,6 +751,192 @@ def _checks_view(json_artifact: Artifact) -> ChecksView:
             if isinstance(item, str):
                 outcomes.append(item)
     return ChecksView(execution_status=status, check_count=count, outcomes=tuple(outcomes))
+
+
+def build_executions_view(artifact: Artifact) -> ExecutionsView:
+    """Parse the published execution artifact into a bounded, read-only view.
+
+    The artifact is a frozen JSON contract (``execution-artifact-v1``). Missing,
+    unreadable, malformed, oversized, or unknown-schema input degrades to an
+    unavailable view with an explicit note: no entry is guessed and no
+    traceback is raised. Parsing uses only the standard library so this module
+    keeps its dependency boundary.
+    """
+    if artifact.text is None:
+        note = artifact.note.strip() or "not available"
+        return ExecutionsView(available=False, note=note, entries=(), truncated=False)
+    if len(artifact.text) > _MAX_ARTIFACT_CHARS:
+        return _unavailable_executions(
+            "not available: the executions artifact is too large to display"
+        )
+    try:
+        document: object = json.loads(artifact.text)
+    except (json.JSONDecodeError, RecursionError):
+        return _unavailable_executions("not available: executions.json is not valid JSON")
+    if not isinstance(document, dict):
+        return _unavailable_executions("not available: executions.json is not a JSON object")
+    return _executions_from_document(cast(Mapping[str, object], document))
+
+
+def clip_output_lines(
+    text: str,
+    *,
+    max_lines: int = _MAX_EXECUTION_OUTPUT_LINES,
+) -> tuple[str, bool]:
+    """Clip ``text`` to at most ``max_lines`` lines and report the clip.
+
+    The returned flag is true only when lines were dropped, so a caller can add
+    its own truncation note even when the source file never set one.
+    """
+    if max_lines < 1:
+        raise ValueError("max_lines must be at least 1")
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        return text, False
+    return "\n".join(lines[:max_lines]), True
+
+
+def _unavailable_executions(note: str) -> ExecutionsView:
+    """Build the empty view shown when the artifact cannot be trusted."""
+    return ExecutionsView(available=False, note=note, entries=(), truncated=False)
+
+
+def _executions_from_document(document: Mapping[str, object]) -> ExecutionsView:
+    """Validate the artifact envelope before reading any entry."""
+    schema = document.get("schema_version")
+    if schema != _EXECUTIONS_SCHEMA_VERSION:
+        if isinstance(schema, str):
+            return _unavailable_executions(
+                f"not available: unsupported executions schema version '{schema}'"
+            )
+        return _unavailable_executions(
+            "not available: the executions artifact has no schema version"
+        )
+    truncated = document.get("truncated")
+    if not isinstance(truncated, bool):
+        return _unavailable_executions(
+            "not available: the executions artifact has a malformed truncated flag"
+        )
+    raw_entries = document.get("executions")
+    if not isinstance(raw_entries, list):
+        return _unavailable_executions(
+            "not available: the executions artifact has no executions list"
+        )
+    entries: list[ExecutionEntryView] = []
+    for raw_entry in cast(list[object], raw_entries):
+        entry = _execution_entry_view(raw_entry)
+        if entry is None:
+            return _unavailable_executions(
+                "not available: the executions artifact contains a malformed entry"
+            )
+        entries.append(entry)
+    return ExecutionsView(
+        available=True,
+        note="",
+        entries=tuple(entries),
+        truncated=truncated,
+    )
+
+
+def _execution_entry_view(raw_entry: object) -> ExecutionEntryView | None:
+    """Validate and copy one entry, or return ``None`` when it is malformed."""
+    if not isinstance(raw_entry, dict):
+        return None
+    entry = cast(Mapping[str, object], raw_entry)
+    execution_id = entry.get("execution_id")
+    command = entry.get("command")
+    isolation_tier = entry.get("isolation_tier")
+    outcome = entry.get("outcome")
+    output = entry.get("output")
+    file_name = entry.get("file")
+    exit_code = entry.get("exit_code")
+    duration_ms = entry.get("duration_ms")
+    failure_class = entry.get("failure_class")
+    output_truncated = entry.get("output_truncated")
+    code = entry.get("code")
+    code_truncated = entry.get("code_truncated")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        return None
+    if not isinstance(command, str) or not isinstance(isolation_tier, str):
+        return None
+    if not isinstance(outcome, str) or outcome not in _EXECUTION_OUTCOMES:
+        return None
+    if not isinstance(output, str):
+        return None
+    if exit_code is not None and not _whole_int(exit_code):
+        return None
+    if not _whole_int(duration_ms):
+        return None
+    if failure_class is not None and not isinstance(failure_class, str):
+        return None
+    if not isinstance(output_truncated, bool) or not isinstance(code_truncated, bool):
+        return None
+    if file_name is not None and not isinstance(file_name, str):
+        return None
+    if code is not None and not isinstance(code, str):
+        return None
+    clipped_output, clipped = clip_output_lines(output)
+    return ExecutionEntryView(
+        execution_id=execution_id,
+        name=_execution_name(file_name, command, execution_id),
+        language=_execution_language(file_name, command),
+        outcome=outcome,
+        result_text=_execution_result_text(outcome, exit_code, duration_ms, failure_class),
+        command=command,
+        isolation_tier=isolation_tier,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+        failure_class=failure_class,
+        output=clipped_output,
+        output_truncated=output_truncated or clipped,
+        code=code,
+        code_truncated=code_truncated,
+    )
+
+
+def _whole_int(value: object) -> TypeGuard[int]:
+    """Whether ``value`` is an integer but not a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _execution_name(file_name: str | None, command: str, execution_id: str) -> str:
+    """Pick the display name: file, then command, then execution id."""
+    if file_name is not None and file_name.strip():
+        return file_name
+    if command.strip():
+        return command
+    return execution_id
+
+
+def _execution_language(file_name: str | None, command: str) -> str:
+    """Map the executed path extension to a code language, else plain text."""
+    candidate = file_name if file_name is not None and file_name.strip() else command
+    suffix = Path(candidate).suffix.lower()
+    if suffix == ".py":
+        return "python"
+    if suffix == ".r":
+        return "r"
+    return "text"
+
+
+def _execution_result_text(
+    outcome: str,
+    exit_code: int | None,
+    duration_ms: int,
+    failure_class: str | None,
+) -> str:
+    """Build the one-line result shown while the entry stays collapsed.
+
+    A timeout or size-cap may leave the exit code unrecorded; the view says so
+    instead of inventing a zero exit.
+    """
+    exit_text = "no exit code" if exit_code is None else f"exit {exit_code}"
+    if outcome == "succeeded":
+        return f"succeeded · {exit_text} · {duration_ms} ms"
+    reason = (
+        failure_class.strip() if failure_class is not None and failure_class.strip() else exit_text
+    )
+    return f"failed · {reason} · {duration_ms} ms"
 
 
 def _optional_run_values(run_log: Artifact) -> tuple[str | None, str | None]:
@@ -762,6 +1004,8 @@ __all__ = [
     "ConfigStore",
     "ConfigSummary",
     "ErrorView",
+    "ExecutionEntryView",
+    "ExecutionsView",
     "PaperView",
     "ReviewServiceLike",
     "RunHistory",
@@ -772,7 +1016,9 @@ __all__ = [
     "ServiceFactory",
     "UiState",
     "build_config_summary",
+    "build_executions_view",
     "build_run_view",
+    "clip_output_lines",
     "escape_markdown",
     "read_artifact",
 ]
