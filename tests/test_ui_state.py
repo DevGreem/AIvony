@@ -78,6 +78,53 @@ def _run(
     )
 
 
+def _reasoning_call(
+    call_id: str,
+    *,
+    role: str = "reviewer",
+    model: str | None = "model-a",
+    reasoning: str = "thought",
+    reasoning_tokens: int = 0,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one reasoning call payload."""
+    return {
+        "call_id": call_id,
+        "role": role,
+        "provider_id": "provider-a",
+        "model": model,
+        "created_at": "2026-12-09T10:00:00+00:00",
+        "reasoning": reasoning,
+        "reasoning_tokens": reasoning_tokens,
+        "truncated": truncated,
+    }
+
+
+def _reasoning_artifact(
+    calls: list[dict[str, Any]],
+    *,
+    paper_id: str | None = None,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one reasoning artifact payload."""
+    return {
+        "run_id": "run",
+        "paper_id": paper_id,
+        "truncated": truncated,
+        "calls": calls,
+    }
+
+
+def _write_reasoning(out: Path, name: str, payload: dict[str, Any] | str) -> Path:
+    """Write ``reasoning/<name>.json`` under the run directory."""
+    reasoning_dir = out / "reasoning"
+    reasoning_dir.mkdir(parents=True, exist_ok=True)
+    path = reasoning_dir / f"{name}.json"
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    _ = path.write_text(text, encoding="utf-8")
+    return path
+
+
 def test_complete_run_reads_every_dossier(tmp_path: Path) -> None:
     out = tmp_path / "run"
     first = _write_dossier(out, "alpha")
@@ -518,3 +565,135 @@ def test_config_summary_tolerates_mistyped_tables() -> None:
     assert summary.providers == ()
     assert summary.roles == ()
     assert {item.value for item in summary.caps} == {"not set"}
+
+
+def test_paper_reasoning_reads_calls_in_order(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "alpha")
+    _ = _write_reasoning(
+        out,
+        "alpha",
+        _reasoning_artifact(
+            [
+                _reasoning_call(
+                    "call-1",
+                    role="reviewer",
+                    model="model-a",
+                    reasoning="first thought",
+                    reasoning_tokens=12,
+                ),
+                _reasoning_call(
+                    "call-2",
+                    role="inspector",
+                    model=None,
+                    reasoning="second thought",
+                    truncated=True,
+                ),
+            ],
+            paper_id="alpha",
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("alpha", dossier_paths=dossier)]))
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available
+    assert reasoning.note is None
+    assert reasoning.truncated is False
+    assert reasoning.path.endswith("reasoning/alpha.json")
+    assert [call.role for call in reasoning.calls] == ["reviewer", "inspector"]
+    assert reasoning.calls[0].model == "model-a"
+    assert reasoning.calls[0].text == "first thought"
+    assert reasoning.calls[0].reasoning_tokens == 12
+    assert reasoning.calls[0].truncated is False
+    assert reasoning.calls[1].model is None
+    assert reasoning.calls[1].text == "second thought"
+    assert reasoning.calls[1].truncated is True
+
+
+def test_collection_reasoning_is_read_from_the_run_root(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "collection",
+        _reasoning_artifact([_reasoning_call("call-1", role="summarizer")], paper_id=None),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert view.collection_reasoning.available
+    assert view.collection_reasoning.note is None
+    assert view.collection_reasoning.path.endswith("reasoning/collection.json")
+    assert [call.role for call in view.collection_reasoning.calls] == ["summarizer"]
+
+
+def test_missing_reasoning_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.truncated is False
+    assert reasoning.note is not None
+    assert "was not published" in reasoning.note
+    assert "reasoning/paper.json" in reasoning.path
+
+
+def test_malformed_reasoning_degrades_without_raising(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    payloads = (
+        "{not json",
+        json.dumps({"run_id": "run", "calls": [{"call_id": "only"}]}),
+        json.dumps({"run_id": "run", "unexpected": True}),
+    )
+
+    for payload in payloads:
+        _ = _write_reasoning(out, "paper", payload)
+        view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+        reasoning = view.papers[0].reasoning
+        assert reasoning.available is False
+        assert reasoning.calls == ()
+        assert reasoning.note == "not available: the reasoning artifact is malformed"
+
+
+def test_empty_reasoning_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(out, "paper", _reasoning_artifact([]))
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == "not available: no reasoning was recorded"
+
+
+def test_truncated_reasoning_flag_is_copied(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact(
+            [_reasoning_call("call-1", truncated=True)],
+            paper_id="paper",
+            truncated=True,
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available
+    assert reasoning.truncated is True
+    assert reasoning.calls[0].truncated is True
