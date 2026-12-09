@@ -322,6 +322,60 @@ author questions were added), so the audit is in the dossier itself. A second
 pass makes no changes, and the committed mock dossier is unchanged because its
 claims already satisfy the matrix and it has no gaps.
 
+## Deterministic data checks
+
+After the reviewer call and before synthesis, the pipeline inspects the paper's
+visible data with a closed set of five deterministic templates. The stage makes
+no model call, runs no code, and uses no network or new dependency:
+
+- `row_count` compares a claimed number of rows, records, or observations with
+  a sheet's exact row count;
+- `column_sum` sums one numeric column over a complete bounded preview;
+- `rate_n_over_n` recomputes a rate or percentage from a binary column and, when
+  the claim records an `n/N` fraction, requires that same numerator and
+  denominator;
+- `group_comparison` recomputes a named group's mean (or the difference between
+  two named groups) from a categorical and a numeric column;
+- `reported_delta` recomputes the mean per-row change between two numeric
+  columns.
+
+Each result records its template, input file and sheet, columns, computed and
+reported values, status, evidence tier, source kind, basis code, and a
+`sheet_cell` locator with the stored text hash. Matching is conservative: a
+claim is checked only when a single structural candidate can satisfy it or a
+named column disambiguates it. Several plausible candidates become
+`no_template` with the candidates recorded in `inputs`; a claim with a truncated
+preview can be *supported* by a match but never contradicted by one. The default
+tolerance is 1% and applies only to values that were plausibly rounded
+(decimals or percentages); integer counts are exact.
+
+At most two checks run per paper (`caps.data_checks_per_paper`); further
+executable candidates are recorded as `not_run` with reason `cap_reached`.
+Statuses are honest: `ok`, `not_run`, `failed`, `no_template`, and
+`execution_disabled`. A matching `ok` check adds evidence and may upgrade a
+`Cannot be assessed` claim only when its tier and basis satisfy the Review
+Policy matrix. A mismatch becomes `Contradicted` only for `author_data`,
+`processed_data`, or `independent_data`; weaker tiers stay data-integrity
+findings. A claim that depends on a check that did not run becomes
+`Cannot be assessed` with the check status as the reason, confidence capped at
+`medium`. Script execution is still disabled in this slice, so a code-dependent
+claim keeps `execution_disabled`.
+
+Results are stored in the `check_results` table (keyed by
+`run_id, paper_id, check_id`) and rendered in the dossier's data and code
+section. The linter rejects an `ok` result without a resolvable stored evidence
+reference, a non-ok result that carries a locator or evidence, an unknown
+template, and any result whose locator points at quarantine.
+
+`--no-checks` disables the stage. Candidate claims are still recorded as
+`not_run` with reason `user_disabled`, their verdicts are not upgraded, and the
+data and code section keeps the plan with an explicit note. Checks are on by
+default:
+
+```bash
+uv run aivony review examples/mini_paper --mock --no-checks
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -339,8 +393,10 @@ claims already satisfy the matrix and it has no gaps.
 - No inspector/resolver loop and no vision: figures are cited by caption only;
   figure-body claims become `Cannot be assessed` with `vision_disabled`.
 - No collection summary, index, or run log artifact.
-- Data and code execution is disabled (`execution_policy = "disabled"`); the
-  dossier records `execution_disabled` or `not_run`, never a fabricated check.
+- Data and code execution is disabled (`execution_policy = "disabled"`).
+  Deterministic checks run on visible CSV/workbook data without executing
+  anything; a claim that can only be checked by running a script records
+  `execution_disabled`, never a fabricated check.
 - Each paper is reviewed independently; a run directory is not resumable.
 - The mock path needs no key. Reviewing a paper from the local collection, kept
   outside the repository, requires a configured provider and its key; without

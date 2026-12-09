@@ -19,6 +19,7 @@ from aivony.render import (
 )
 from aivony.types import (
     BasisCode,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimStatus,
@@ -39,6 +40,7 @@ from aivony.types import (
     Recommendation,
     RecommendationDecision,
     ReportingGap,
+    SheetCell,
     SourceKind,
     Span,
     VerdictReason,
@@ -298,6 +300,55 @@ def test_markdown_has_required_sections_and_human_citation() -> None:
     assert "paper.pdf p. 1" in rendered
     assert "11.1" not in rendered
     assert "42.00" in rendered
+
+
+def test_data_code_section_renders_checks_without_inventing_results() -> None:
+    locator = SheetCell(file="data/measurements.csv", sheet="measurements", row=2, col=3)
+    completed = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="group_comparison",
+        inputs={"match": True},
+        output="mean(score) where group=intervention = 12.4",
+        reported_value="12.4",
+        locator=locator,
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.FILE,
+    )
+    missing = CheckResult(
+        check_id="K2",
+        claim_id="C1",
+        template_id="none",
+        inputs={"reason": "user_disabled"},
+        status=CheckStatus.NOT_RUN,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+    record = _record().model_copy(
+        update={
+            "data_code_check": DataCodeCheck(
+                files=["data/measurements.csv"],
+                tiers=[EvidenceTier.AUTHOR_DATA],
+                checks=[completed, missing],
+                execution_status=CheckStatus.EXECUTION_DISABLED,
+                outcomes=["Execution is disabled by policy."],
+            )
+        }
+    )
+
+    rendered = render_dossier(record, _resolver())
+
+    assert "group_comparison" in rendered
+    assert "| 12.4 |" in rendered
+    assert "data/measurements.csv sheet measurements, row 2, col 3" in rendered
+    assert "not_run" in rendered
+    assert "user_disabled" in rendered
+    assert "K2" in rendered
+    # The unrun result has no output to fabricate: its row shows a dash.
+    assert "| not_run | - |" in rendered
 
 
 def test_failed_record_renders_without_verdicts() -> None:

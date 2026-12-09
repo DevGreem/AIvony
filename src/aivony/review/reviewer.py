@@ -63,9 +63,7 @@ from .schema import (
 _EXECUTION_DISABLED_NOTE: Final[str] = (
     "Execution is disabled by the run manifest; no data or code check was run."
 )
-_CHECKS_NOT_IMPLEMENTED_NOTE: Final[str] = (
-    "Data and code checks are not implemented in this slice; no check was run."
-)
+_CHECKS_NOT_RUN_NOTE: Final[str] = "No deterministic data check applied to this paper."
 _WEAK_CONTRADICTION_GAP: Final[str] = (
     "The contradiction rests only on paper-table or transcription evidence; "
     "under the policy it is recorded as Cannot be assessed."
@@ -691,7 +689,7 @@ def _data_code_check(plan: DataCodePlan, manifest: RunManifest) -> DataCodeCheck
         outcomes = [*plan.outcomes, _EXECUTION_DISABLED_NOTE]
     else:
         status = CheckStatus.NOT_RUN
-        outcomes = [*plan.outcomes, _CHECKS_NOT_IMPLEMENTED_NOTE]
+        outcomes = [*plan.outcomes, _CHECKS_NOT_RUN_NOTE]
     return DataCodeCheck(
         files=list(plan.files),
         tiers=list(plan.tiers),

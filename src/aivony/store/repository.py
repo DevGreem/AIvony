@@ -17,6 +17,8 @@ from typing import Any, cast
 from aivony.types import (
     BasisCode,
     Budget,
+    CheckResult,
+    CheckStatus,
     Claim,
     ClaimStatus,
     ClaimType,
@@ -39,6 +41,7 @@ from aivony.types import (
     RoleConfig,
     RunManifest,
     RunStatus,
+    SourceKind,
     Span,
     TypeDispute,
     VerdictReason,
@@ -650,7 +653,78 @@ class Repository:
             computed_output=_optional_str(row["computed_output"]),
         )
 
-    # Model calls ----------------------------------------------------------
+    # Check results --------------------------------------------------------
+
+    def insert_check_result(self, run_id: str, paper_id: str, check: CheckResult) -> None:
+        """Insert or replace one deterministic check result."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO check_results (
+                    run_id, paper_id, check_id, claim_id, template_id,
+                    inputs_json, output, reported_value, locator_json, status,
+                    basis_code, tier, source_kind, evidence_ref_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    check.check_id,
+                    check.claim_id,
+                    check.template_id,
+                    _dumps(check.inputs),
+                    check.output,
+                    check.reported_value,
+                    None if check.locator is None else _dumps(locator_to_json(check.locator)),
+                    check.status.value,
+                    check.basis_code.value,
+                    check.tier.value,
+                    check.source_kind.value,
+                    None
+                    if check.evidence_ref is None
+                    else _dumps(check.evidence_ref.model_dump(mode="json")),
+                ),
+            )
+
+    def get_check_results(self, run_id: str, paper_id: str) -> list[CheckResult]:
+        """Read a paper's check results in deterministic check-ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM check_results
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY CAST(SUBSTR(check_id, 2) AS INTEGER), check_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        results: list[CheckResult] = []
+        for row in rows:
+            locator_json = _optional_str(row["locator_json"])
+            evidence_json = _optional_str(row["evidence_ref_json"])
+            results.append(
+                CheckResult(
+                    check_id=str(row["check_id"]),
+                    claim_id=str(row["claim_id"]),
+                    template_id=str(row["template_id"]),
+                    inputs=_loads_object(str(row["inputs_json"])),
+                    output=_optional_str(row["output"]),
+                    reported_value=_optional_str(row["reported_value"]),
+                    locator=None
+                    if locator_json is None
+                    else locator_from_json(_loads_object(locator_json)),
+                    status=CheckStatus(str(row["status"])),
+                    basis_code=BasisCode(str(row["basis_code"])),
+                    tier=EvidenceTier(str(row["tier"])),
+                    source_kind=SourceKind(str(row["source_kind"])),
+                    evidence_ref=None
+                    if evidence_json is None
+                    else EvidenceRef.model_validate(_loads_object(evidence_json)),
+                )
+            )
+        return results
 
     def insert_model_call(self, call: LLMCall) -> None:
         """Insert or replace one normalized provider attempt."""

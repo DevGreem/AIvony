@@ -1,12 +1,14 @@
 """Schema migrations for the per-run SQLite store.
 
 The slice creates the review-pipeline tables from the design contract and omits
-``executions``, ``fetches``, ``resources``, and ``check_results`` because the
-inspector, resolver, and deterministic checks are out of scope. Columns beyond
-the design DDL are additive fields the frozen domain models already carry
-(``files.name``/``reason``, ``spans.instruction_like``/``image_hash``/
-``model_version``, ``claims.span_id``, and the run provenance JSON blobs needed
-to rebuild ``RunManifest``); the design column list does not cover them.
+``executions``, ``fetches``, and ``resources`` because the inspector, resolver,
+and sandbox are out of scope. ``check_results`` is present from version 3 for the
+deterministic data checks; the table is additive and keyed by
+``(run_id, paper_id, check_id)``. Columns beyond the design DDL are additive
+fields the frozen domain models already carry (``files.name``/``reason``,
+``spans.instruction_like``/``image_hash``/``model_version``, ``claims.span_id``,
+and the run provenance JSON blobs needed to rebuild ``RunManifest``); the design
+column list does not cover them.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -26,6 +28,7 @@ TABLES: Final[tuple[str, ...]] = (
     "claim_decisions",
     "verdicts",
     "derived_values",
+    "check_results",
     "model_calls",
     "quarantine",
     "events",
@@ -177,6 +180,24 @@ CREATE TABLE IF NOT EXISTS derived_values (
   precision INTEGER NOT NULL,
   computed_output TEXT,
   PRIMARY KEY (paper_id, derived_id)
+);
+
+CREATE TABLE IF NOT EXISTS check_results (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  check_id TEXT NOT NULL,
+  claim_id TEXT NOT NULL,
+  template_id TEXT NOT NULL,
+  inputs_json TEXT NOT NULL,
+  output TEXT,
+  reported_value TEXT,
+  locator_json TEXT,
+  status TEXT NOT NULL,
+  basis_code TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  evidence_ref_json TEXT,
+  PRIMARY KEY (run_id, paper_id, check_id)
 );
 
 CREATE TABLE IF NOT EXISTS model_calls (

@@ -2,8 +2,10 @@
 
 Parsing is read-only: this module never writes to the store. Only visible
 files are parsed; README files are read as metadata but produce no spans.
-Span IDs are assigned deterministically in contract order: page spans,
-section spans, table cells, figure captions, sheet cells, then file lines.
+Python and R files are read as inert text so their lines can be cited; they are
+never executed. Span IDs are assigned deterministically in contract order:
+page spans, section spans, table cells, figure captions, sheet cells, then file
+lines.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import pdfplumber
 
 from aivony.types import FileRecord, LocatorKind, PageQuality, Span
 
+from .code import is_code_path, read_code_doc
 from .pdf import BBox, PageText, parse_pdf, text_hash
 from .spreadsheets import (
     SheetData,
@@ -161,6 +164,9 @@ def parse_folder(
             if result is not None:
                 pdf_results.append(result)
             continue
+        if is_code_path(record.path):
+            _read_code_file(record, path, text_docs, warnings)
+            continue
         if _is_readme(record):
             doc = replace(read_text_doc(path), file=record.path)
             text_docs.append(doc)
@@ -267,6 +273,19 @@ def _read_pdf(
         tables = []
     figures = _find_figures(record.path, pages, path, figure_ids)
     return _PdfResult(record=record, pages=pages, tables=tables, figures=figures)
+
+
+def _read_code_file(
+    record: FileRecord,
+    path: Path,
+    text_docs: list[TextDoc],
+    warnings: list[str],
+) -> None:
+    """Read a visible code file as text without executing it."""
+    doc = read_code_doc(path)
+    text_docs.append(TextDoc(file=record.path, text=doc.text, error=doc.error))
+    if doc.error is not None:
+        warnings.append(f"{record.path}: {doc.error}")
 
 
 def _read_data_file(
