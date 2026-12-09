@@ -276,6 +276,58 @@ def _live_codes(user: Any, ui: Any) -> list[Any]:
     return [element for element in user.client.elements.values() if isinstance(element, ui.code)]
 
 
+def _execution_entry(
+    execution_id: str = "X0123456789abcdef",
+    *,
+    file: str | None = "analysis.py",
+    command: str = "python analysis.py",
+    isolation_tier: str = "process",
+    exit_code: int = 0,
+    duration_ms: int = 123,
+    failure_class: str | None = None,
+    outcome: str = "succeeded",
+    output: str = "42\n",
+    output_truncated: bool = False,
+    code: str | None = "print(6 * 7)\n",
+    code_truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one synthetic execution entry matching the frozen schema."""
+    return {
+        "execution_id": execution_id,
+        "file": file,
+        "command": command,
+        "isolation_tier": isolation_tier,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "failure_class": failure_class,
+        "outcome": outcome,
+        "output": output,
+        "output_truncated": output_truncated,
+        "code": code,
+        "code_truncated": code_truncated,
+    }
+
+
+def _write_executions(
+    out: Path,
+    paper_id: str,
+    entries: list[dict[str, Any]],
+) -> str:
+    """Write a synthetic executions.json and return its path."""
+    paper_dir = out / paper_id
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    path = paper_dir / "executions.json"
+    document: dict[str, Any] = {
+        "schema_version": "execution-artifact-v1",
+        "run_id": out.name,
+        "paper_id": paper_id,
+        "truncated": False,
+        "executions": entries,
+    }
+    _ = path.write_text(json.dumps(document), encoding="utf-8")
+    return str(path)
+
+
 def test_empty_run_list_renders(ui_api: tuple[Any, Any]) -> None:
     _ui, build_pages = ui_api
     factory = FakeFactory(FakeService(out=Path("/tmp/out")))
@@ -468,6 +520,176 @@ def test_run_page_shows_the_recorded_cache_hits(
             await user.should_see("no cache hits")
 
     asyncio.run(fresh_scenario())
+
+
+def test_run_page_execution_results_dialog_lists_collapsed_entries(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    ui, build_pages = ui_api
+    out = tmp_path / "run"
+    script = "<script>alert('paper-supplied')</script>"
+    dossier = _write_dossier(out, "paper")
+    dossier["executions"] = _write_executions(
+        out,
+        "paper",
+        [
+            _execution_entry(code=f'print("{script}")\n', output="42\n"),
+            _execution_entry(
+                execution_id="Xfedcba9876543210",
+                file="model.r",
+                command="Rscript model.r",
+                outcome="failed",
+                exit_code=1,
+                duration_ms=250,
+                failure_class="nonzero_exit",
+                output="boom\n",
+                code="stop('boom')\n",
+            ),
+        ],
+    )
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            _ = user.find(marker="ui-execution-results-button")
+            user.find(marker="ui-execution-results-button").click()
+            await user.should_see("Resultados de ejecución — paper")
+            await user.should_see("analysis.py — succeeded · exit 0 · 123 ms")
+            await user.should_see("model.r — failed · nonzero_exit · 250 ms")
+            await user.should_not_see(marker="ui-execution-code")
+            await user.should_not_see(marker="ui-execution-output")
+            await user.should_not_see("paper-supplied")
+
+            entries = sorted(
+                user.find(marker="ui-execution-entry").elements,
+                key=lambda element: element.id,
+            )
+            assert len(entries) == 2
+            assert all(entry.value is False for entry in entries)
+
+            entries[0].open()
+            await user.should_see("paper-supplied")
+            await user.should_see("Output (up to 20 lines)")
+            code = user.find(marker="ui-execution-code").elements
+            assert len(code) == 1
+            code_element = next(iter(code))
+            assert isinstance(code_element, ui.code)
+            assert script in code_element.content
+            rendered = [
+                str(element._props.get("innerHTML", ""))
+                for element in user.client.elements.values()
+                if isinstance(element, ui.markdown)
+            ]
+            literal = next(html for html in rendered if "&lt;script&gt;" in html)
+            assert "<script>" not in literal.lower()
+            assert "paper-supplied" in literal
+            output = user.find(marker="ui-execution-output").elements
+            assert len(output) == 1
+            assert next(iter(output)).content == "42"
+
+    asyncio.run(scenario())
+
+
+def test_execution_results_dialog_reports_a_missing_artifact(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            user.find(marker="ui-execution-results-button").click()
+            await user.should_see("Resultados de ejecución — paper")
+            await user.should_see("no executions dossier path was published")
+            await user.should_not_see(marker="ui-execution-entry")
+
+    asyncio.run(scenario())
+
+
+def test_execution_results_dialog_reports_no_executions(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    dossier["executions"] = _write_executions(out, "paper", [])
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            user.find(marker="ui-execution-results-button").click()
+            await user.should_see("Resultados de ejecución — paper")
+            await user.should_see("No code executions were recorded for this paper.")
+            await user.should_not_see(marker="ui-execution-entry")
+
+    asyncio.run(scenario())
+
+
+def test_dossier_page_data_and_code_card_opens_the_same_dialog(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    dossier["executions"] = _write_executions(
+        out,
+        "paper",
+        [_execution_entry(code="print(7 * 6)\n", output="42\n")],
+    )
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}/papers/paper")
+            await user.should_see("Data and code check")
+            user.find(marker="ui-execution-results-button").click()
+            await user.should_see("Resultados de ejecución — paper")
+            entry = next(iter(user.find(marker="ui-execution-entry").elements))
+            entry.open()
+            await user.should_see("print(7 * 6)")
+
+    asyncio.run(scenario())
 
 
 def test_history_run_reports_cache_hits_as_unknown(
