@@ -1,0 +1,849 @@
+"""Typed insert and query methods over the per-run SQLite store.
+
+Rows are stored as columns plus JSON blobs (serialized with ``json.dumps`` and
+``default=str``); callers only ever see frozen domain models from
+``aivony.types``. The repository also satisfies the linter's ``SpanResolver``
+protocol structurally: :meth:`get_span`, :meth:`get_derived_value`,
+:meth:`is_quarantined`, :meth:`get_policy_version`, and
+:meth:`get_parse_quality`.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any, cast
+
+from aivony.types import (
+    BasisCode,
+    Budget,
+    Claim,
+    ClaimStatus,
+    ClaimType,
+    ClaimTypeSource,
+    Confidence,
+    DerivedValue,
+    EvidenceCandidate,
+    EvidenceRef,
+    EvidenceTier,
+    FileRecord,
+    LLMCall,
+    LocatorKind,
+    PageQuality,
+    PaperRecord,
+    PaperStatus,
+    ProviderConfig,
+    QuantitativeClaim,
+    QuarantineRecord,
+    Role,
+    RoleConfig,
+    RunManifest,
+    RunStatus,
+    Span,
+    TypeDispute,
+    VerdictReason,
+    VerdictRecord,
+    VerdictValue,
+    locator_from_json,
+    locator_to_json,
+)
+
+from .db import Database
+
+
+def _dumps(value: Any) -> str:
+    """Serialize a JSON-ready value, falling back to ``str`` for odd leaves."""
+    return json.dumps(value, default=str)
+
+
+def _loads_object(raw: str) -> dict[str, Any]:
+    """Parse a stored JSON object or fail loudly on corrupt data."""
+    value: object = json.loads(raw)
+    if not isinstance(value, dict):
+        raise TypeError("stored JSON is not an object")
+    return cast(dict[str, Any], value)
+
+
+def _loads_list(raw: str) -> list[Any]:
+    """Parse a stored JSON array or fail loudly on corrupt data."""
+    value: object = json.loads(raw)
+    if not isinstance(value, list):
+        raise TypeError("stored JSON is not an array")
+    return cast(list[Any], value)
+
+
+def _optional_str(value: object) -> str | None:
+    """Return a text column as ``str`` or ``None``."""
+    return None if value is None else str(value)
+
+
+def _optional_int(value: object) -> int | None:
+    """Return an integer column as ``int`` or ``None``."""
+    return None if value is None else int(cast(Any, value))
+
+
+def _load_bbox(raw: object) -> tuple[float, float, float, float] | None:
+    """Rebuild a span bounding box from its JSON array column."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise TypeError("stored bounding box is not text")
+    value: object = json.loads(raw)
+    if not isinstance(value, list) or len(cast(list[Any], value)) != 4:
+        raise TypeError("stored bounding box must have four numbers")
+    items = cast(list[Any], value)
+    return (float(items[0]), float(items[1]), float(items[2]), float(items[3]))
+
+
+class Repository:
+    """Typed access to the run database."""
+
+    def __init__(self, db: Database) -> None:
+        self.db: Database = db
+
+    # Runs -----------------------------------------------------------------
+
+    def insert_run(self, manifest: RunManifest) -> None:
+        """Insert the provenance record for a new run in ``running`` state."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, schema_version, pipeline_version, policy_version,
+                    prompt_version, git_commit, config_hash, manifest_path,
+                    execution_consent, vision_enabled, allow_in_repo,
+                    too_long_policy, budget_json, providers_json, roles_json,
+                    input_hashes_json, started_at, ended_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    manifest.run_id,
+                    manifest.schema_version,
+                    manifest.pipeline_version,
+                    manifest.policy_version,
+                    manifest.prompt_version,
+                    manifest.git_commit,
+                    manifest.config_hash,
+                    manifest.manifest_path,
+                    manifest.execution_consent,
+                    int(manifest.vision_enabled),
+                    int(manifest.allow_in_repo),
+                    manifest.too_long_policy,
+                    _dumps(manifest.budget.model_dump(mode="json")),
+                    _dumps([provider.model_dump(mode="json") for provider in manifest.providers]),
+                    _dumps(
+                        {
+                            role.value: config.model_dump(mode="json")
+                            for role, config in manifest.roles.items()
+                        }
+                    ),
+                    _dumps(manifest.input_hashes),
+                    manifest.started_at,
+                    manifest.ended_at,
+                    RunStatus.RUNNING.value,
+                ),
+            )
+
+    def get_run(self, run_id: str) -> RunManifest | None:
+        """Rebuild a run manifest from its row, if the run exists."""
+        row = self.db.connect().execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        roles: dict[Role, RoleConfig] = {}
+        for key, payload in _loads_object(str(row["roles_json"])).items():
+            roles[Role(key)] = RoleConfig.model_validate(payload)
+        return RunManifest(
+            run_id=str(row["run_id"]),
+            schema_version=str(row["schema_version"]),
+            pipeline_version=str(row["pipeline_version"]),
+            policy_version=str(row["policy_version"]),
+            prompt_version=str(row["prompt_version"]),
+            git_commit=str(row["git_commit"]),
+            config_hash=str(row["config_hash"]),
+            manifest_path=_optional_str(row["manifest_path"]),
+            providers=[
+                ProviderConfig.model_validate(payload)
+                for payload in _loads_list(str(row["providers_json"]))
+            ],
+            roles=roles,
+            execution_consent=str(row["execution_consent"]),
+            vision_enabled=bool(row["vision_enabled"]),
+            allow_in_repo=bool(row["allow_in_repo"]),
+            too_long_policy=str(row["too_long_policy"]),
+            budget=Budget.model_validate(_loads_object(str(row["budget_json"]))),
+            input_hashes={
+                key: str(value)
+                for key, value in _loads_object(str(row["input_hashes_json"])).items()
+            },
+            started_at=str(row["started_at"]),
+            ended_at=_optional_str(row["ended_at"]),
+        )
+
+    def set_run_status(
+        self,
+        run_id: str,
+        status: RunStatus,
+        ended_at: str | None = None,
+    ) -> None:
+        """Update the run status and, when given, its end timestamp.
+
+        Raises:
+            KeyError: if the run does not exist.
+        """
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET status = ?, ended_at = COALESCE(?, ended_at) WHERE run_id = ?",
+                (status.value, ended_at, run_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(f"unknown run: {run_id}")
+
+    # Papers ---------------------------------------------------------------
+
+    def upsert_paper(self, record: PaperRecord) -> None:
+        """Insert or replace the per-paper run record."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT INTO papers (
+                    run_id, paper_id, title, status, failure_reason,
+                    sections_not_assessed_json, started_at, ended_at, cost_usd,
+                    validation_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, paper_id) DO UPDATE SET
+                    title = excluded.title,
+                    status = excluded.status,
+                    failure_reason = excluded.failure_reason,
+                    sections_not_assessed_json = excluded.sections_not_assessed_json,
+                    started_at = excluded.started_at,
+                    ended_at = excluded.ended_at,
+                    cost_usd = excluded.cost_usd,
+                    validation_status = excluded.validation_status
+                """,
+                (
+                    record.run_id,
+                    record.paper_id,
+                    record.title,
+                    record.status.value,
+                    record.failure_reason,
+                    _dumps(record.sections_not_assessed),
+                    record.started_at,
+                    record.ended_at,
+                    record.cost_usd,
+                    record.validation_status,
+                ),
+            )
+
+    def get_paper(self, run_id: str, paper_id: str) -> PaperRecord | None:
+        """Read the per-paper run record, if present."""
+        row = (
+            self.db.connect()
+            .execute(
+                "SELECT * FROM papers WHERE run_id = ? AND paper_id = ?",
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return PaperRecord(
+            run_id=str(row["run_id"]),
+            paper_id=str(row["paper_id"]),
+            title=_optional_str(row["title"]),
+            status=PaperStatus(str(row["status"])),
+            failure_reason=_optional_str(row["failure_reason"]),
+            sections_not_assessed=[
+                str(item) for item in _loads_list(str(row["sections_not_assessed_json"]))
+            ],
+            started_at=str(row["started_at"]),
+            ended_at=_optional_str(row["ended_at"]),
+            cost_usd=None if row["cost_usd"] is None else float(row["cost_usd"]),
+            validation_status=_optional_str(row["validation_status"]),
+        )
+
+    # Files ----------------------------------------------------------------
+
+    def insert_file(self, run_id: str, paper_id: str, record: FileRecord) -> None:
+        """Insert or replace one classified input file."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO files (
+                    run_id, paper_id, path, name, sha256, material_type, label,
+                    tier, visible, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    record.path,
+                    record.name,
+                    record.sha256,
+                    record.material_type,
+                    record.label,
+                    record.tier.value,
+                    int(record.visible),
+                    record.reason,
+                ),
+            )
+
+    def get_files(self, run_id: str, paper_id: str) -> list[FileRecord]:
+        """Read every classified file of a paper, ordered by path."""
+        rows = (
+            self.db.connect()
+            .execute(
+                "SELECT * FROM files WHERE run_id = ? AND paper_id = ? ORDER BY path",
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [
+            FileRecord(
+                path=str(row["path"]),
+                name=str(row["name"]),
+                sha256=str(row["sha256"]),
+                material_type=_optional_str(row["material_type"]),
+                label=str(row["label"]),
+                tier=EvidenceTier(str(row["tier"])),
+                visible=bool(row["visible"]),
+                reason=_optional_str(row["reason"]),
+            )
+            for row in rows
+        ]
+
+    # Spans ----------------------------------------------------------------
+
+    def insert_span(self, run_id: str, paper_id: str, span: Span) -> None:
+        """Insert or replace one parsed span."""
+        with self.db.transaction() as conn:
+            self._insert_span(conn, run_id, paper_id, span)
+
+    def insert_spans(self, run_id: str, paper_id: str, spans: list[Span]) -> None:
+        """Insert or replace many spans in a single transaction."""
+        with self.db.transaction() as conn:
+            for span in spans:
+                self._insert_span(conn, run_id, paper_id, span)
+
+    def _insert_span(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        paper_id: str,
+        span: Span,
+    ) -> None:
+        """Write one span row on an existing connection."""
+        _ = conn.execute(
+            """
+            INSERT OR REPLACE INTO spans (
+                run_id, paper_id, span_id, file, kind, page, char_start,
+                char_end, bbox_json, text, text_hash, section, table_id,
+                figure_id, sheet, row, col, line_start, line_end, visible,
+                instruction_like, image_hash, model_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                paper_id,
+                span.span_id,
+                span.file,
+                span.kind.value,
+                span.page,
+                span.char_start,
+                span.char_end,
+                None if span.bbox is None else _dumps(list(span.bbox)),
+                span.text,
+                span.text_hash,
+                span.section,
+                span.table_id,
+                span.figure_id,
+                span.sheet,
+                span.row,
+                span.col,
+                span.line_start,
+                span.line_end,
+                int(span.visible),
+                int(span.instruction_like),
+                span.image_hash,
+                span.model_version,
+            ),
+        )
+
+    def get_span(self, span_id: str, paper_id: str | None = None) -> Span | None:
+        """Read one span by its stable ID, optionally scoped to a paper.
+
+        Span IDs restart per paper, so callers that already know the paper
+        must pass ``paper_id``. Without it the first paper in ID order wins.
+        """
+        query = "SELECT * FROM spans WHERE span_id = ?"
+        parameters: list[object] = [span_id]
+        if paper_id is not None:
+            query += " AND paper_id = ?"
+            parameters.append(paper_id)
+        query += " ORDER BY paper_id LIMIT 1"
+        row = self.db.connect().execute(query, tuple(parameters)).fetchone()
+        if row is None:
+            return None
+        return _span_from_row(row)
+
+    def get_spans(
+        self,
+        run_id: str,
+        paper_id: str,
+        visible_only: bool = True,
+    ) -> list[Span]:
+        """Read a paper's spans in deterministic numeric ID order."""
+        query = "SELECT * FROM spans WHERE run_id = ? AND paper_id = ?"
+        if visible_only:
+            query += " AND visible = 1"
+        query += " ORDER BY CAST(SUBSTR(span_id, 2) AS INTEGER), span_id"
+        rows = self.db.connect().execute(query, (run_id, paper_id)).fetchall()
+        return [_span_from_row(row) for row in rows]
+
+    # Parse quality --------------------------------------------------------
+
+    def insert_parse_quality(self, run_id: str, paper_id: str, page: PageQuality) -> None:
+        """Insert or replace the parse quality of one page."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO parse_quality (
+                    run_id, paper_id, page, chars, tables, figures,
+                    figures_with_caption, skipped_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    page.page,
+                    page.chars,
+                    page.tables,
+                    page.figures,
+                    page.figures_with_caption,
+                    page.skipped_reason,
+                ),
+            )
+
+    def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
+        """Read the parse quality of a paper, ordered by page."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM parse_quality
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY page
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [
+            PageQuality(
+                page=int(row["page"]),
+                chars=int(row["chars"]),
+                tables=int(row["tables"]),
+                figures=int(row["figures"]),
+                figures_with_caption=int(row["figures_with_caption"]),
+                skipped_reason=_optional_str(row["skipped_reason"]),
+            )
+            for row in rows
+        ]
+
+    # Claims and evidence decisions ----------------------------------------
+
+    def insert_claim(self, run_id: str, paper_id: str, claim: Claim) -> None:
+        """Insert or replace one extracted claim."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO claims (
+                    run_id, paper_id, claim_id, text, claim_type,
+                    claim_type_source, type_dispute_json, is_main, is_central,
+                    status, quantitative_json, locator_json, span_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    claim.id,
+                    claim.text,
+                    None if claim.claim_type is None else claim.claim_type.value,
+                    None if claim.claim_type_source is None else claim.claim_type_source.value,
+                    _dumps(claim.type_dispute.model_dump(mode="json"))
+                    if claim.type_dispute is not None
+                    else None,
+                    int(claim.is_main),
+                    int(claim.is_central),
+                    claim.status.value,
+                    _dumps(claim.quantitative.model_dump(mode="json"))
+                    if claim.quantitative is not None
+                    else None,
+                    _dumps(locator_to_json(claim.locator)) if claim.locator is not None else None,
+                    claim.span_id,
+                ),
+            )
+
+    def get_claims(self, run_id: str, paper_id: str) -> list[Claim]:
+        """Read a paper's claims in deterministic numeric ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM claims
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY CAST(SUBSTR(claim_id, 2) AS INTEGER), claim_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [_claim_from_row(row) for row in rows]
+
+    def insert_claim_decision(
+        self,
+        run_id: str,
+        paper_id: str,
+        claim_id: str,
+        candidate: EvidenceCandidate,
+        updated_by: str,
+    ) -> None:
+        """Record one ranked evidence candidate considered for a claim."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO claim_decisions (
+                    run_id, paper_id, claim_id, candidate_span_id, rank,
+                    selected, reject_reason, review_call_id, updated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    claim_id,
+                    candidate.span_id,
+                    candidate.rank,
+                    int(candidate.selected),
+                    candidate.reject_reason,
+                    updated_by,
+                ),
+            )
+
+    # Verdicts -------------------------------------------------------------
+
+    def insert_verdict(
+        self,
+        run_id: str,
+        paper_id: str,
+        claim_id: str,
+        verdict: VerdictRecord,
+    ) -> None:
+        """Insert or replace the verdict of one claim."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO verdicts (
+                    run_id, paper_id, claim_id, value, reason_code,
+                    basis_code, basis_refs_json, evidence_confidence,
+                    evidence_confidence_rationale, evidence_refs_json,
+                    model_call_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    claim_id,
+                    verdict.value.value,
+                    verdict.reason_code.value,
+                    verdict.basis_code.value,
+                    _dumps(verdict.basis_refs),
+                    verdict.evidence_confidence.value,
+                    verdict.evidence_confidence_rationale,
+                    _dumps(
+                        [reference.model_dump(mode="json") for reference in verdict.evidence_refs]
+                    ),
+                ),
+            )
+
+    def get_verdict(self, run_id: str, paper_id: str, claim_id: str) -> VerdictRecord | None:
+        """Read the verdict of one claim, if present."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM verdicts
+                WHERE run_id = ? AND paper_id = ? AND claim_id = ?
+                """,
+                (run_id, paper_id, claim_id),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return _verdict_from_row(row)
+
+    def get_verdicts(self, run_id: str, paper_id: str) -> dict[str, VerdictRecord]:
+        """Read every verdict of a paper keyed by claim ID."""
+        rows = (
+            self.db.connect()
+            .execute(
+                "SELECT * FROM verdicts WHERE run_id = ? AND paper_id = ?",
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        verdicts: dict[str, VerdictRecord] = {}
+        for row in rows:
+            verdicts[str(row["claim_id"])] = _verdict_from_row(row)
+        return verdicts
+
+    # Derived values -------------------------------------------------------
+
+    def insert_derived_value(self, run_id: str, paper_id: str, value: DerivedValue) -> None:
+        """Insert or replace an arithmetic value computed from stored spans."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO derived_values (
+                    run_id, paper_id, derived_id, operation,
+                    input_span_ids_json, unit, precision, computed_output
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    value.id,
+                    value.operation,
+                    _dumps(value.input_span_ids),
+                    value.unit,
+                    value.precision,
+                    value.computed_output,
+                ),
+            )
+
+    def get_derived_value(
+        self,
+        derived_id: str,
+        paper_id: str | None = None,
+    ) -> DerivedValue | None:
+        """Read one derived value by ID, optionally scoped to a paper.
+
+        Derived IDs restart per paper; without ``paper_id`` the first paper in
+        ID order wins.
+        """
+        query = "SELECT * FROM derived_values WHERE derived_id = ?"
+        parameters: list[object] = [derived_id]
+        if paper_id is not None:
+            query += " AND paper_id = ?"
+            parameters.append(paper_id)
+        query += " ORDER BY paper_id LIMIT 1"
+        row = self.db.connect().execute(query, tuple(parameters)).fetchone()
+        if row is None:
+            return None
+        return DerivedValue(
+            id=str(row["derived_id"]),
+            operation=str(row["operation"]),
+            input_span_ids=[str(item) for item in _loads_list(str(row["input_span_ids_json"]))],
+            unit=_optional_str(row["unit"]),
+            precision=int(row["precision"]),
+            computed_output=_optional_str(row["computed_output"]),
+        )
+
+    # Model calls ----------------------------------------------------------
+
+    def insert_model_call(self, call: LLMCall) -> None:
+        """Insert or replace one normalized provider attempt."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO model_calls (
+                    call_id, run_id, paper_id, role, provider_id,
+                    configured_model, provider_model_version, prompt_hash,
+                    prompt_tokens, cached_tokens, output_tokens,
+                    reasoning_tokens, image_tokens, finish_reason,
+                    error_class, latency_ms, retry_count, http_status,
+                    cost_free_usd, cost_paid_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call.call_id,
+                    call.run_id,
+                    call.paper_id,
+                    call.role.value,
+                    call.provider_id,
+                    call.configured_model,
+                    call.provider_model_version,
+                    call.prompt_hash,
+                    call.prompt_tokens,
+                    call.cached_tokens,
+                    call.output_tokens,
+                    call.reasoning_tokens,
+                    call.image_tokens,
+                    call.finish_reason,
+                    call.error_class,
+                    call.latency_ms,
+                    call.retry_count,
+                    call.http_status,
+                    call.cost_free_usd,
+                    call.cost_paid_usd,
+                    call.created_at,
+                ),
+            )
+
+    # Quarantine -----------------------------------------------------------
+
+    def insert_quarantine(self, record: QuarantineRecord) -> None:
+        """Store quarantine metadata only; the body text is never accepted."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO quarantine (
+                    quarantine_id, run_id, paper_id, file, page, span_id, record_json
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.quarantine_id,
+                    record.paper_id,
+                    record.file,
+                    record.page,
+                    record.span_id,
+                    _dumps(record.model_dump(mode="json")),
+                ),
+            )
+
+    def is_quarantined(
+        self,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+        paper_id: str | None = None,
+    ) -> bool:
+        """Whether any quarantine row matches the locator, scoped to a paper.
+
+        A bare ``file`` matches file-level rows only (``page`` and ``span_id``
+        are null); with ``page`` it also accepts a row for that page. ``span_id``
+        is an independent check. Quarantine IDs restart per paper, so pass
+        ``paper_id`` when more than one paper is stored.
+        """
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if span_id is not None:
+            clauses.append("span_id = ?")
+            parameters.append(span_id)
+        if file is not None and page is not None:
+            clauses.append("(file = ? AND (page = ? OR (page IS NULL AND span_id IS NULL)))")
+            parameters.extend((file, page))
+        elif file is not None:
+            clauses.append("(file = ? AND page IS NULL AND span_id IS NULL)")
+            parameters.append(file)
+        elif page is not None:
+            clauses.append("page = ?")
+            parameters.append(page)
+        if not clauses:
+            return False
+        query = f"SELECT 1 FROM quarantine WHERE ({' OR '.join(clauses)})"
+        if paper_id is not None:
+            query += " AND paper_id = ?"
+            parameters.append(paper_id)
+        query += " LIMIT 1"
+        row = self.db.connect().execute(query, tuple(parameters)).fetchone()
+        return row is not None
+
+    # Events ---------------------------------------------------------------
+
+    def insert_event(self, run_id: str, kind: str, record: dict[str, Any]) -> None:
+        """Append one ordered event to the run log."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            seq = 1 if row is None else int(row["next_seq"])
+            _ = conn.execute(
+                """
+                INSERT INTO events (event_id, run_id, seq, kind, record_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (f"E{seq}", run_id, seq, kind, _dumps(record)),
+            )
+
+    # Policy ---------------------------------------------------------------
+
+    def get_policy_version(self, run_id: str) -> str | None:
+        """Read the policy version recorded for a run."""
+        row = (
+            self.db.connect()
+            .execute("SELECT policy_version FROM runs WHERE run_id = ?", (run_id,))
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return str(row["policy_version"])
+
+
+def _span_from_row(row: sqlite3.Row) -> Span:
+    """Rebuild a span model from its row."""
+    return Span(
+        span_id=str(row["span_id"]),
+        file=str(row["file"]),
+        kind=LocatorKind(str(row["kind"])),
+        page=_optional_int(row["page"]),
+        char_start=_optional_int(row["char_start"]),
+        char_end=_optional_int(row["char_end"]),
+        bbox=_load_bbox(row["bbox_json"]),
+        text=str(row["text"]),
+        text_hash=str(row["text_hash"]),
+        section=_optional_str(row["section"]),
+        table_id=_optional_str(row["table_id"]),
+        figure_id=_optional_str(row["figure_id"]),
+        sheet=_optional_str(row["sheet"]),
+        row=_optional_int(row["row"]),
+        col=_optional_int(row["col"]),
+        line_start=_optional_int(row["line_start"]),
+        line_end=_optional_int(row["line_end"]),
+        visible=bool(row["visible"]),
+        instruction_like=bool(row["instruction_like"]),
+        image_hash=_optional_str(row["image_hash"]),
+        model_version=_optional_str(row["model_version"]),
+    )
+
+
+def _claim_from_row(row: sqlite3.Row) -> Claim:
+    """Rebuild a claim model from its row."""
+    claim_type = _optional_str(row["claim_type"])
+    claim_type_source = _optional_str(row["claim_type_source"])
+    type_dispute_json = _optional_str(row["type_dispute_json"])
+    quantitative_json = _optional_str(row["quantitative_json"])
+    locator_json = _optional_str(row["locator_json"])
+    return Claim(
+        id=str(row["claim_id"]),
+        text=str(row["text"]),
+        claim_type=None if claim_type is None else ClaimType(claim_type),
+        claim_type_source=None if claim_type_source is None else ClaimTypeSource(claim_type_source),
+        type_dispute=None
+        if type_dispute_json is None
+        else TypeDispute.model_validate(_loads_object(type_dispute_json)),
+        is_main=bool(row["is_main"]),
+        is_central=bool(row["is_central"]),
+        status=ClaimStatus(str(row["status"])),
+        quantitative=None
+        if quantitative_json is None
+        else QuantitativeClaim.model_validate(_loads_object(quantitative_json)),
+        locator=None if locator_json is None else locator_from_json(_loads_object(locator_json)),
+        span_id=_optional_str(row["span_id"]),
+    )
+
+
+def _verdict_from_row(row: sqlite3.Row) -> VerdictRecord:
+    """Rebuild a verdict model from its row."""
+    return VerdictRecord(
+        value=VerdictValue(str(row["value"])),
+        reason_code=VerdictReason(str(row["reason_code"])),
+        basis_code=BasisCode(str(row["basis_code"])),
+        basis_refs=[str(item) for item in _loads_list(str(row["basis_refs_json"]))],
+        evidence_confidence=Confidence(str(row["evidence_confidence"])),
+        evidence_confidence_rationale=str(row["evidence_confidence_rationale"]),
+        evidence_refs=[
+            EvidenceRef.model_validate(payload)
+            for payload in _loads_list(str(row["evidence_refs_json"]))
+        ],
+    )

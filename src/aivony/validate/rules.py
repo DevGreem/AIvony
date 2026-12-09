@@ -1,0 +1,1465 @@
+"""Pure validation rules for a dossier record.
+
+Each rule is a function over ``RuleContext`` returning findings. Rules never
+mutate the record and never render prose: the linter validates the canonical
+record, not the Markdown artifact.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Final, Literal, Protocol
+
+from aivony import policy
+from aivony.policy import POLICY_VERSION
+from aivony.render.placeholders import PlaceholderError, compute_derived, expand_text
+from aivony.types import (
+    SCHEMA_VERSION,
+    BasisCode,
+    Claim,
+    ClaimStatus,
+    ClaimType,
+    ClaimTypeSource,
+    Confidence,
+    DataCodeCheck,
+    DerivedValue,
+    DossierRecord,
+    EvidenceRef,
+    EvidenceTier,
+    FigureCaption,
+    GapType,
+    ImageTranscription,
+    Locator,
+    PageQuality,
+    PageSpan,
+    PaperStatus,
+    ReportingGap,
+    SectionSpan,
+    SourceKind,
+    Span,
+    TableCell,
+    ValidationFinding,
+    VerdictReason,
+    VerdictRecord,
+    VerdictValue,
+    locator_stable_str,
+)
+
+_PLACEHOLDER_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"\{\{\s*(?P<kind>span|derived)\s*:\s*(?P<id>[A-Za-z0-9_.-]+)\s*\}\}"
+)
+_NUMERIC_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![\w.])[-+]?\d[\d,]*(?:\.\d+)?%?(?!\w|\.\d)"
+)
+_TIER_ORDER: Final[tuple[EvidenceTier, ...]] = (
+    EvidenceTier.INDEPENDENT_DATA,
+    EvidenceTier.AUTHOR_DATA,
+    EvidenceTier.PROCESSED_DATA,
+    EvidenceTier.PAPER_TABLE,
+    EvidenceTier.TRANSCRIPTION,
+    EvidenceTier.NONE,
+)
+_CONFIDENCE_ORDER: Final[dict[Confidence, int]] = {
+    Confidence.LOW: 0,
+    Confidence.MEDIUM: 1,
+    Confidence.HIGH: 2,
+}
+_WEAK_CONTRADICTION_TIERS: Final[frozenset[EvidenceTier]] = frozenset(
+    {
+        EvidenceTier.PAPER_TABLE,
+        EvidenceTier.TRANSCRIPTION,
+        EvidenceTier.NONE,
+    }
+)
+
+
+class SpanResolver(Protocol):
+    """Narrow store surface the linter needs; the repository satisfies it."""
+
+    def get_span(self, span_id: str) -> Span | None:
+        """Return the stored span with ``span_id`` or ``None``."""
+        ...
+
+    def get_derived_value(self, derived_id: str) -> DerivedValue | None:
+        """Return the stored derived value with ``derived_id`` or ``None``."""
+        ...
+
+    def is_quarantined(
+        self,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+    ) -> bool:
+        """Whether a span, file, or file page sits in the quarantine manifest."""
+        ...
+
+    def get_policy_version(self, run_id: str) -> str | None:
+        """Return the policy version recorded for the run, if any."""
+        ...
+
+    def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
+        """Return the stored parse quality for one paper."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RuleContext:
+    """Everything a rule needs: the record under test and its resolver."""
+
+    record: DossierRecord
+    resolver: SpanResolver
+    run_id: str
+
+
+type RuleFunction = Callable[[RuleContext], list[ValidationFinding]]
+
+
+@dataclass(frozen=True, slots=True)
+class _ProseField:
+    """A model-authored prose field scanned for placeholders and literals."""
+
+    label: str
+    text: str
+    claim_id: str | None = None
+
+
+def check_schema(context: RuleContext) -> list[ValidationFinding]:
+    """Validate versions, identifiers, status consistency, and cardinality."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    if record.schema_version != SCHEMA_VERSION:
+        findings.append(
+            _finding(
+                "schema",
+                f"schema_version {record.schema_version!r} does not match {SCHEMA_VERSION!r}",
+                context,
+            )
+        )
+    if not record.paper_id.strip():
+        findings.append(_finding("schema", "paper_id is empty", context))
+    if not record.policy_version.strip():
+        findings.append(_finding("schema", "policy_version is empty", context))
+    if str(record.status) not in {status.value for status in PaperStatus}:
+        findings.append(_finding("schema", f"unknown paper status {record.status!r}", context))
+
+    if _is_system_record(record):
+        if not _text(record.failure_reason):
+            findings.append(
+                _finding("schema", "a failed system record needs failure_reason", context)
+            )
+    elif record.failure_reason is not None:
+        findings.append(_finding("schema", "an ok record must not carry failure_reason", context))
+
+    claim_ids = [claim.id for claim in record.main_claims]
+    if any(not claim_id.strip() for claim_id in claim_ids):
+        findings.append(_finding("schema", "claim ids must not be empty", context))
+    for duplicate in _duplicates(claim_ids):
+        findings.append(_finding("schema", f"duplicate claim id {duplicate}", context))
+
+    verdict_ids = [entry.claim_id for entry in record.evidence_check]
+    for duplicate in _duplicates(verdict_ids):
+        findings.append(_finding("schema", f"duplicate verdict for claim {duplicate}", context))
+
+    centrals = [claim for claim in record.main_claims if claim.is_central]
+    if len(centrals) > 1:
+        findings.append(_finding("schema", "at most one claim can be central", context))
+    for claim in centrals:
+        if not claim.is_main:
+            findings.append(
+                _finding(
+                    "schema",
+                    "a central claim must also be a main claim",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+    return findings
+
+
+def check_required_sections(context: RuleContext) -> list[ValidationFinding]:
+    """Ensure every required section has content, or is empty for a failure."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    if _is_system_record(record):
+        if not _text(record.failure_reason):
+            findings.append(
+                _finding(
+                    "required_sections",
+                    "a failed system record needs failure_reason",
+                    context,
+                )
+            )
+        empty_checks: tuple[tuple[str, bool], ...] = (
+            ("summary", bool(record.summary.strip())),
+            ("main claims", bool(record.main_claims)),
+            ("evidence check", bool(record.evidence_check)),
+            ("reporting gaps", bool(record.reporting_gaps)),
+            ("questions", bool(record.questions)),
+            ("recommendation", record.recommendation is not None),
+        )
+        for section, has_content in empty_checks:
+            if has_content:
+                findings.append(
+                    _finding(
+                        "required_sections",
+                        f"a failed system record must leave {section} empty",
+                        context,
+                    )
+                )
+        section = record.data_code_check
+        if section != DataCodeCheck():
+            findings.append(
+                _finding(
+                    "required_sections",
+                    "a failed system record must leave the data and code section empty",
+                    context,
+                )
+            )
+        return findings
+
+    if not record.summary.strip():
+        findings.append(_finding("required_sections", "summary is missing", context))
+    if not record.main_claims:
+        findings.append(_finding("required_sections", "main claims are missing", context))
+    if not record.evidence_check:
+        findings.append(_finding("required_sections", "evidence check is missing", context))
+    if record.recommendation is None:
+        findings.append(_finding("required_sections", "recommendation is missing", context))
+    elif not record.recommendation.rationale.strip():
+        findings.append(_finding("required_sections", "recommendation rationale is empty", context))
+    if record.data_code_check == DataCodeCheck():
+        findings.append(
+            _finding("required_sections", "data and code check section is missing", context)
+        )
+    return findings
+
+
+def check_summary_word_count(context: RuleContext) -> list[ValidationFinding]:
+    """Reject a summary longer than 150 words after placeholder expansion."""
+    expanded = _expanded_or_raw(context.record.summary, context)
+    words = len(expanded.split())
+    if words > 150:
+        return [
+            _finding(
+                "summary_word_count",
+                f"summary has {words} words after expansion; the limit is 150",
+                context,
+            )
+        ]
+    return []
+
+
+def check_locator_resolution(context: RuleContext) -> list[ValidationFinding]:
+    """Resolve every claim and evidence citation to a visible stored span."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    for claim in record.main_claims:
+        findings.extend(_check_claim_locator(claim, context))
+        findings.extend(_check_claim_text(claim, context))
+        quantitative = claim.quantitative
+        if quantitative is not None:
+            span = context.resolver.get_span(quantitative.source_span)
+            if span is None:
+                findings.append(
+                    _finding(
+                        "locator_resolution",
+                        f"quantitative source span {quantitative.source_span} does not resolve",
+                        context,
+                        claim_id=claim.id,
+                        span_id=quantitative.source_span,
+                    )
+                )
+    for entry in record.evidence_check:
+        for reference in entry.verdict.evidence_refs:
+            findings.extend(
+                _check_span_reference(
+                    reference.span_id,
+                    reference.locator,
+                    f"evidence for claim {entry.claim_id}",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+            findings.extend(_check_evidence_text(reference, entry.claim_id, context))
+    for check in record.data_code_check.checks:
+        if check.evidence_ref is not None:
+            findings.extend(
+                _check_span_reference(
+                    check.evidence_ref.span_id,
+                    check.evidence_ref.locator,
+                    f"check {check.check_id}",
+                    context,
+                    claim_id=check.claim_id,
+                )
+            )
+            findings.extend(_check_evidence_text(check.evidence_ref, check.claim_id, context))
+    return findings
+
+
+def check_placeholder_resolution(context: RuleContext) -> list[ValidationFinding]:
+    """Expand every placeholder and verify derived arithmetic against the record."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    for field in _prose_fields(record):
+        try:
+            expand_text(field.text, record, context.resolver)
+        except PlaceholderError as error:
+            unknown = ", ".join(error.unknown_ids)
+            findings.append(
+                _finding(
+                    "placeholder_resolution",
+                    f"{field.label} references unknown ids: {unknown}",
+                    context,
+                    claim_id=field.claim_id,
+                )
+            )
+        except ValueError as error:
+            findings.append(
+                _finding(
+                    "placeholder_resolution",
+                    f"{field.label} cannot expand: {error}",
+                    context,
+                    claim_id=field.claim_id,
+                )
+            )
+        findings.extend(_check_derived_mismatches(field, context))
+        for match in _PLACEHOLDER_ID_RE.finditer(field.text):
+            if match.group("kind") != "span":
+                continue
+            span = context.resolver.get_span(match.group("id"))
+            if span is not None and not span.visible:
+                findings.append(
+                    _finding(
+                        "placeholder_resolution",
+                        f"{field.label} quotes a span that is not visible",
+                        context,
+                        claim_id=field.claim_id,
+                        span_id=span.span_id,
+                    )
+                )
+    return findings
+
+
+def check_no_raw_numeric_literals(context: RuleContext) -> list[ValidationFinding]:
+    """Reject reported numbers outside placeholders, except allowed references."""
+    findings: list[ValidationFinding] = []
+    for field in _prose_fields(context.record):
+        without_placeholders = _PLACEHOLDER_ID_RE.sub("", field.text)
+        seen: set[str] = set()
+        for match in _NUMERIC_LITERAL_RE.finditer(without_placeholders):
+            token = match.group(0)
+            if token in seen:
+                continue
+            seen.add(token)
+            if policy.is_allowed_numeric_literal(token):
+                continue
+            findings.append(
+                _finding(
+                    "numeric_literals",
+                    f"{field.label} contains the raw numeric literal {token!r}",
+                    context,
+                    claim_id=field.claim_id,
+                )
+            )
+    return findings
+
+
+def check_verdict_vocabulary(context: RuleContext) -> list[ValidationFinding]:
+    """Enforce the closed verdict, reason, basis, and claim-status vocabularies."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    verdict_values = {value.value for value in VerdictValue}
+    reason_values = {reason.value for reason in VerdictReason}
+    basis_values = {basis.value for basis in BasisCode}
+    status_values = {status.value for status in ClaimStatus}
+    claim_ids = {claim.id for claim in record.main_claims}
+
+    for claim in record.main_claims:
+        if str(claim.status) not in status_values:
+            findings.append(
+                _finding(
+                    "verdict_vocabulary",
+                    f"claim status {claim.status!r} is not a claim status",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+    for entry in record.evidence_check:
+        verdict = entry.verdict
+        if str(verdict.value) not in verdict_values:
+            findings.append(
+                _finding(
+                    "verdict_vocabulary",
+                    f"verdict {verdict.value!r} is not one of the three allowed values",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+        if str(verdict.reason_code) not in reason_values:
+            findings.append(
+                _finding(
+                    "verdict_vocabulary",
+                    f"reason code {verdict.reason_code!r} is not in the policy vocabulary",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+        if str(verdict.basis_code) not in basis_values:
+            findings.append(
+                _finding(
+                    "verdict_vocabulary",
+                    f"basis code {verdict.basis_code!r} is not in the policy vocabulary",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+        if entry.claim_id not in claim_ids:
+            findings.append(
+                _finding(
+                    "verdict_vocabulary",
+                    f"verdict references unknown claim {entry.claim_id}",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+    return findings
+
+
+def check_evidence_requirements(context: RuleContext) -> list[ValidationFinding]:
+    """Enforce evidence, conflict, and reason-code requirements per verdict."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    claims = {claim.id: claim for claim in record.main_claims}
+    verdicts = {entry.claim_id: entry.verdict for entry in record.evidence_check}
+
+    for entry in record.evidence_check:
+        claim = claims.get(entry.claim_id)
+        if claim is None:
+            continue
+        verdict = entry.verdict
+        if claim.status is not ClaimStatus.OK:
+            findings.append(
+                _finding(
+                    "evidence_requirements",
+                    f"claim has status {claim.status.value} and must not carry a verdict",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+            continue
+        if verdict.value is VerdictValue.VERIFIED:
+            if not verdict.evidence_refs:
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        "Verified requires at least one evidence reference",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            if verdict.reason_code is not VerdictReason.EVIDENCE_SUPPORTS:
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        f"Verified is incompatible with reason {verdict.reason_code.value}",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+        elif verdict.value is VerdictValue.CONTRADICTED:
+            if not verdict.evidence_refs:
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        "Contradicted requires at least one evidence reference",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            elif not any(ref.matches_claim is False for ref in verdict.evidence_refs):
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        "Contradicted requires an evidence reference with matches_claim=False",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            if verdict.reason_code in {
+                VerdictReason.EVIDENCE_SUPPORTS,
+                VerdictReason.NO_EVIDENCE,
+            }:
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        f"Contradicted is incompatible with reason {verdict.reason_code.value}",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            conflict_refs = [
+                reference for reference in verdict.evidence_refs if reference.matches_claim is False
+            ]
+            if conflict_refs and all(
+                reference.tier in _WEAK_CONTRADICTION_TIERS for reference in conflict_refs
+            ):
+                tiers = ", ".join(sorted({reference.tier.value for reference in conflict_refs}))
+                findings.append(
+                    _finding(
+                        "contradicted_weak_tier",
+                        (
+                            f"Contradicted has only weak conflict tiers ({tiers}); "
+                            "this is a data-integrity finding, not a scientific contradiction"
+                        ),
+                        context,
+                        claim_id=claim.id,
+                        span_id=conflict_refs[0].span_id,
+                    )
+                )
+        elif verdict.value is VerdictValue.CANNOT_ASSESS:
+            if verdict.reason_code is VerdictReason.EVIDENCE_SUPPORTS:
+                findings.append(
+                    _finding(
+                        "evidence_requirements",
+                        "Cannot be assessed cannot use reason evidence_supports",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            conflict_span_ids = {
+                reference.span_id
+                for reference in verdict.evidence_refs
+                if reference.matches_claim is False
+            }
+            if conflict_span_ids:
+                if verdict.reason_code is not VerdictReason.EVIDENCE_CONFLICTS:
+                    findings.append(
+                        _finding(
+                            "evidence_requirements",
+                            (
+                                "Cannot be assessed with conflict references requires reason "
+                                f"{VerdictReason.EVIDENCE_CONFLICTS.value}"
+                            ),
+                            context,
+                            claim_id=claim.id,
+                        )
+                    )
+                if not _has_data_integrity_gap(record.reporting_gaps, conflict_span_ids):
+                    findings.append(
+                        _finding(
+                            "data_integrity_gap_missing",
+                            (
+                                "Cannot be assessed with conflict references requires a "
+                                "documented_problem reporting gap with basis_refs covering "
+                                + ", ".join(sorted(conflict_span_ids))
+                            ),
+                            context,
+                            claim_id=claim.id,
+                        )
+                    )
+
+    for claim in record.main_claims:
+        if claim.is_main and claim.status is ClaimStatus.OK and claim.id not in verdicts:
+            findings.append(
+                _finding(
+                    "evidence_requirements",
+                    "main claim has no verdict",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+    return findings
+
+
+def check_matrix(context: RuleContext) -> list[ValidationFinding]:
+    """Require the policy matrix row for every Verified verdict."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    claims = {claim.id: claim for claim in record.main_claims}
+    for entry in record.evidence_check:
+        verdict = entry.verdict
+        if verdict.value is not VerdictValue.VERIFIED:
+            continue
+        claim = claims.get(entry.claim_id)
+        if claim is None or claim.claim_type is None or not verdict.evidence_refs:
+            continue
+        tier = _strongest_tier(verdict.evidence_refs)
+        if tier is None:
+            continue
+        if claim.claim_type is ClaimType.NOVELTY:
+            findings.append(
+                _finding(
+                    "matrix",
+                    "a novelty claim cannot be Verified",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+            continue
+        if not policy.verified_allowed(claim.claim_type, tier, verdict.basis_code):
+            findings.append(
+                _finding(
+                    "matrix",
+                    (
+                        f"Verified claim {claim.id} ({claim.claim_type.value}) has no matrix row "
+                        f"for tier {tier.value} and basis {verdict.basis_code.value}"
+                    ),
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if all(
+            reference.source_kind is SourceKind.VISION_TRANSCRIPTION
+            for reference in verdict.evidence_refs
+        ):
+            findings.append(
+                _finding(
+                    "matrix",
+                    "vision_transcription_only: a vision transcription cannot be the sole support",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if verdict.reason_code is VerdictReason.VISION_TRANSCRIPTION_ONLY:
+            findings.append(
+                _finding(
+                    "matrix",
+                    "vision_transcription_only cannot support a Verified verdict",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+    return findings
+
+
+def check_type_disputes(context: RuleContext) -> list[ValidationFinding]:
+    """Require a structured dispute for a reviewer-changed claim type."""
+    findings: list[ValidationFinding] = []
+    for claim in context.record.main_claims:
+        if claim.status is not ClaimStatus.OK:
+            # A claim-scoped failure has no reliable type to validate.
+            continue
+        if claim.claim_type is None:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "claim has no claim type",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if claim.claim_type_source is None:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "claim has no claim_type_source",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        dispute = claim.type_dispute
+        if dispute is None:
+            if claim.claim_type_source is ClaimTypeSource.REVIEWER_DISPUTE:
+                findings.append(
+                    _finding(
+                        "type_disputes",
+                        "a reviewer-disputed type requires a structured TypeDispute",
+                        context,
+                        claim_id=claim.id,
+                    )
+                )
+            continue
+        if dispute.claim_id != claim.id:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "TypeDispute.claim_id does not match the claim",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if dispute.proposed_type != claim.claim_type:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "TypeDispute.proposed_type does not match the final claim type",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if dispute.original_type == dispute.proposed_type:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "TypeDispute must record an actual type change",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if not dispute.reason.strip():
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "TypeDispute.reason is empty",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+        if dispute.rerun_result is not None and dispute.rerun_result != claim.claim_type:
+            findings.append(
+                _finding(
+                    "type_disputes",
+                    "TypeDispute.rerun_result does not match the final claim type",
+                    context,
+                    claim_id=claim.id,
+                )
+            )
+    return findings
+
+
+def check_confidence(context: RuleContext) -> list[ValidationFinding]:
+    """Enforce the recommendation and per-claim evidence confidence rubrics."""
+    record = context.record
+    if _is_system_record(record):
+        return []
+    findings: list[ValidationFinding] = []
+    verdicts = {entry.claim_id: entry.verdict for entry in record.evidence_check}
+    for entry in record.evidence_check:
+        verdict = entry.verdict
+        expected = _expected_evidence_confidence(verdict)
+        if verdict.evidence_confidence is not expected:
+            findings.append(
+                _finding(
+                    "confidence",
+                    (
+                        f"evidence_confidence {verdict.evidence_confidence.value} does not match "
+                        f"the tier mapping ({expected.value})"
+                    ),
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+        if not verdict.evidence_confidence_rationale.strip():
+            findings.append(
+                _finding(
+                    "confidence",
+                    "evidence_confidence_rationale is empty",
+                    context,
+                    claim_id=entry.claim_id,
+                )
+            )
+
+    recommendation = record.recommendation
+    if recommendation is not None:
+        expected_recommendation = policy.recommendation_confidence(
+            record.main_claims,
+            verdicts,
+            record.parse_quality,
+        )
+        if recommendation.confidence is not expected_recommendation:
+            findings.append(
+                _finding(
+                    "confidence",
+                    (
+                        f"recommendation confidence {recommendation.confidence.value} does not "
+                        f"match the rubric ({expected_recommendation.value})"
+                    ),
+                    context,
+                )
+            )
+    return findings
+
+
+def check_recommendation(context: RuleContext) -> list[ValidationFinding]:
+    """Compare the recorded recommendation with the deterministic function."""
+    record = context.record
+    if _is_system_record(record):
+        if record.recommendation is not None:
+            return [
+                _finding(
+                    "recommendation",
+                    "a failed system record must not carry a recommendation",
+                    context,
+                )
+            ]
+        return []
+    verdicts = {entry.claim_id: entry.verdict for entry in record.evidence_check}
+    expected = policy.recommendation_for(
+        record.main_claims,
+        verdicts,
+        [],
+        record.reporting_gaps,
+    )
+    if expected is None:
+        if record.recommendation is not None:
+            return [
+                _finding(
+                    "recommendation",
+                    "no main claims were extracted; the paper must be a failed system record",
+                    context,
+                )
+            ]
+        return []
+    recommendation = record.recommendation
+    if recommendation is None:
+        return [
+            _finding(
+                "recommendation",
+                f"recommendation is missing; the policy requires {expected.value}",
+                context,
+            )
+        ]
+    if recommendation.decision is not expected:
+        return [
+            _finding(
+                "recommendation",
+                (
+                    f"recommendation {recommendation.decision.value} does not match "
+                    f"the policy decision {expected.value}"
+                ),
+                context,
+            )
+        ]
+    return []
+
+
+def check_basis_refs(context: RuleContext) -> list[ValidationFinding]:
+    """Resolve basis references and enforce gap and question inference rules."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    for entry in record.evidence_check:
+        for reference in entry.verdict.basis_refs:
+            if not _ref_resolves(reference, record, context):
+                findings.append(
+                    _finding(
+                        "basis_refs",
+                        f"verdict basis reference {reference!r} does not resolve",
+                        context,
+                        claim_id=entry.claim_id,
+                    )
+                )
+    for gap in record.reporting_gaps:
+        if gap.gap_type is GapType.DOCUMENTED_PROBLEM and gap.inference:
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    f"documented problem {gap.id} cannot be marked as inference",
+                    context,
+                )
+            )
+        if not gap.inference and not gap.basis_refs:
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    f"reporting gap {gap.id} needs a basis reference or an inference reason",
+                    context,
+                )
+            )
+        if gap.inference and not _text(gap.inference_reason):
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    f"inference gap {gap.id} needs an inference_reason",
+                    context,
+                )
+            )
+        for reference in gap.basis_refs:
+            if not _ref_resolves(reference, record, context):
+                findings.append(
+                    _finding(
+                        "basis_refs",
+                        f"gap basis reference {reference!r} does not resolve",
+                        context,
+                    )
+                )
+    for question in record.questions:
+        if not question.inference and not question.basis_refs:
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    "question needs a basis reference or an inference reason",
+                    context,
+                )
+            )
+        if question.inference and not _text(question.inference_reason):
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    "inference question needs an inference_reason",
+                    context,
+                )
+            )
+        for reference in question.basis_refs:
+            if not _ref_resolves(reference, record, context):
+                findings.append(
+                    _finding(
+                        "basis_refs",
+                        f"question basis reference {reference!r} does not resolve",
+                        context,
+                    )
+                )
+    recommendation = record.recommendation
+    if not _is_system_record(record) and recommendation is not None:
+        if not recommendation.basis_refs:
+            findings.append(
+                _finding(
+                    "basis_refs",
+                    "recommendation needs at least one basis reference",
+                    context,
+                )
+            )
+        for reference in recommendation.basis_refs:
+            if not _ref_resolves(reference, record, context):
+                findings.append(
+                    _finding(
+                        "basis_refs",
+                        f"recommendation basis reference {reference!r} does not resolve",
+                        context,
+                    )
+                )
+    return findings
+
+
+def check_quarantine(context: RuleContext) -> list[ValidationFinding]:
+    """Reject any citation, claim, evidence, or placeholder touching quarantine."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    for claim in record.main_claims:
+        if _is_quarantined(claim.span_id, claim.locator, context):
+            findings.append(
+                _finding(
+                    "quarantine",
+                    "claim resolves to a quarantined span, file, or page",
+                    context,
+                    claim_id=claim.id,
+                    span_id=claim.span_id,
+                )
+            )
+    for entry in record.evidence_check:
+        for reference in entry.verdict.evidence_refs:
+            if _is_quarantined(reference.span_id, reference.locator, context):
+                findings.append(
+                    _finding(
+                        "quarantine",
+                        "evidence reference resolves to quarantine",
+                        context,
+                        claim_id=entry.claim_id,
+                        span_id=reference.span_id,
+                    )
+                )
+    for check in record.data_code_check.checks:
+        if check.evidence_ref is not None and _is_quarantined(
+            check.evidence_ref.span_id,
+            check.evidence_ref.locator,
+            context,
+        ):
+            findings.append(
+                _finding(
+                    "quarantine",
+                    f"check {check.check_id} references quarantine",
+                    context,
+                    claim_id=check.claim_id,
+                    span_id=check.evidence_ref.span_id,
+                )
+            )
+    for field in _prose_fields(record):
+        for match in _PLACEHOLDER_ID_RE.finditer(field.text):
+            if match.group("kind") != "span":
+                continue
+            span_id = match.group("id")
+            if context.resolver.is_quarantined(span_id=span_id):
+                findings.append(
+                    _finding(
+                        "quarantine",
+                        f"{field.label} quotes a quarantined span",
+                        context,
+                        claim_id=field.claim_id,
+                        span_id=span_id,
+                    )
+                )
+    return findings
+
+
+def check_policy_version(context: RuleContext) -> list[ValidationFinding]:
+    """Reject policy-version drift between the record, policy, and run."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    if record.policy_version != POLICY_VERSION:
+        findings.append(
+            _finding(
+                "policy_version",
+                (
+                    f"record policy_version {record.policy_version!r} does not match "
+                    f"the running policy {POLICY_VERSION!r}"
+                ),
+                context,
+            )
+        )
+    stored = context.resolver.get_policy_version(context.run_id)
+    if stored is None:
+        findings.append(
+            _finding(
+                "policy_version",
+                f"run {context.run_id} has no recorded policy version",
+                context,
+            )
+        )
+    elif stored != POLICY_VERSION:
+        findings.append(
+            _finding(
+                "policy_version",
+                f"run policy_version {stored!r} does not match {POLICY_VERSION!r}",
+                context,
+            )
+        )
+    return findings
+
+
+def check_parse_quality(context: RuleContext) -> list[ValidationFinding]:
+    """Check parse-quality pages are well formed and match the stored run data."""
+    record = context.record
+    findings: list[ValidationFinding] = []
+    pages = [page.page for page in record.parse_quality]
+    for duplicate in _duplicates([str(page) for page in pages]):
+        findings.append(
+            _finding(
+                "parse_quality",
+                f"duplicate parse-quality page {duplicate}",
+                context,
+            )
+        )
+    for page in record.parse_quality:
+        if page.page < 1:
+            findings.append(
+                _finding(
+                    "parse_quality",
+                    f"parse-quality page {page.page} must be 1-based",
+                    context,
+                )
+            )
+        if page.skipped_reason is not None and not page.skipped_reason.strip():
+            findings.append(
+                _finding(
+                    "parse_quality",
+                    f"page {page.page} has an empty skipped_reason",
+                    context,
+                )
+            )
+    stored = context.resolver.get_parse_quality(context.run_id, record.paper_id)
+    if stored and record.parse_quality != stored:
+        findings.append(
+            _finding(
+                "parse_quality",
+                "record parse_quality does not match the stored parse quality",
+                context,
+            )
+        )
+    return findings
+
+
+def _check_claim_locator(claim: Claim, context: RuleContext) -> list[ValidationFinding]:
+    """Resolve one claim's source span and compare its locator."""
+    if claim.span_id is None:
+        if claim.locator is None:
+            return [
+                _finding(
+                    "locator_resolution",
+                    "claim has no source span or locator",
+                    context,
+                    claim_id=claim.id,
+                )
+            ]
+        return [
+            _finding(
+                "locator_resolution",
+                "claim has a locator but no span_id, so it cannot be resolved",
+                context,
+                claim_id=claim.id,
+            )
+        ]
+    return _check_span_reference(
+        claim.span_id,
+        claim.locator,
+        f"claim {claim.id}",
+        context,
+        claim_id=claim.id,
+    )
+
+
+def _check_claim_text(claim: Claim, context: RuleContext) -> list[ValidationFinding]:
+    """Require the claim text to be contained in its stored span."""
+    if claim.span_id is None:
+        return []
+    span = context.resolver.get_span(claim.span_id)
+    if span is None or _text_supported(claim.text, span.text):
+        return []
+    return [
+        _finding(
+            "claim_text_mismatch",
+            f"claim {claim.id} text is not contained in span {span.span_id}",
+            context,
+            claim_id=claim.id,
+            span_id=span.span_id,
+        )
+    ]
+
+
+def _check_evidence_text(
+    reference: EvidenceRef,
+    claim_id: str | None,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Require evidence text to be a quote or prefix of its stored span."""
+    span = context.resolver.get_span(reference.span_id)
+    if span is None or _text_supported(reference.text, span.text):
+        return []
+    return [
+        _finding(
+            "evidence_text_mismatch",
+            f"evidence text is not contained in span {span.span_id}",
+            context,
+            claim_id=claim_id,
+            span_id=span.span_id,
+        )
+    ]
+
+
+def _text_supported(text: str, source: str) -> bool:
+    """Whether ``text`` is a normalized quote, prefix, or truncation of ``source``."""
+    candidate = " ".join(text.split())
+    if not candidate:
+        return False
+    normalized_source = " ".join(source.split())
+    if candidate in normalized_source:
+        return True
+    if candidate.endswith("…"):
+        prefix = candidate[: -len("…")].rstrip()
+        return bool(prefix) and prefix in normalized_source
+    if candidate.endswith("..."):
+        prefix = candidate[: -len("...")].rstrip()
+        return bool(prefix) and prefix in normalized_source
+    return False
+
+
+def _check_span_reference(
+    span_id: str,
+    locator: Locator | None,
+    label: str,
+    context: RuleContext,
+    *,
+    claim_id: str | None = None,
+) -> list[ValidationFinding]:
+    """Resolve a span, verify visibility and text hash, and compare locators."""
+    span = context.resolver.get_span(span_id)
+    if span is None:
+        return [
+            _finding(
+                "locator_resolution",
+                f"{label} references unknown span {span_id}",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        ]
+    findings: list[ValidationFinding] = []
+    if not span.visible:
+        findings.append(
+            _finding(
+                "locator_resolution",
+                f"{label} references a span that is not visible",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        )
+    expected_hash = _sha256(span.text)
+    if span.text_hash != expected_hash:
+        findings.append(
+            _finding(
+                "locator_resolution",
+                f"{label} span {span_id} text_hash does not match its text",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        )
+    if locator is None:
+        return findings
+    try:
+        stored_locator = span.to_locator()
+    except ValueError as error:
+        findings.append(
+            _finding(
+                "locator_resolution",
+                f"{label} span {span_id} cannot build a locator: {error}",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        )
+        return findings
+    stable_match = locator_stable_str(locator) == locator_stable_str(stored_locator)
+    if stable_match and locator.text_hash is not None and locator.text_hash != span.text_hash:
+        findings.append(
+            _finding(
+                "locator_resolution",
+                f"{label} locator text_hash does not match span {span_id}",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        )
+    if not _locator_compatible(locator, stored_locator):
+        findings.append(
+            _finding(
+                "locator_resolution",
+                f"{label} locator does not match the stored span {span_id}",
+                context,
+                claim_id=claim_id,
+                span_id=span_id,
+            )
+        )
+    return findings
+
+
+def _locator_compatible(reference: Locator, stored: Locator) -> bool:
+    """Whether a citation locator points at or inside the stored span locator."""
+    if locator_stable_str(reference) == locator_stable_str(stored):
+        return True
+    if isinstance(reference, PageSpan) and isinstance(stored, PageSpan):
+        return (
+            reference.file == stored.file
+            and reference.page == stored.page
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    if isinstance(reference, SectionSpan) and isinstance(stored, SectionSpan):
+        return (
+            reference.file == stored.file
+            and reference.section == stored.section
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    if isinstance(reference, FigureCaption) and isinstance(stored, FigureCaption):
+        return (
+            reference.file == stored.file
+            and reference.page == stored.page
+            and reference.figure_id == stored.figure_id
+            and stored.char_start <= reference.char_start
+            and reference.char_end <= stored.char_end
+        )
+    return False
+
+
+def _check_derived_mismatches(
+    field: _ProseField,
+    context: RuleContext,
+) -> list[ValidationFinding]:
+    """Recompute derived placeholders and compare to the recorded output."""
+    findings: list[ValidationFinding] = []
+    seen: set[str] = set()
+    for match in _PLACEHOLDER_ID_RE.finditer(field.text):
+        if match.group("kind") != "derived":
+            continue
+        identifier = match.group("id")
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        value = context.resolver.get_derived_value(identifier)
+        if value is None or value.computed_output is None:
+            continue
+        try:
+            recomputed = compute_derived(value, context.resolver)
+        except PlaceholderError as error:
+            unknown = ", ".join(error.unknown_ids)
+            findings.append(
+                _finding(
+                    "placeholder_resolution",
+                    f"{field.label} derived {identifier} has unknown inputs: {unknown}",
+                    context,
+                    claim_id=field.claim_id,
+                )
+            )
+        except ValueError as error:
+            findings.append(
+                _finding(
+                    "placeholder_resolution",
+                    f"{field.label} derived {identifier} cannot be recomputed: {error}",
+                    context,
+                    claim_id=field.claim_id,
+                )
+            )
+        else:
+            if recomputed != value.computed_output:
+                findings.append(
+                    _finding(
+                        "placeholder_resolution",
+                        (
+                            f"{field.label} derived {identifier} recomputes to {recomputed}, "
+                            f"not {value.computed_output}"
+                        ),
+                        context,
+                        claim_id=field.claim_id,
+                    )
+                )
+    return findings
+
+
+def _has_data_integrity_gap(
+    gaps: list[ReportingGap],
+    conflict_span_ids: set[str],
+) -> bool:
+    """Whether a documented, non-inference gap covers every conflict span."""
+    for gap in gaps:
+        if gap.gap_type is not GapType.DOCUMENTED_PROBLEM or gap.inference:
+            continue
+        if conflict_span_ids.issubset(set(gap.basis_refs)):
+            return True
+    return False
+
+
+def _ref_resolves(reference: str, record: DossierRecord, context: RuleContext) -> bool:
+    """Whether a basis reference names a claim, gap, span, or derived value."""
+    if any(claim.id == reference for claim in record.main_claims):
+        return True
+    if any(gap.id == reference for gap in record.reporting_gaps):
+        return True
+    if context.resolver.get_span(reference) is not None:
+        return True
+    return context.resolver.get_derived_value(reference) is not None
+
+
+def _is_quarantined(
+    span_id: str | None,
+    locator: Locator | None,
+    context: RuleContext,
+) -> bool:
+    """Whether a span, its file, or its page intersects the quarantine manifest."""
+    resolver = context.resolver
+    if span_id is not None and resolver.is_quarantined(span_id=span_id):
+        return True
+    if locator is None:
+        return False
+    if resolver.is_quarantined(file=locator.file):
+        return True
+    page: int | None = None
+    page_locator = isinstance(
+        locator,
+        PageSpan | SectionSpan | TableCell | FigureCaption | ImageTranscription,
+    )
+    if page_locator:
+        page = locator.page
+    return bool(page is not None and resolver.is_quarantined(file=locator.file, page=page))
+
+
+def _expected_evidence_confidence(verdict: VerdictRecord) -> Confidence:
+    """Return the lowest confidence implied by the verdict's evidence tiers."""
+    if not verdict.evidence_refs:
+        return policy.evidence_confidence(EvidenceTier.NONE)
+    levels = [policy.evidence_confidence(reference.tier) for reference in verdict.evidence_refs]
+    return min(levels, key=lambda level: _CONFIDENCE_ORDER[level])
+
+
+def _strongest_tier(references: list[EvidenceRef]) -> EvidenceTier | None:
+    """Return the strongest evidence tier cited by a verdict."""
+    for tier in _TIER_ORDER:
+        if any(reference.tier is tier for reference in references):
+            return tier
+    return None
+
+
+def _prose_fields(record: DossierRecord) -> list[_ProseField]:
+    """Model-authored prose fields the linter scans."""
+    fields: list[_ProseField] = [_ProseField("summary", record.summary)]
+    for entry in record.evidence_check:
+        fields.append(
+            _ProseField(
+                "evidence_confidence_rationale",
+                entry.verdict.evidence_confidence_rationale,
+                entry.claim_id,
+            )
+        )
+    for gap in record.reporting_gaps:
+        fields.append(_ProseField(f"reporting gap {gap.id}", gap.text))
+    for index, question in enumerate(record.questions, start=1):
+        fields.append(_ProseField(f"question {index}", question.text))
+    if record.recommendation is not None:
+        fields.append(_ProseField("recommendation rationale", record.recommendation.rationale))
+    return fields
+
+
+def _expanded_or_raw(text: str, context: RuleContext) -> str:
+    """Expand placeholders for counting, falling back to raw text on errors."""
+    try:
+        return expand_text(text, context.record, context.resolver).text
+    except PlaceholderError:
+        return text
+
+
+def _sha256(text: str) -> str:
+    """Hash stored span text exactly as the parser does."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _duplicates(values: list[str]) -> list[str]:
+    """Return repeated values once, preserving first-seen order."""
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for value in values:
+        if value in seen and value not in duplicates:
+            duplicates.append(value)
+        seen.add(value)
+    return duplicates
+
+
+def _text(value: str | None) -> bool:
+    """Whether an optional string has non-whitespace content."""
+    return value is not None and bool(value.strip())
+
+
+def _is_system_record(record: DossierRecord) -> bool:
+    """Whether the record is a failed or too-long system record."""
+    return record.status is not PaperStatus.OK
+
+
+def _finding(
+    rule: str,
+    message: str,
+    context: RuleContext,
+    *,
+    severity: Literal["error", "warning"] = "error",
+    claim_id: str | None = None,
+    span_id: str | None = None,
+) -> ValidationFinding:
+    """Build a finding tied to the record under test."""
+    return ValidationFinding(
+        rule=rule,
+        message=message,
+        severity=severity,
+        paper_id=context.record.paper_id,
+        claim_id=claim_id,
+        span_id=span_id,
+    )
+
+
+ALL_RULES: tuple[RuleFunction, ...] = (
+    check_schema,
+    check_required_sections,
+    check_summary_word_count,
+    check_locator_resolution,
+    check_placeholder_resolution,
+    check_no_raw_numeric_literals,
+    check_verdict_vocabulary,
+    check_evidence_requirements,
+    check_matrix,
+    check_type_disputes,
+    check_confidence,
+    check_recommendation,
+    check_basis_refs,
+    check_quarantine,
+    check_policy_version,
+    check_parse_quality,
+)

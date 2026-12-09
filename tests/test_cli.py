@@ -1,0 +1,396 @@
+"""CLI commands, JSON stdout cleanliness, and exit codes."""
+
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+import aivony.cli.main as main_module
+from aivony.cli.main import app
+from aivony.llm import LLMClient, LLMError
+from aivony.service import ReviewService
+from aivony.types import AppConfig, LLMRequest, LLMResponse, Role
+
+_FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_KEY_VAR = "AIVONY_CLI_TEST_KEY"
+
+
+class _FailingLLM:
+    """Delegate to the fixture client but fail the selected papers."""
+
+    def __init__(self, delegate: LLMClient, papers: frozenset[str] = frozenset()) -> None:
+        self._delegate: LLMClient = delegate
+        self._papers: frozenset[str] = papers
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Fail a target paper; an empty target set fails every paper."""
+        if not self._papers or (request.paper_id is not None and request.paper_id in self._papers):
+            raise LLMError("model_unavailable", "simulated provider failure")
+        return self._delegate.complete(role, request)
+
+
+class _InvalidRecommendationLLM:
+    """Delegate to the fixture client but return a wrong recommendation."""
+
+    def __init__(self, delegate: LLMClient, papers: frozenset[str] = frozenset()) -> None:
+        self._delegate: LLMClient = delegate
+        self._papers: frozenset[str] = papers
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Override the reviewer decision for a target paper."""
+        response = self._delegate.complete(role, request)
+        targeted = not self._papers or (
+            request.paper_id is not None and request.paper_id in self._papers
+        )
+        if role is not Role.REVIEWER or not targeted:
+            return response
+        payload: dict[str, Any] | None = copy.deepcopy(response.data)
+        if payload is not None:
+            recommendation = payload.get("recommendation")
+            if isinstance(recommendation, dict):
+                recommendation["decision"] = "Minor revision"
+        return response.model_copy(
+            update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
+        )
+
+
+def _write_config(tmp_path: Path, *, with_provider: bool = False) -> Path:
+    """Write an isolated configuration and return its path."""
+    data_root = (tmp_path / "data").as_posix()
+    out_root = (tmp_path / "out").as_posix()
+    lines = [f'data_root = "{data_root}"', f'out_root = "{out_root}"', ""]
+    if with_provider:
+        lines.extend(
+            [
+                "[[providers]]",
+                'id = "local"',
+                'base_url = "http://127.0.0.1:9/v1"',
+                f'api_key_env = "{_KEY_VAR}"',
+                "supports_json = true",
+                "max_context = 8192",
+                "",
+                "[roles.extractor]",
+                'provider_id = "local"',
+                'model = "test-model"',
+                "",
+                "[roles.classifier]",
+                'provider_id = "local"',
+                'model = "test-model"',
+                "",
+                "[roles.reviewer]",
+                'provider_id = "local"',
+                'model = "test-model"',
+            ]
+        )
+    path = tmp_path / "config.toml"
+    _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _invoke(args: list[str]) -> Any:
+    """Run the CLI with the given arguments."""
+    return CliRunner().invoke(app, args)
+
+
+def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
+    """Inject the fixture client into the real service used by the CLI."""
+    real_service = main_module.ReviewService
+
+    def factory(
+        config: AppConfig,
+        *,
+        mock: bool,
+        allow_in_repo: bool,
+        manifest: str | Path | None,
+        out: str | Path | None,
+        debug: bool,
+    ) -> ReviewService:
+        return real_service(
+            config,
+            mock=mock,
+            allow_in_repo=allow_in_repo,
+            manifest=manifest,
+            out=out,
+            debug=debug,
+            llm=llm,
+        )
+
+    monkeypatch.setattr(main_module, "ReviewService", factory)
+
+
+def test_help_lists_every_command() -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    for command in ("doctor", "plan", "review"):
+        assert command in result.stdout
+
+
+def test_module_invocation_exposes_the_same_commands() -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "aivony", "--help"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    for command in ("doctor", "plan", "review"):
+        assert command in completed.stdout
+
+
+def test_doctor_json_mock_exits_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    responses = tmp_path / "mock.json"
+    _ = responses.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(responses))
+
+    result = _invoke(["doctor", "--mock", "--no-probe", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is True
+    names = {check["name"] for check in payload["checks"]}
+    assert {"python", "imports", "output", "mock_responses"} <= names
+    assert "probe" not in names
+
+
+def test_doctor_missing_key_exits_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path, with_provider=True)))
+    monkeypatch.delenv(_KEY_VAR, raising=False)
+
+    result = _invoke(["doctor", "--no-probe", "--json"])
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is False
+    keys = next(check for check in payload["checks"] if check["name"] == "keys")
+    assert keys["ok"] is False
+    assert _KEY_VAR in keys["detail"]
+
+
+def test_plan_json_reports_inventory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+
+    result = _invoke(["plan", str(_FIXTURE), "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["papers"][0]["paper_id"] == "mini_paper"
+    assert payload["estimated_calls"] == 3
+    assert payload["estimated_cost_usd"] is None
+    assert payload["cost_note"] == "pricing deferred"
+
+
+def test_plan_json_uses_an_explicit_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    paper_dir = tmp_path / "paper"
+    _ = shutil.copytree(_FIXTURE, paper_dir)
+    manifest = paper_dir / "sources.csv"
+    _ = manifest.write_text("file,material_type\npaper.pdf,Article PDF\n", encoding="utf-8")
+
+    result = _invoke(["plan", str(paper_dir), "--manifest", str(manifest), "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["papers"][0]["paper_id"] == "paper"
+
+
+def test_review_json_publishes_dossiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["exit_code"] == 0
+    assert payload["papers"][0]["status"] == "ok"
+    assert Path(payload["papers"][0]["dossier_paths"]["json"]).is_file()
+    assert "reviewing" in result.stderr
+
+
+def test_review_without_out_uses_the_configured_out_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(["review", str(_FIXTURE), "--mock", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is True
+    out_dir = Path(payload["out_dir"])
+    assert out_dir.parent == tmp_path / "out"
+    assert out_dir.name.startswith("mini_paper-")
+    assert Path(payload["papers"][0]["dossier_paths"]["json"]).is_file()
+    assert f"reviewing {_FIXTURE} -> {out_dir}" in result.stderr
+    assert "default output directory" not in result.stderr
+    assert payload["out_dir"] == str(out_dir)
+
+
+def test_review_prints_an_explicit_relative_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    monkeypatch.chdir(tmp_path)
+    _patch_service(monkeypatch, fixture_llm)
+    expected = (tmp_path / "run").resolve()
+
+    result = _invoke(["review", str(_FIXTURE), "--out", "./run", "--mock", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert f"reviewing {_FIXTURE} -> {expected}" in result.stderr
+    assert payload["out_dir"] == str(expected)
+
+
+def test_review_empty_out_falls_back_to_the_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(["review", str(_FIXTURE), "--out", "", "--mock", "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert Path(payload["out_dir"]).parent == tmp_path / "out"
+    assert Path(payload["papers"][0]["dossier_paths"]["json"]).is_file()
+
+
+def test_review_json_reports_a_failed_paper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, _FailingLLM(fixture_llm))
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--json"])
+
+    assert result.exit_code == 3
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 3
+    assert payload["papers"][0]["status"] == "failed"
+    assert payload["errors"] == ["mini_paper: model_unavailable"]
+
+
+def test_review_json_reports_a_validation_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, _InvalidRecommendationLLM(fixture_llm))
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--json"])
+
+    assert result.exit_code == 4
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 4
+    paper = payload["papers"][0]
+    assert paper["validation_status"] == "validation_failed"
+    assert Path(paper["dossier_paths"]["validation"]).is_file()
+
+
+def test_review_debug_writes_log_and_keeps_json_stdout_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--json", "--debug"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["exit_code"] == 0
+    assert f"debug log: {out / 'debug.jsonl'}" in result.stderr
+    assert f"debug json: {out / 'debug.json'}" in result.stderr
+    jsonl_path = out / "debug.jsonl"
+    json_path = out / "debug.json"
+    assert jsonl_path.is_file()
+    assert json_path.is_file()
+    raw = json_path.read_text(encoding="utf-8")
+    snapshot: dict[str, Any] = json.loads(raw)
+    assert snapshot["events"]
+    assert raw == json.dumps(snapshot, indent=4, ensure_ascii=False) + "\n"
+
+
+def test_review_mock_missing_responses_exits_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(tmp_path / "absent.json"))
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--mock", "--json"])
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["exit_code"] == 2
+    assert "mock" in payload["error"]["problem"].lower()
+    assert payload["error"]["fix"]
+
+
+def test_review_json_refuses_a_non_empty_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+    out.mkdir()
+    _ = (out / "existing.txt").write_text("occupied", encoding="utf-8")
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(out), "--json"])
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["exit_code"] == 2
+    assert "--allow-in-repo" in payload["error"]["fix"] or "empty" in payload["error"]["fix"]

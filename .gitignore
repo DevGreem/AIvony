@@ -72,3 +72,24 @@ logs/
 outputs/
 tmp/
 .cache/
+
+# Competition data (never redistributed)
+.ai/data/
+docs/competition/data/
+
+# Run outputs and local state
+out/
+cache/
+.aivony/
+
+# Databases
+*.sqlite
+*.sqlite3
+*.db
+
+# Papers and workbooks (only the synthetic fixture PDF is committed)
+*.pdf
+*.xlsx
+*.xls
+*.rda
+!examples/mini_paper/**/*.pdf

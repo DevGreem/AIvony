@@ -1,0 +1,253 @@
+"""Page and span classification that assembles the visible manifests.
+
+Every parsed page is scanned for prohibited headers. A prohibited page is
+quarantined together with all its spans; a prohibited span is quarantined on
+its own; an ambiguous page or span is held and kept out of the visible
+manifest. The resulting manifest only narrows the file allowlist and the parsed
+span set.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final
+
+from aivony.parse.document import ParsedDocument
+from aivony.parse.pdf import PageText, text_hash
+from aivony.types import ExcludedFile, FileRecord, LocatorKind, QuarantineRecord, Span
+
+from .manifests import (
+    PageManifests,
+    excluded_page,
+    excluded_span,
+    file_quarantine,
+    intersect_visible,
+    page_file_map,
+    page_quarantine,
+    span_header_text,
+    span_quarantine,
+    visible_manifest_hash,
+)
+from .rules import LabelResult, classify_file, classify_header
+
+
+@dataclass(frozen=True)
+class HeldRecord:
+    """A page kept out of the visible manifest pending an explicit release."""
+
+    held_id: str
+    paper_id: str
+    file: str
+    page: int
+    reason: str
+    redacted_header: str
+
+
+# Only spans that can carry a heading are scanned; a table or sheet cell with
+# the word "correction" is a data value, not a correction header.
+_HEADER_BEARING_KINDS: Final[frozenset[LocatorKind]] = frozenset(
+    {LocatorKind.PAGE_SPAN, LocatorKind.SECTION_SPAN}
+)
+
+
+@dataclass(frozen=True)
+class _PageDecision:
+    """A prohibited page and the rule that matched it."""
+
+    file: str
+    page: PageText
+    result: LabelResult
+
+
+@dataclass(frozen=True)
+class _SpanDecision:
+    """A prohibited span and the rule that matched it."""
+
+    span: Span
+    result: LabelResult
+
+
+@dataclass
+class _QuarantineIds:
+    """Deterministic ``Q<n>`` allocator."""
+
+    value: int = 0
+
+    def next(self) -> str:
+        """Return the next quarantine identifier."""
+        self.value += 1
+        return f"Q{self.value}"
+
+
+def classify_pages(parsed: ParsedDocument) -> PageManifests:
+    """Classify every page and span of one parsed paper.
+
+    The rules can only narrow visibility: files already excluded by ingestion
+    stay out, and every added exclusion is recorded in the quarantine manifest,
+    the held list, or the excluded-file list.
+    """
+    warnings: list[str] = list(parsed.warnings)
+    quarantine: list[QuarantineRecord] = []
+    held: list[HeldRecord] = []
+    excluded: list[ExcludedFile] = []
+    visible_files = {record.path for record in parsed.files if record.visible}
+
+    file_denials = _classify_files(parsed.files, excluded, warnings)
+
+    page_files = page_file_map(parsed)
+    quarantined_pages: set[tuple[str, int]] = set()
+    held_pages: set[tuple[str, int]] = set()
+    page_denials: list[_PageDecision] = []
+
+    for index, page in enumerate(parsed.pages):
+        file = page_files[index]
+        if file is None:
+            if page.text.strip():
+                warnings.append(f"page {page.page}: no source file mapping; page not visible")
+            continue
+        if file not in visible_files:
+            continue
+        if page.unparsable_reason is not None or not page.text.strip():
+            continue
+        result = classify_header(page.text)
+        key = (file, page.page)
+        if result.prohibited:
+            quarantined_pages.add(key)
+            page_denials.append(_PageDecision(file=file, page=page, result=result))
+            excluded.append(excluded_page(file, page.page, result))
+            warnings.append(f"quarantined page {page.page} of {file}: {result.label}")
+        elif result.held:
+            held_pages.add(key)
+            held.append(
+                HeldRecord(
+                    held_id=f"H{len(held) + 1}",
+                    paper_id=parsed.paper_id,
+                    file=file,
+                    page=page.page,
+                    reason=result.reason,
+                    redacted_header=result.redacted_header or "",
+                )
+            )
+            excluded.append(excluded_page(file, page.page, result))
+            warnings.append(f"held page {page.page} of {file}: {result.reason}")
+
+    quarantined_spans: set[str] = set()
+    held_spans: set[str] = set()
+    span_denials: list[_SpanDecision] = []
+
+    for span in parsed.spans:
+        if span.file not in visible_files:
+            continue
+        key = None if span.page is None else (span.file, span.page)
+        if key is not None and key in held_pages:
+            continue
+        if key is not None and key in quarantined_pages:
+            quarantined_spans.add(span.span_id)
+            continue
+        if not span.visible:
+            continue
+        if span.kind not in _HEADER_BEARING_KINDS:
+            continue
+        result = classify_header(span_header_text(span))
+        if result.prohibited:
+            quarantined_spans.add(span.span_id)
+            span_denials.append(_SpanDecision(span=span, result=result))
+            excluded.append(excluded_span(span.file, span.page, span.span_id, result))
+            warnings.append(f"quarantined span {span.span_id} ({span.file}): {result.label}")
+        elif result.held:
+            held_spans.add(span.span_id)
+            excluded.append(excluded_span(span.file, span.page, span.span_id, result))
+            warnings.append(f"held span {span.span_id} ({span.file}): {result.reason}")
+
+    ids = _QuarantineIds()
+    for record, result in file_denials:
+        quarantine.append(file_quarantine(ids.next(), parsed.paper_id, record, result))
+    for decision in page_denials:
+        quarantine.append(
+            page_quarantine(
+                ids.next(),
+                parsed.paper_id,
+                decision.file,
+                decision.page,
+                decision.result,
+            )
+        )
+        for span in parsed.spans:
+            if span.file == decision.file and span.page == decision.page.page:
+                quarantine.append(
+                    span_quarantine(
+                        ids.next(),
+                        parsed.paper_id,
+                        span,
+                        decision.result.label,
+                        decision.result.reason,
+                        decision.result.redacted_header,
+                    )
+                )
+    for decision in span_denials:
+        quarantine.append(
+            span_quarantine(
+                ids.next(),
+                parsed.paper_id,
+                decision.span,
+                decision.result.label,
+                decision.result.reason,
+                decision.result.redacted_header,
+            )
+        )
+
+    visible_pages: list[tuple[str, int, str]] = []
+    for index, page in enumerate(parsed.pages):
+        file = page_files[index]
+        if file is None or file not in visible_files or not page.text.strip():
+            continue
+        key = (file, page.page)
+        if key in quarantined_pages or key in held_pages:
+            continue
+        visible_pages.append((file, page.page, text_hash(page.text)))
+
+    visible_spans = intersect_visible(
+        parsed,
+        frozenset(quarantined_pages | held_pages),
+        frozenset(quarantined_spans | held_spans),
+    )
+    for span in visible_spans:
+        if span.instruction_like:
+            warnings.append(f"instruction-like text flagged in span {span.span_id}")
+
+    return PageManifests(
+        visible_spans=visible_spans,
+        quarantine=quarantine,
+        held=held,
+        excluded_files=excluded,
+        visible_hash=visible_manifest_hash(parsed.files, visible_pages, visible_spans),
+        warnings=warnings,
+    )
+
+
+def _classify_files(
+    files: list[FileRecord],
+    excluded: list[ExcludedFile],
+    warnings: list[str],
+) -> list[tuple[FileRecord, LabelResult]]:
+    """Record excluded files and return the prohibited ones."""
+    prohibited: list[tuple[FileRecord, LabelResult]] = []
+    for record in sorted(files, key=lambda item: item.path):
+        if record.visible:
+            continue
+        result = classify_file(record)
+        excluded.append(
+            ExcludedFile(
+                path=record.path,
+                reason=result.reason,
+                label=result.label,
+                kind="file",
+                redacted_header=result.redacted_header,
+            )
+        )
+        if result.prohibited:
+            prohibited.append((record, result))
+            warnings.append(f"quarantined file {record.path}: {result.label}")
+        else:
+            warnings.append(f"excluded file {record.path}: {result.reason}")
+    return prohibited

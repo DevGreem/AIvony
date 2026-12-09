@@ -1,0 +1,314 @@
+{
+  "schema_version": "1",
+  "policy_version": "1",
+  "paper_id": "mini_paper",
+  "title": null,
+  "status": "ok",
+  "failure_reason": null,
+  "sections_not_assessed": [],
+  "summary": "The synthetic paper supports its descriptive claims with visible spans, but its causal, predictive, and comparative sentences do not meet the policy standard and cannot be assessed.",
+  "main_claims": [
+    {
+      "id": "C1",
+      "text": "The mean primary score was 12.4 in the intervention group.",
+      "claim_type": "descriptive",
+      "claim_type_source": "trigger",
+      "type_dispute": null,
+      "is_main": true,
+      "is_central": true,
+      "status": "ok",
+      "quantitative": null,
+      "locator": {
+        "file": "paper.pdf",
+        "kind": "section_span",
+        "section": "Abstract",
+        "char_start": 138,
+        "char_end": 404,
+        "page": 1,
+        "bbox": null,
+        "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+        "printed_page": null
+      },
+      "span_id": "S4"
+    },
+    {
+      "id": "C2",
+      "text": "The intervention reduced the primary score compared with control.",
+      "claim_type": "causal",
+      "claim_type_source": "trigger",
+      "type_dispute": null,
+      "is_main": true,
+      "is_central": false,
+      "status": "ok",
+      "quantitative": null,
+      "locator": {
+        "file": "paper.pdf",
+        "kind": "section_span",
+        "section": "Abstract",
+        "char_start": 138,
+        "char_end": 404,
+        "page": 1,
+        "bbox": null,
+        "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+        "printed_page": null
+      },
+      "span_id": "S4"
+    },
+    {
+      "id": "C3",
+      "text": "Biomarker X predicts the primary score.",
+      "claim_type": "predictive",
+      "claim_type_source": "trigger",
+      "type_dispute": null,
+      "is_main": true,
+      "is_central": false,
+      "status": "ok",
+      "quantitative": null,
+      "locator": {
+        "file": "paper.pdf",
+        "kind": "section_span",
+        "section": "Abstract",
+        "char_start": 138,
+        "char_end": 404,
+        "page": 1,
+        "bbox": null,
+        "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+        "printed_page": null
+      },
+      "span_id": "S4"
+    },
+    {
+      "id": "C4",
+      "text": "The control group had a higher mean score than the intervention group.",
+      "claim_type": "comparative",
+      "claim_type_source": "trigger",
+      "type_dispute": null,
+      "is_main": true,
+      "is_central": false,
+      "status": "ok",
+      "quantitative": null,
+      "locator": {
+        "file": "paper.pdf",
+        "kind": "section_span",
+        "section": "Abstract",
+        "char_start": 138,
+        "char_end": 404,
+        "page": 1,
+        "bbox": null,
+        "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+        "printed_page": null
+      },
+      "span_id": "S4"
+    },
+    {
+      "id": "C5",
+      "text": "The study enrolled 120 adults.",
+      "claim_type": "descriptive",
+      "claim_type_source": "classifier",
+      "type_dispute": null,
+      "is_main": true,
+      "is_central": false,
+      "status": "ok",
+      "quantitative": null,
+      "locator": {
+        "file": "paper.pdf",
+        "kind": "section_span",
+        "section": "Abstract",
+        "char_start": 138,
+        "char_end": 404,
+        "page": 1,
+        "bbox": null,
+        "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+        "printed_page": null
+      },
+      "span_id": "S4"
+    }
+  ],
+  "evidence_check": [
+    {
+      "claim_id": "C1",
+      "verdict": {
+        "value": "Verified",
+        "reason_code": "evidence_supports",
+        "basis_code": "internal_consistency",
+        "basis_refs": [],
+        "evidence_confidence": "medium",
+        "evidence_confidence_rationale": "The abstract section states this result directly.",
+        "evidence_refs": [
+          {
+            "span_id": "S4",
+            "locator": {
+              "file": "paper.pdf",
+              "kind": "section_span",
+              "section": "Abstract",
+              "char_start": 138,
+              "char_end": 404,
+              "page": 1,
+              "bbox": null,
+              "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+              "printed_page": null
+            },
+            "text": "The mean primary score was 12.4 in the intervention group.",
+            "tier": "paper_table",
+            "source_kind": "text",
+            "matches_claim": true
+          }
+        ]
+      }
+    },
+    {
+      "claim_id": "C2",
+      "verdict": {
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract reports an association but no randomized comparison.",
+        "evidence_refs": []
+      }
+    },
+    {
+      "claim_id": "C3",
+      "verdict": {
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract claims prediction without an out-of-sample evaluation.",
+        "evidence_refs": []
+      }
+    },
+    {
+      "claim_id": "C4",
+      "verdict": {
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract reports a group difference but no statistical comparison.",
+        "evidence_refs": []
+      }
+    },
+    {
+      "claim_id": "C5",
+      "verdict": {
+        "value": "Verified",
+        "reason_code": "evidence_supports",
+        "basis_code": "internal_consistency",
+        "basis_refs": [],
+        "evidence_confidence": "medium",
+        "evidence_confidence_rationale": "The abstract states the study size directly.",
+        "evidence_refs": [
+          {
+            "span_id": "S4",
+            "locator": {
+              "file": "paper.pdf",
+              "kind": "section_span",
+              "section": "Abstract",
+              "char_start": 138,
+              "char_end": 404,
+              "page": 1,
+              "bbox": null,
+              "text_hash": "5cc432b3485a1b75706cfd8e9aeb1be28c1e0b5c7688dd72deeda3311c42c06d",
+              "printed_page": null
+            },
+            "text": "The study enrolled 120 adults.",
+            "tier": "paper_table",
+            "source_kind": "text",
+            "matches_claim": true
+          }
+        ]
+      }
+    }
+  ],
+  "data_code_check": {
+    "files": [
+      "data/measurements.csv"
+    ],
+    "tiers": [
+      "author_data"
+    ],
+    "checks": [],
+    "execution_status": "execution_disabled",
+    "isolation_tier": "none",
+    "outcomes": [
+      "review only",
+      "Execution is disabled by the run manifest; no data or code check was run."
+    ]
+  },
+  "reporting_gaps": [],
+  "questions": [],
+  "recommendation": {
+    "decision": "Major revision",
+    "confidence": "medium",
+    "rationale": "The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.",
+    "basis_refs": [
+      "C1",
+      "C4"
+    ]
+  },
+  "excluded_files": [
+    {
+      "path": "supplements/correction.pdf",
+      "reason": "prohibited_type",
+      "label": "correction",
+      "kind": "file",
+      "page": null,
+      "span_id": null,
+      "redacted_header": null
+    },
+    {
+      "path": "paper.pdf",
+      "reason": "prohibited_header",
+      "label": "correction",
+      "kind": "page",
+      "page": 3,
+      "span_id": null,
+      "redacted_header": "Correction to: Synthetic Cohort Study of Biomarker X and Outcome Y"
+    }
+  ],
+  "parse_quality": [
+    {
+      "page": 1,
+      "chars": 532,
+      "tables": 1,
+      "figures": 0,
+      "figures_with_caption": 0,
+      "skipped_reason": null
+    },
+    {
+      "page": 2,
+      "chars": 487,
+      "tables": 0,
+      "figures": 1,
+      "figures_with_caption": 1,
+      "skipped_reason": null
+    },
+    {
+      "page": 3,
+      "chars": 313,
+      "tables": 0,
+      "figures": 0,
+      "figures_with_caption": 0,
+      "skipped_reason": null
+    }
+  ],
+  "metadata": {
+    "prompt_version": "1",
+    "vision_enabled": false,
+    "instruction_like_spans": [
+      "S2",
+      "S5"
+    ],
+    "instruction_like_count": 2,
+    "warnings": [
+      "instruction-like text flagged in span S2",
+      "instruction-like text flagged in span S5",
+      "quarantined file supplements/correction.pdf: correction",
+      "quarantined page 3 of paper.pdf: correction"
+    ]
+  }
+}

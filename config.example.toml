@@ -1,0 +1,77 @@
+# AIvony example configuration.
+#
+# Copy this file to ~/.aivony/config.toml (or point AIVONY_CONFIG at it).
+# This file never contains secrets: each provider names the environment
+# variable that holds its key through `api_key_env`.
+
+# Provider used when a role does not set one.
+default_provider = "openrouter"
+
+# Local roots. Input folders may live anywhere; outputs are refused inside the
+# git root unless the CLI receives --allow-in-repo.
+data_root = "~/.aivony"
+out_root = "~/.aivony/out"
+
+# Data and code execution stays disabled in this slice.
+execution_policy = "disabled"
+
+# Vision is out of scope for this slice.
+vision_enabled = false
+
+# Optional explicit manifest path; if omitted, AIVONY_MANIFEST and
+# <folder>/sources.csv are tried in that order.
+# manifest_path = "/path/to/sources.csv"
+
+# Example free-tier provider (OpenAI-compatible endpoint).
+[[providers]]
+id = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "AIVONY_OPENROUTER_KEY"
+tier = "free"
+supports_json = true
+supports_vision = false
+supports_tools = false
+max_context = 128000
+max_output_tokens = 8192
+
+# Example paid-tier provider (OpenAI-compatible endpoint).
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "AIVONY_OPENAI_KEY"
+tier = "paid"
+supports_json = true
+supports_vision = true
+supports_tools = false
+max_context = 128000
+max_output_tokens = 8192
+
+# Roles used by the core slice. `model` is optional and overrides the default
+# model for that provider.
+[roles.classifier]
+provider_id = "openrouter"
+model = "openrouter/auto"
+
+[roles.extractor]
+provider_id = "openrouter"
+model = "openrouter/auto"
+
+[roles.reviewer]
+provider_id = "openrouter"
+model = "openrouter/auto"
+
+# Per-paper limits and preview bounds.
+[caps]
+claims_per_paper = 12
+vision_calls_per_paper = 3
+reviewer_tool_calls = 4
+inspector_tool_calls = 12
+data_checks_per_paper = 2
+preview_rows = 5
+preview_chars = 2000
+
+# Optional spend and time guards.
+[budget]
+max_requests = 32
+budget_usd = 1.0
+deadline_seconds = 1800

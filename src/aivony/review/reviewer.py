@@ -1,0 +1,702 @@
+"""Reviewer assembly: one review call, validated into a dossier record.
+
+The reviewer never touches the filesystem, the store, or quarantine. It only
+sees the visible spans passed in the request and materializes evidence refs by
+resolving span IDs against that same visible set.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any, Final, Protocol
+
+from pydantic import ValidationError
+
+from aivony.llm import LLMClient, LLMError, LLMResponse
+from aivony.parse import Figure, ParsedDocument, SheetData, Table
+from aivony.types import (
+    SCHEMA_VERSION,
+    CheckResult,
+    CheckStatus,
+    Claim,
+    ClaimStatus,
+    ClaimVerdict,
+    Confidence,
+    DataCodeCheck,
+    DerivedValue,
+    DossierRecord,
+    EvidenceCandidate,
+    EvidenceRef,
+    EvidenceTier,
+    ExcludedFile,
+    FileRecord,
+    GapType,
+    IsolationTier,
+    LocatorKind,
+    PageQuality,
+    PaperStatus,
+    Recommendation,
+    RecommendationDecision,
+    ReportingGap,
+    Role,
+    RunManifest,
+    SourceKind,
+    Span,
+    VerdictReason,
+    VerdictRecord,
+    VerdictValue,
+    VisionNeed,
+)
+
+from .claim_type import TypeDisputeRequired, apply_type_change
+from .prompt import PROMPT_VERSION, PolicyModule, build_review_request
+from .schema import (
+    DataCodePlan,
+    ReviewCandidate,
+    ReviewClaimType,
+    ReviewResponse,
+    ReviewVerdict,
+    review_response_schema,
+)
+
+_EXECUTION_DISABLED_NOTE: Final[str] = (
+    "Execution is disabled by the run manifest; no data or code check was run."
+)
+_CHECKS_NOT_IMPLEMENTED_NOTE: Final[str] = (
+    "Data and code checks are not implemented in this slice; no check was run."
+)
+_WEAK_CONTRADICTION_GAP: Final[str] = (
+    "The contradiction rests only on paper-table or transcription evidence; "
+    "under the policy it is recorded as Cannot be assessed."
+)
+_WEAK_CONTRADICTION_RATIONALE: Final[str] = (
+    "A contradiction resting on paper-table or transcription evidence was recorded as "
+    "Cannot be assessed."
+)
+
+_WEAK_TIERS: Final[frozenset[EvidenceTier]] = frozenset(
+    {EvidenceTier.PAPER_TABLE, EvidenceTier.TRANSCRIPTION}
+)
+
+_FALLBACK_TIER_BY_KIND: dict[LocatorKind, EvidenceTier] = {
+    LocatorKind.PAGE_SPAN: EvidenceTier.PAPER_TABLE,
+    LocatorKind.SECTION_SPAN: EvidenceTier.PAPER_TABLE,
+    LocatorKind.TABLE_CELL: EvidenceTier.PAPER_TABLE,
+    LocatorKind.FIGURE_CAPTION: EvidenceTier.PAPER_TABLE,
+    LocatorKind.SHEET_CELL: EvidenceTier.AUTHOR_DATA,
+    LocatorKind.FILE_LINE: EvidenceTier.TRANSCRIPTION,
+    LocatorKind.IMAGE_TRANSCRIPTION: EvidenceTier.TRANSCRIPTION,
+}
+
+_SOURCE_KIND_BY_KIND: dict[LocatorKind, SourceKind] = {
+    LocatorKind.PAGE_SPAN: SourceKind.TEXT,
+    LocatorKind.SECTION_SPAN: SourceKind.TEXT,
+    LocatorKind.TABLE_CELL: SourceKind.TABLE,
+    LocatorKind.FIGURE_CAPTION: SourceKind.FIGURE,
+    LocatorKind.SHEET_CELL: SourceKind.FILE,
+    LocatorKind.FILE_LINE: SourceKind.FILE,
+    LocatorKind.IMAGE_TRANSCRIPTION: SourceKind.VISION_TRANSCRIPTION,
+}
+
+
+class ReviewPolicy(PolicyModule, Protocol):
+    """The policy API the reviewer uses beyond prompt rendering."""
+
+    def recommendation_for(
+        self,
+        claims: list[Claim],
+        verdicts: dict[str, VerdictRecord],
+        key_analyses: list[CheckResult],
+        reporting_gaps: list[ReportingGap] | None = None,
+    ) -> RecommendationDecision | None:
+        """Apply the ordered recommendation rules."""
+        ...
+
+    def recommendation_confidence(
+        self,
+        claims: list[Claim],
+        verdicts: dict[str, VerdictRecord],
+        parse_quality: list[PageQuality],
+    ) -> Confidence:
+        """Return the recommendation confidence for the record."""
+        ...
+
+
+class ReviewError(Exception):
+    """A review failure with a stable class used by the service layer."""
+
+    failure_class: str
+    message: str
+
+    def __init__(self, failure_class: str, message: str = "") -> None:
+        self.failure_class = failure_class
+        self.message = message or failure_class
+        super().__init__(self.message)
+
+
+def review_paper(
+    parsed: ParsedDocument,
+    visible_spans: list[Span],
+    claims: list[Claim],
+    llm: LLMClient,
+    policy: ReviewPolicy,
+    manifest: RunManifest,
+    *,
+    derived_sink: Callable[[DerivedValue], None] | None = None,
+    candidate_sink: Callable[[str, EvidenceCandidate], None] | None = None,
+    debug_sink: Callable[[str, dict[str, Any]], None] | None = None,
+) -> DossierRecord:
+    """Run the reviewer call and build a dossier record for one paper.
+
+    Spans from files whose tier is ``none`` (for example data documentation)
+    never reach the prompt, candidates, or evidence refs. Tables and figures
+    are sent only when one of their spans is visible and eligible.
+
+    Raises:
+        ReviewError: when the response is invalid, a span or claim does not
+            resolve, evidence is ineligible, candidates are inconsistent, or
+            the recommendation is missing.
+    """
+    files_by_path: dict[str, FileRecord] = {record.path: record for record in parsed.files}
+    visible_by_id: dict[str, Span] = {span.span_id: span for span in visible_spans}
+    eligible_spans = [span for span in visible_spans if _span_is_eligible(span, files_by_path)]
+    eligible_by_id: dict[str, Span] = {span.span_id: span for span in eligible_spans}
+    tables = _eligible_tables(parsed.tables, eligible_by_id)
+    figures = _eligible_figures(parsed.figures, eligible_by_id)
+    previews = _eligible_previews(parsed.data_documents, files_by_path)
+
+    request = build_review_request(
+        paper_id=parsed.paper_id,
+        visible_spans=eligible_spans,
+        tables=tables,
+        figures=figures,
+        data_previews=previews,
+        claims=claims,
+        policy=policy,
+        output_schema=review_response_schema(),
+    )
+    try:
+        response = llm.complete(Role.REVIEWER, request)
+    except LLMError as error:
+        raise ReviewError(error.failure_class, error.message) from None
+    review = _decode(response)
+    if debug_sink is not None:
+        debug_sink("review_response", review.model_dump(mode="json"))
+
+    typed_claims = _apply_claim_types(claims, review.claim_types)
+    all_claim_ids = {claim.id for claim in typed_claims}
+    active_claims = [claim for claim in typed_claims if claim.status is ClaimStatus.OK]
+    verdicts = _build_verdicts(
+        review.verdicts,
+        active_claims,
+        all_claim_ids,
+        visible_by_id,
+        eligible_by_id,
+        files_by_path,
+    )
+    verdicts = _apply_vision(verdicts, review.vision_needs, typed_claims, manifest.vision_enabled)
+    gaps = list(review.reporting_gaps)
+    verdicts, gaps, changed = _downgrade_weak_contradictions(verdicts, gaps)
+    _emit_candidates(
+        review.evidence_candidates,
+        active_claims,
+        all_claim_ids,
+        visible_by_id,
+        eligible_by_id,
+        files_by_path,
+        candidate_sink,
+    )
+
+    if derived_sink is not None:
+        for value in review.derived_values:
+            derived_sink(value)
+
+    if review.recommendation is None:
+        raise ReviewError(
+            "missing_recommendation",
+            "the review response has no recommendation",
+        )
+    recommendation = review.recommendation
+    if changed:
+        recommendation = _recalculate_recommendation(
+            policy,
+            active_claims,
+            verdicts,
+            gaps,
+            parsed.parse_quality,
+            recommendation,
+        )
+
+    instruction_spans = sorted(span.span_id for span in visible_spans if span.instruction_like)
+    return DossierRecord(
+        schema_version=SCHEMA_VERSION,
+        policy_version=policy.POLICY_VERSION,
+        paper_id=parsed.paper_id,
+        status=PaperStatus.OK,
+        summary=review.summary,
+        main_claims=typed_claims,
+        evidence_check=verdicts,
+        data_code_check=_data_code_check(review.data_code_plan, manifest),
+        reporting_gaps=gaps,
+        questions=review.questions,
+        recommendation=recommendation,
+        parse_quality=parsed.parse_quality,
+        metadata={
+            "prompt_version": PROMPT_VERSION,
+            "vision_enabled": manifest.vision_enabled,
+            "instruction_like_spans": instruction_spans,
+            "instruction_like_count": len(instruction_spans),
+        },
+    )
+
+
+def failure_dossier(
+    paper_id: str,
+    reason: str,
+    policy_version: str,
+    parse_quality: list[PageQuality] | None = None,
+    excluded_files: list[ExcludedFile] | None = None,
+) -> DossierRecord:
+    """Build the empty failed system record for a paper-level failure."""
+    return DossierRecord(
+        schema_version=SCHEMA_VERSION,
+        policy_version=policy_version,
+        paper_id=paper_id,
+        status=PaperStatus.FAILED,
+        failure_reason=reason,
+        parse_quality=list(parse_quality or []),
+        excluded_files=list(excluded_files or []),
+    )
+
+
+def _decode(response: LLMResponse) -> ReviewResponse:
+    """Validate the reviewer response without echoing its content on failure."""
+    raw: object = response.data
+    if raw is None:
+        try:
+            raw = json.loads(response.text)
+        except (TypeError, json.JSONDecodeError):
+            raise ReviewError(
+                "invalid_response",
+                "the reviewer returned text that is not JSON",
+            ) from None
+    if not isinstance(raw, dict):
+        raise ReviewError(
+            "invalid_response",
+            "the reviewer returned JSON that is not an object",
+        )
+    try:
+        return ReviewResponse.model_validate(raw)
+    except ValidationError as error:
+        raise ReviewError(
+            "invalid_response",
+            f"the reviewer response does not match the schema: {_validation_summary(error)}",
+        ) from None
+
+
+def _validation_summary(error: ValidationError) -> str:
+    """Summarize validation errors without including the model's raw content."""
+    locations = ", ".join(".".join(str(part) for part in item["loc"]) for item in error.errors())
+    return locations or "unknown field"
+
+
+def _apply_claim_types(claims: list[Claim], entries: list[ReviewClaimType]) -> list[Claim]:
+    """Apply reviewer type changes to the extracted claims."""
+    known = {claim.id for claim in claims}
+    by_id: dict[str, ReviewClaimType] = {}
+    for entry in entries:
+        if entry.claim_id not in known:
+            raise ReviewError(
+                "unknown_claim",
+                f"claim type entry references unknown claim '{entry.claim_id}'",
+            )
+        by_id[entry.claim_id] = entry
+
+    result: list[Claim] = []
+    for claim in claims:
+        entry = by_id.get(claim.id)
+        if entry is None or claim.status is not ClaimStatus.OK:
+            result.append(claim)
+            continue
+        current = claim
+        if entry.type_dispute is not None and claim.claim_type is not None:
+            current = claim.model_copy(update={"type_dispute": entry.type_dispute})
+        try:
+            result.append(apply_type_change(current, entry.claim_type, entry.reason or ""))
+        except TypeDisputeRequired as error:
+            raise ReviewError("type_dispute_required", str(error)) from None
+    return result
+
+
+def _build_verdicts(
+    entries: list[ReviewVerdict],
+    claims: list[Claim],
+    all_claim_ids: set[str],
+    visible_by_id: dict[str, Span],
+    eligible_by_id: dict[str, Span],
+    files_by_path: dict[str, FileRecord],
+) -> list[ClaimVerdict]:
+    """Materialize verdicts and their evidence refs from visible spans.
+
+    Verdicts for claims with a non-ok status are dropped so a failed claim is
+    never counted as a scientific verdict; only main claims must have one.
+    """
+    claim_by_id = {claim.id: claim for claim in claims}
+    required = {claim.id for claim in claims if claim.is_main}
+    seen: set[str] = set()
+    verdicts: list[ClaimVerdict] = []
+    for entry in entries:
+        if entry.claim_id not in all_claim_ids:
+            raise ReviewError(
+                "unknown_claim",
+                f"verdict references an unknown claim '{entry.claim_id}'",
+            )
+        claim = claim_by_id.get(entry.claim_id)
+        if claim is None:
+            # The claim carries a claim-scoped failure; its verdict is ignored.
+            continue
+        if entry.claim_id in seen:
+            raise ReviewError(
+                "duplicate_verdict",
+                f"claim '{entry.claim_id}' has more than one verdict",
+            )
+        seen.add(entry.claim_id)
+        evidence_refs = _evidence_refs(
+            entry.evidence_span_ids,
+            visible_by_id,
+            eligible_by_id,
+            files_by_path,
+            matches_claim=True,
+            claim_text=claim.text,
+        )
+        evidence_refs.extend(
+            _evidence_refs(
+                entry.conflict_span_ids,
+                visible_by_id,
+                eligible_by_id,
+                files_by_path,
+                matches_claim=False,
+                claim_text=claim.text,
+            )
+        )
+        verdicts.append(
+            ClaimVerdict(
+                claim_id=entry.claim_id,
+                verdict=VerdictRecord(
+                    value=entry.value,
+                    reason_code=entry.reason_code,
+                    basis_code=entry.basis_code,
+                    basis_refs=list(entry.basis_refs),
+                    evidence_confidence=entry.evidence_confidence,
+                    evidence_confidence_rationale=entry.evidence_confidence_rationale,
+                    evidence_refs=evidence_refs,
+                ),
+            )
+        )
+
+    missing = required - seen
+    if missing:
+        raise ReviewError(
+            "missing_verdict",
+            "no verdict for main claims: " + ", ".join(sorted(missing)),
+        )
+    return verdicts
+
+
+def _evidence_refs(
+    span_ids: list[str],
+    visible_by_id: dict[str, Span],
+    eligible_by_id: dict[str, Span],
+    files_by_path: dict[str, FileRecord],
+    *,
+    matches_claim: bool,
+    claim_text: str,
+) -> list[EvidenceRef]:
+    """Resolve span IDs into evidence refs, rejecting unknown or ineligible spans."""
+    refs: list[EvidenceRef] = []
+    for span_id in span_ids:
+        span = _resolve_span(span_id, visible_by_id, eligible_by_id)
+        text = claim_text if claim_text and claim_text in span.text else span.text
+        refs.append(
+            EvidenceRef(
+                span_id=span.span_id,
+                locator=span.to_locator(),
+                text=text,
+                tier=_span_tier(span, files_by_path),
+                source_kind=_SOURCE_KIND_BY_KIND[span.kind],
+                matches_claim=matches_claim,
+            )
+        )
+    return refs
+
+
+def _emit_candidates(
+    entries: list[ReviewCandidate],
+    claims: list[Claim],
+    all_claim_ids: set[str],
+    visible_by_id: dict[str, Span],
+    eligible_by_id: dict[str, Span],
+    files_by_path: dict[str, FileRecord],
+    sink: Callable[[str, EvidenceCandidate], None] | None,
+) -> None:
+    """Validate two or three ranked candidates per active claim and emit them."""
+    claim_ids = {claim.id for claim in claims}
+    grouped: dict[str, list[ReviewCandidate]] = {}
+    for entry in entries:
+        if entry.claim_id not in all_claim_ids:
+            raise ReviewError(
+                "unknown_claim",
+                f"candidate references an unknown claim '{entry.claim_id}'",
+            )
+        if entry.claim_id not in claim_ids:
+            # The claim carries a claim-scoped failure; its candidates are ignored.
+            continue
+        grouped.setdefault(entry.claim_id, []).append(entry)
+
+    for claim in claims:
+        candidates = grouped.get(claim.id, [])
+        if not 2 <= len(candidates) <= 3:
+            raise ReviewError(
+                "candidate_count",
+                f"claim '{claim.id}' has {len(candidates)} candidates; expected 2 or 3",
+            )
+        selected = [entry for entry in candidates if entry.selected]
+        if len(selected) != 1:
+            raise ReviewError(
+                "candidate_selection",
+                f"claim '{claim.id}' must select exactly one candidate",
+            )
+        for entry in candidates:
+            span = _resolve_span(entry.span_id, visible_by_id, eligible_by_id)
+            if not entry.selected and not (entry.reject_reason or "").strip():
+                raise ReviewError(
+                    "missing_reject_reason",
+                    f"rejected candidate for claim '{claim.id}' has no reject reason",
+                )
+            candidate = EvidenceCandidate(
+                span_id=span.span_id,
+                locator=span.to_locator(),
+                text=span.text,
+                rank=entry.rank,
+                selected=entry.selected,
+                reject_reason=entry.reject_reason,
+                tier=_span_tier(span, files_by_path),
+                source_kind=_SOURCE_KIND_BY_KIND[span.kind],
+            )
+            if sink is not None:
+                sink(claim.id, candidate)
+
+
+def _apply_vision(
+    verdicts: list[ClaimVerdict],
+    vision_needs: list[VisionNeed],
+    claims: list[Claim],
+    vision_enabled: bool,
+) -> list[ClaimVerdict]:
+    """Downgrade figure-body claims when vision is disabled."""
+    if vision_enabled:
+        return verdicts
+
+    known = {claim.id for claim in claims}
+    needed: set[str] = set()
+    for need in vision_needs:
+        if need.claim_id not in known:
+            raise ReviewError(
+                "unknown_claim",
+                f"vision need references unknown claim '{need.claim_id}'",
+            )
+        needed.add(need.claim_id)
+
+    result: list[ClaimVerdict] = []
+    for entry in verdicts:
+        if entry.claim_id not in needed or entry.verdict.value is VerdictValue.CONTRADICTED:
+            result.append(entry)
+            continue
+        result.append(
+            ClaimVerdict(
+                claim_id=entry.claim_id,
+                verdict=entry.verdict.model_copy(
+                    update={
+                        "value": VerdictValue.CANNOT_ASSESS,
+                        "reason_code": VerdictReason.VISION_DISABLED,
+                    }
+                ),
+            )
+        )
+    return result
+
+
+def _downgrade_weak_contradictions(
+    verdicts: list[ClaimVerdict],
+    gaps: list[ReportingGap],
+) -> tuple[list[ClaimVerdict], list[ReportingGap], bool]:
+    """Turn weak contradictions into Cannot be assessed and record a gap.
+
+    A contradiction is weak when every conflict reference comes from a
+    paper-table or transcription tier, which the policy cannot use to establish
+    a contradiction. The conflict refs stay on the verdict for auditability.
+    """
+    updated: list[ClaimVerdict] = []
+    working_gaps = list(gaps)
+    changed = False
+    for entry in verdicts:
+        conflicts = [
+            reference
+            for reference in entry.verdict.evidence_refs
+            if reference.matches_claim is False
+        ]
+        if (
+            entry.verdict.value is not VerdictValue.CONTRADICTED
+            or not conflicts
+            or not all(reference.tier in _WEAK_TIERS for reference in conflicts)
+        ):
+            updated.append(entry)
+            continue
+        changed = True
+        updated.append(
+            ClaimVerdict(
+                claim_id=entry.claim_id,
+                verdict=entry.verdict.model_copy(
+                    update={
+                        "value": VerdictValue.CANNOT_ASSESS,
+                        "reason_code": VerdictReason.EVIDENCE_CONFLICTS,
+                    }
+                ),
+            )
+        )
+        working_gaps.append(
+            ReportingGap(
+                id=_next_gap_id(working_gaps),
+                gap_type=GapType.DOCUMENTED_PROBLEM,
+                text=_WEAK_CONTRADICTION_GAP,
+                basis_refs=[reference.span_id for reference in conflicts],
+                inference=False,
+            )
+        )
+    return updated, working_gaps, changed
+
+
+def _recalculate_recommendation(
+    policy: ReviewPolicy,
+    claims: list[Claim],
+    verdicts: list[ClaimVerdict],
+    gaps: list[ReportingGap],
+    parse_quality: list[PageQuality],
+    response: Recommendation,
+) -> Recommendation:
+    """Recompute a recommendation after a weak contradiction was downgraded."""
+    verdict_map = {entry.claim_id: entry.verdict for entry in verdicts}
+    decision = policy.recommendation_for(
+        claims,
+        verdict_map,
+        [],
+        reporting_gaps=gaps,
+    )
+    if decision is None:
+        raise ReviewError(
+            "missing_recommendation",
+            "cannot recalculate a recommendation without main claims",
+        )
+    confidence = policy.recommendation_confidence(claims, verdict_map, parse_quality)
+    return Recommendation(
+        decision=decision,
+        confidence=confidence,
+        rationale=_WEAK_CONTRADICTION_RATIONALE,
+        basis_refs=list(response.basis_refs),
+    )
+
+
+def _next_gap_id(gaps: list[ReportingGap]) -> str:
+    """Return the first unused ``G<n>`` gap identifier."""
+    used = {gap.id for gap in gaps}
+    index = 1
+    while f"G{index}" in used:
+        index += 1
+    return f"G{index}"
+
+
+def _span_tier(span: Span, files_by_path: dict[str, FileRecord]) -> EvidenceTier:
+    """Return the file's evidence tier, falling back to the locator kind."""
+    record = files_by_path.get(span.file)
+    if record is not None:
+        return record.tier
+    return _FALLBACK_TIER_BY_KIND[span.kind]
+
+
+def _span_is_eligible(span: Span, files_by_path: dict[str, FileRecord]) -> bool:
+    """Whether a span is visible and not from a tier-none file."""
+    return span.visible and _span_tier(span, files_by_path) is not EvidenceTier.NONE
+
+
+def _file_is_eligible(path: str, files_by_path: dict[str, FileRecord]) -> bool:
+    """Whether a file may contribute prompt content."""
+    record = files_by_path.get(path)
+    return record is None or record.tier is not EvidenceTier.NONE
+
+
+def _resolve_span(
+    span_id: str,
+    visible_by_id: dict[str, Span],
+    eligible_by_id: dict[str, Span],
+) -> Span:
+    """Resolve a span ID, distinguishing unknown from ineligible evidence."""
+    span = visible_by_id.get(span_id)
+    if span is None:
+        raise ReviewError("unknown_span", f"evidence references unknown span '{span_id}'")
+    if span_id not in eligible_by_id:
+        raise ReviewError(
+            "ineligible_evidence",
+            f"span '{span_id}' comes from a file that cannot be used as evidence",
+        )
+    return span
+
+
+def _eligible_tables(
+    tables: list[Table],
+    eligible_by_id: dict[str, Span],
+) -> list[Table]:
+    """Keep tables with at least one visible, eligible cell span."""
+    return [
+        table
+        for table in tables
+        if any(cell.span_id in eligible_by_id for cell in table.cell_spans)
+    ]
+
+
+def _eligible_figures(
+    figures: list[Figure],
+    eligible_by_id: dict[str, Span],
+) -> list[Figure]:
+    """Keep figures whose caption span is visible and eligible."""
+    return [
+        figure
+        for figure in figures
+        if figure.caption_span is not None and figure.caption_span.span_id in eligible_by_id
+    ]
+
+
+def _eligible_previews(
+    previews: list[SheetData],
+    files_by_path: dict[str, FileRecord],
+) -> list[SheetData]:
+    """Keep data previews from files that may be used as evidence."""
+    return [sheet for sheet in previews if _file_is_eligible(sheet.file, files_by_path)]
+
+
+def _data_code_check(plan: DataCodePlan, manifest: RunManifest) -> DataCodeCheck:
+    """Record the data/code plan with an honest not-run outcome and no checks."""
+    if manifest.execution_consent == "disabled":
+        status = CheckStatus.EXECUTION_DISABLED
+        outcomes = [*plan.outcomes, _EXECUTION_DISABLED_NOTE]
+    else:
+        status = CheckStatus.NOT_RUN
+        outcomes = [*plan.outcomes, _CHECKS_NOT_IMPLEMENTED_NOTE]
+    return DataCodeCheck(
+        files=list(plan.files),
+        tiers=list(plan.tiers),
+        checks=[],
+        execution_status=status,
+        isolation_tier=IsolationTier.NONE,
+        outcomes=outcomes,
+    )

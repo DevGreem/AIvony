@@ -1,0 +1,1716 @@
+{
+  "$defs": {
+    "BasisCode": {
+      "description": "Design or consistency basis behind a verdict.",
+      "enum": [
+        "randomized",
+        "intervention",
+        "adjusted_observational",
+        "out_of_sample",
+        "held_out_validation",
+        "denominator_and_frame",
+        "comparator_and_test",
+        "perturbation_or_assay",
+        "internal_consistency",
+        "none"
+      ],
+      "title": "BasisCode",
+      "type": "string"
+    },
+    "CheckResult": {
+      "additionalProperties": false,
+      "description": "Outcome of one deterministic or agentic data/code check.",
+      "properties": {
+        "check_id": {
+          "title": "Check Id",
+          "type": "string"
+        },
+        "claim_id": {
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "template_id": {
+          "title": "Template Id",
+          "type": "string"
+        },
+        "inputs": {
+          "additionalProperties": true,
+          "title": "Inputs",
+          "type": "object"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output"
+        },
+        "reported_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reported Value"
+        },
+        "locator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Locator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "basis_code": {
+          "$ref": "#/$defs/BasisCode"
+        },
+        "tier": {
+          "$ref": "#/$defs/EvidenceTier"
+        },
+        "source_kind": {
+          "$ref": "#/$defs/SourceKind"
+        },
+        "evidence_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "check_id",
+        "claim_id",
+        "template_id",
+        "inputs",
+        "status",
+        "basis_code",
+        "tier",
+        "source_kind"
+      ],
+      "title": "CheckResult",
+      "type": "object"
+    },
+    "CheckStatus": {
+      "description": "Outcome status of a data or code check.",
+      "enum": [
+        "ok",
+        "not_run",
+        "execution_disabled",
+        "failed",
+        "no_template"
+      ],
+      "title": "CheckStatus",
+      "type": "string"
+    },
+    "Claim": {
+      "additionalProperties": false,
+      "description": "A single extracted claim with its type, status, and source locator.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "claim_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaimType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "claim_type_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaimTypeSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type_dispute": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TypeDispute"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "is_main": {
+          "default": false,
+          "title": "Is Main",
+          "type": "boolean"
+        },
+        "is_central": {
+          "default": false,
+          "title": "Is Central",
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/ClaimStatus",
+          "default": "ok"
+        },
+        "quantitative": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuantitativeClaim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "locator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Locator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "span_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span Id"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "title": "Claim",
+      "type": "object"
+    },
+    "ClaimStatus": {
+      "description": "Processing status of a claim; never a verdict.",
+      "enum": [
+        "ok",
+        "pipeline_error",
+        "model_unavailable",
+        "too_long",
+        "failed"
+      ],
+      "title": "ClaimStatus",
+      "type": "string"
+    },
+    "ClaimType": {
+      "description": "Claim kinds that select the evidence standard.",
+      "enum": [
+        "descriptive",
+        "predictive",
+        "causal",
+        "prevalence",
+        "comparative",
+        "mechanistic",
+        "novelty"
+      ],
+      "title": "ClaimType",
+      "type": "string"
+    },
+    "ClaimTypeSource": {
+      "description": "Where the final claim type came from.",
+      "enum": [
+        "trigger",
+        "classifier",
+        "reviewer_dispute",
+        "author"
+      ],
+      "title": "ClaimTypeSource",
+      "type": "string"
+    },
+    "ClaimVerdict": {
+      "additionalProperties": false,
+      "description": "Pairing of an extracted claim with its final verdict.",
+      "properties": {
+        "claim_id": {
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/VerdictRecord"
+        }
+      },
+      "required": [
+        "claim_id",
+        "verdict"
+      ],
+      "title": "ClaimVerdict",
+      "type": "object"
+    },
+    "CollectionSummaryRecord": {
+      "additionalProperties": false,
+      "description": "Cross-paper collection summary keyed by section.",
+      "properties": {
+        "conflicts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SummaryAssertion"
+          },
+          "title": "Conflicts",
+          "type": "array"
+        },
+        "shared_data": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SummaryAssertion"
+          },
+          "title": "Shared Data",
+          "type": "array"
+        },
+        "further_evidence": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SummaryAssertion"
+          },
+          "title": "Further Evidence",
+          "type": "array"
+        }
+      },
+      "title": "CollectionSummaryRecord",
+      "type": "object"
+    },
+    "Confidence": {
+      "description": "Confidence level used by both confidence scales.",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "title": "Confidence",
+      "type": "string"
+    },
+    "DataCodeCheck": {
+      "additionalProperties": false,
+      "description": "Data and code section of a dossier.",
+      "properties": {
+        "files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Files",
+          "type": "array"
+        },
+        "tiers": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EvidenceTier"
+          },
+          "title": "Tiers",
+          "type": "array"
+        },
+        "checks": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CheckResult"
+          },
+          "title": "Checks",
+          "type": "array"
+        },
+        "execution_status": {
+          "$ref": "#/$defs/CheckStatus",
+          "default": "not_run"
+        },
+        "isolation_tier": {
+          "$ref": "#/$defs/IsolationTier",
+          "default": "none"
+        },
+        "outcomes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Outcomes",
+          "type": "array"
+        }
+      },
+      "title": "DataCodeCheck",
+      "type": "object"
+    },
+    "DossierRecord": {
+      "additionalProperties": false,
+      "description": "The full review dossier for one paper.",
+      "properties": {
+        "schema_version": {
+          "default": "1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "policy_version": {
+          "title": "Policy Version",
+          "type": "string"
+        },
+        "paper_id": {
+          "title": "Paper Id",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "status": {
+          "$ref": "#/$defs/PaperStatus",
+          "default": "ok"
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Reason"
+        },
+        "sections_not_assessed": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Sections Not Assessed",
+          "type": "array"
+        },
+        "summary": {
+          "default": "",
+          "title": "Summary",
+          "type": "string"
+        },
+        "main_claims": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Claim"
+          },
+          "title": "Main Claims",
+          "type": "array"
+        },
+        "evidence_check": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ClaimVerdict"
+          },
+          "title": "Evidence Check",
+          "type": "array"
+        },
+        "data_code_check": {
+          "$ref": "#/$defs/DataCodeCheck",
+          "default": {
+            "files": [],
+            "tiers": [],
+            "checks": [],
+            "execution_status": "not_run",
+            "isolation_tier": "none",
+            "outcomes": []
+          }
+        },
+        "reporting_gaps": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ReportingGap"
+          },
+          "title": "Reporting Gaps",
+          "type": "array"
+        },
+        "questions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Question"
+          },
+          "title": "Questions",
+          "type": "array"
+        },
+        "recommendation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recommendation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "excluded_files": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExcludedFile"
+          },
+          "title": "Excluded Files",
+          "type": "array"
+        },
+        "parse_quality": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PageQuality"
+          },
+          "title": "Parse Quality",
+          "type": "array"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "default": {},
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "policy_version",
+        "paper_id"
+      ],
+      "title": "DossierRecord",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "A selected evidence span cited by a verdict.",
+      "properties": {
+        "span_id": {
+          "title": "Span Id",
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/EvidenceTier"
+        },
+        "source_kind": {
+          "$ref": "#/$defs/SourceKind"
+        },
+        "matches_claim": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Matches Claim"
+        }
+      },
+      "required": [
+        "span_id",
+        "locator",
+        "text",
+        "tier",
+        "source_kind"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "EvidenceTier": {
+      "description": "Evidence strength, ordered from strongest to weakest by declaration.",
+      "enum": [
+        "independent_data",
+        "author_data",
+        "processed_data",
+        "paper_table",
+        "transcription",
+        "none"
+      ],
+      "title": "EvidenceTier",
+      "type": "string"
+    },
+    "ExcludedFile": {
+      "additionalProperties": false,
+      "description": "A file, page, or span left out of the visible manifest.",
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "file",
+            "page",
+            "span"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        },
+        "span_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span Id"
+        },
+        "redacted_header": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Redacted Header"
+        }
+      },
+      "required": [
+        "path",
+        "reason",
+        "label",
+        "kind"
+      ],
+      "title": "ExcludedFile",
+      "type": "object"
+    },
+    "FigureCaption": {
+      "additionalProperties": false,
+      "description": "Character range covering a figure caption.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "figure_caption",
+          "default": "figure_caption",
+          "title": "Kind",
+          "type": "string"
+        },
+        "page": {
+          "minimum": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "figure_id": {
+          "minLength": 1,
+          "title": "Figure Id",
+          "type": "string"
+        },
+        "char_start": {
+          "minimum": 0,
+          "title": "Char Start",
+          "type": "integer"
+        },
+        "char_end": {
+          "minimum": 0,
+          "title": "Char End",
+          "type": "integer"
+        },
+        "bbox": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bbox"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        }
+      },
+      "required": [
+        "file",
+        "page",
+        "figure_id",
+        "char_start",
+        "char_end"
+      ],
+      "title": "FigureCaption",
+      "type": "object"
+    },
+    "FileLine": {
+      "additionalProperties": false,
+      "description": "Inclusive line range in a text file.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "file_line",
+          "default": "file_line",
+          "title": "Kind",
+          "type": "string"
+        },
+        "line_start": {
+          "minimum": 1,
+          "title": "Line Start",
+          "type": "integer"
+        },
+        "line_end": {
+          "minimum": 1,
+          "title": "Line End",
+          "type": "integer"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        }
+      },
+      "required": [
+        "file",
+        "line_start",
+        "line_end"
+      ],
+      "title": "FileLine",
+      "type": "object"
+    },
+    "GapType": {
+      "description": "Classification of a reporting gap.",
+      "enum": [
+        "documented_problem",
+        "missing_information"
+      ],
+      "title": "GapType",
+      "type": "string"
+    },
+    "ImageTranscription": {
+      "additionalProperties": false,
+      "description": "Bounding box of an image transcribed by the vision role.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "image_transcription",
+          "default": "image_transcription",
+          "title": "Kind",
+          "type": "string"
+        },
+        "page": {
+          "minimum": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "bbox": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Bbox",
+          "type": "array"
+        },
+        "image_hash": {
+          "minLength": 1,
+          "title": "Image Hash",
+          "type": "string"
+        },
+        "model_version": {
+          "minLength": 1,
+          "title": "Model Version",
+          "type": "string"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        }
+      },
+      "required": [
+        "file",
+        "page",
+        "bbox",
+        "image_hash",
+        "model_version"
+      ],
+      "title": "ImageTranscription",
+      "type": "object"
+    },
+    "IsolationTier": {
+      "description": "Isolation level used to execute untrusted code.",
+      "enum": [
+        "docker",
+        "process",
+        "none"
+      ],
+      "title": "IsolationTier",
+      "type": "string"
+    },
+    "Locator": {
+      "discriminator": {
+        "mapping": {
+          "figure_caption": "#/$defs/FigureCaption",
+          "file_line": "#/$defs/FileLine",
+          "image_transcription": "#/$defs/ImageTranscription",
+          "page_span": "#/$defs/PageSpan",
+          "section_span": "#/$defs/SectionSpan",
+          "sheet_cell": "#/$defs/SheetCell",
+          "table_cell": "#/$defs/TableCell"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/PageSpan"
+        },
+        {
+          "$ref": "#/$defs/SectionSpan"
+        },
+        {
+          "$ref": "#/$defs/TableCell"
+        },
+        {
+          "$ref": "#/$defs/SheetCell"
+        },
+        {
+          "$ref": "#/$defs/FigureCaption"
+        },
+        {
+          "$ref": "#/$defs/FileLine"
+        },
+        {
+          "$ref": "#/$defs/ImageTranscription"
+        }
+      ]
+    },
+    "PageQuality": {
+      "additionalProperties": false,
+      "description": "Parse quality summary for a single page.",
+      "properties": {
+        "page": {
+          "title": "Page",
+          "type": "integer"
+        },
+        "chars": {
+          "default": 0,
+          "title": "Chars",
+          "type": "integer"
+        },
+        "tables": {
+          "default": 0,
+          "title": "Tables",
+          "type": "integer"
+        },
+        "figures": {
+          "default": 0,
+          "title": "Figures",
+          "type": "integer"
+        },
+        "figures_with_caption": {
+          "default": 0,
+          "title": "Figures With Caption",
+          "type": "integer"
+        },
+        "skipped_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Skipped Reason"
+        }
+      },
+      "required": [
+        "page"
+      ],
+      "title": "PageQuality",
+      "type": "object"
+    },
+    "PageSpan": {
+      "additionalProperties": false,
+      "description": "Character range on a PDF page.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "page_span",
+          "default": "page_span",
+          "title": "Kind",
+          "type": "string"
+        },
+        "page": {
+          "minimum": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "char_start": {
+          "minimum": 0,
+          "title": "Char Start",
+          "type": "integer"
+        },
+        "char_end": {
+          "minimum": 0,
+          "title": "Char End",
+          "type": "integer"
+        },
+        "bbox": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bbox"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        },
+        "printed_page": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Printed Page"
+        }
+      },
+      "required": [
+        "file",
+        "page",
+        "char_start",
+        "char_end"
+      ],
+      "title": "PageSpan",
+      "type": "object"
+    },
+    "PaperStatus": {
+      "description": "Terminal status of a paper inside a run.",
+      "enum": [
+        "ok",
+        "failed",
+        "too_long"
+      ],
+      "title": "PaperStatus",
+      "type": "string"
+    },
+    "QuantitativeClaim": {
+      "additionalProperties": false,
+      "description": "Numbers a claim reports, kept next to the verbatim source span.",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        },
+        "comparator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comparator"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        },
+        "numerator": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Numerator"
+        },
+        "denominator": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Denominator"
+        },
+        "reported_text": {
+          "title": "Reported Text",
+          "type": "string"
+        },
+        "source_span": {
+          "title": "Source Span",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reported_text",
+        "source_span"
+      ],
+      "title": "QuantitativeClaim",
+      "type": "object"
+    },
+    "Question": {
+      "additionalProperties": false,
+      "description": "A question for the paper's authors.",
+      "properties": {
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "basis_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Basis Refs",
+          "type": "array"
+        },
+        "inference": {
+          "default": false,
+          "title": "Inference",
+          "type": "boolean"
+        },
+        "inference_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inference Reason"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "Question",
+      "type": "object"
+    },
+    "Recommendation": {
+      "additionalProperties": false,
+      "description": "Dossier-level recommendation with its confidence and basis.",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/RecommendationDecision"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "basis_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Basis Refs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "decision",
+        "confidence",
+        "rationale"
+      ],
+      "title": "Recommendation",
+      "type": "object"
+    },
+    "RecommendationDecision": {
+      "description": "Dossier-level recommendation.",
+      "enum": [
+        "Accept",
+        "Minor revision",
+        "Major revision",
+        "Reject"
+      ],
+      "title": "RecommendationDecision",
+      "type": "string"
+    },
+    "ReportingGap": {
+      "additionalProperties": false,
+      "description": "A documented problem or missing piece of information.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "gap_type": {
+          "$ref": "#/$defs/GapType"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "basis_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Basis Refs",
+          "type": "array"
+        },
+        "inference": {
+          "default": false,
+          "title": "Inference",
+          "type": "boolean"
+        },
+        "inference_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inference Reason"
+        }
+      },
+      "required": [
+        "id",
+        "gap_type",
+        "text"
+      ],
+      "title": "ReportingGap",
+      "type": "object"
+    },
+    "SectionSpan": {
+      "additionalProperties": false,
+      "description": "Character range inside a named section produced by the heading map.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "section_span",
+          "default": "section_span",
+          "title": "Kind",
+          "type": "string"
+        },
+        "section": {
+          "minLength": 1,
+          "title": "Section",
+          "type": "string"
+        },
+        "char_start": {
+          "minimum": 0,
+          "title": "Char Start",
+          "type": "integer"
+        },
+        "char_end": {
+          "minimum": 0,
+          "title": "Char End",
+          "type": "integer"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        },
+        "bbox": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bbox"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        },
+        "printed_page": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Printed Page"
+        }
+      },
+      "required": [
+        "file",
+        "section",
+        "char_start",
+        "char_end"
+      ],
+      "title": "SectionSpan",
+      "type": "object"
+    },
+    "SheetCell": {
+      "additionalProperties": false,
+      "description": "A single cell of a spreadsheet sheet.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "sheet_cell",
+          "default": "sheet_cell",
+          "title": "Kind",
+          "type": "string"
+        },
+        "sheet": {
+          "minLength": 1,
+          "title": "Sheet",
+          "type": "string"
+        },
+        "row": {
+          "minimum": 1,
+          "title": "Row",
+          "type": "integer"
+        },
+        "col": {
+          "minimum": 1,
+          "title": "Col",
+          "type": "integer"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        }
+      },
+      "required": [
+        "file",
+        "sheet",
+        "row",
+        "col"
+      ],
+      "title": "SheetCell",
+      "type": "object"
+    },
+    "SourceKind": {
+      "description": "Kind of source that carries a piece of evidence.",
+      "enum": [
+        "text",
+        "table",
+        "figure",
+        "file",
+        "vision_transcription"
+      ],
+      "title": "SourceKind",
+      "type": "string"
+    },
+    "SummaryAssertion": {
+      "additionalProperties": false,
+      "description": "A cross-paper statement with the papers, claims, and locators behind it.",
+      "properties": {
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "paper_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Paper Refs",
+          "type": "array"
+        },
+        "claim_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Claim Refs",
+          "type": "array"
+        },
+        "locators": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Locator"
+          },
+          "title": "Locators",
+          "type": "array"
+        },
+        "inference": {
+          "default": false,
+          "title": "Inference",
+          "type": "boolean"
+        },
+        "inference_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inference Reason"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "SummaryAssertion",
+      "type": "object"
+    },
+    "TableCell": {
+      "additionalProperties": false,
+      "description": "A single cell of an in-document table.",
+      "properties": {
+        "file": {
+          "minLength": 1,
+          "title": "File",
+          "type": "string"
+        },
+        "kind": {
+          "const": "table_cell",
+          "default": "table_cell",
+          "title": "Kind",
+          "type": "string"
+        },
+        "page": {
+          "minimum": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "table_id": {
+          "minLength": 1,
+          "title": "Table Id",
+          "type": "string"
+        },
+        "row": {
+          "minimum": 1,
+          "title": "Row",
+          "type": "integer"
+        },
+        "col": {
+          "minimum": 1,
+          "title": "Col",
+          "type": "integer"
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Caption"
+        },
+        "bbox": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bbox"
+        },
+        "text_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Hash"
+        }
+      },
+      "required": [
+        "file",
+        "page",
+        "table_id",
+        "row",
+        "col"
+      ],
+      "title": "TableCell",
+      "type": "object"
+    },
+    "TypeDispute": {
+      "additionalProperties": false,
+      "description": "Structured record of a review call that lowers a claim's standard.",
+      "properties": {
+        "claim_id": {
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "original_type": {
+          "$ref": "#/$defs/ClaimType"
+        },
+        "proposed_type": {
+          "$ref": "#/$defs/ClaimType"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "rerun_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaimType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "claim_id",
+        "original_type",
+        "proposed_type",
+        "reason"
+      ],
+      "title": "TypeDispute",
+      "type": "object"
+    },
+    "VerdictReason": {
+      "description": "Reason codes that explain a verdict.",
+      "enum": [
+        "evidence_supports",
+        "evidence_conflicts",
+        "no_evidence",
+        "evidence_not_locatable",
+        "evidence_quarantined",
+        "evidence_access_controlled",
+        "evidence_unreadable",
+        "execution_disabled",
+        "vision_disabled",
+        "vision_transcription_only",
+        "inference_standard_not_met"
+      ],
+      "title": "VerdictReason",
+      "type": "string"
+    },
+    "VerdictRecord": {
+      "additionalProperties": false,
+      "description": "The verdict, basis, confidence, and evidence for one claim.",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/VerdictValue"
+        },
+        "reason_code": {
+          "$ref": "#/$defs/VerdictReason"
+        },
+        "basis_code": {
+          "$ref": "#/$defs/BasisCode"
+        },
+        "basis_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Basis Refs",
+          "type": "array"
+        },
+        "evidence_confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "evidence_confidence_rationale": {
+          "title": "Evidence Confidence Rationale",
+          "type": "string"
+        },
+        "evidence_refs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "title": "Evidence Refs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "value",
+        "reason_code",
+        "basis_code",
+        "evidence_confidence",
+        "evidence_confidence_rationale"
+      ],
+      "title": "VerdictRecord",
+      "type": "object"
+    },
+    "VerdictValue": {
+      "description": "The three allowed scientific verdicts.",
+      "enum": [
+        "Verified",
+        "Contradicted",
+        "Cannot be assessed"
+      ],
+      "title": "VerdictValue",
+      "type": "string"
+    }
+  },
+  "description": "Root wrapper that documents both record shapes in one schema file.",
+  "properties": {
+    "dossier": {
+      "$ref": "#/$defs/DossierRecord"
+    },
+    "collection_summary": {
+      "$ref": "#/$defs/CollectionSummaryRecord"
+    }
+  },
+  "required": [
+    "dossier",
+    "collection_summary"
+  ],
+  "title": "SchemaDocument",
+  "type": "object"
+}

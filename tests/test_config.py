@@ -1,0 +1,186 @@
+"""Configuration loading, validation, home expansion, and hashing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from aivony.service import ConfigError, config_hash, load_app_config, validate_app_config
+from aivony.types import AppConfig, Caps, ProviderConfig, Role, RoleConfig
+
+_VALID_CONFIG = """
+default_provider = "local"
+data_root = "~/aivony-test-data"
+out_root = "~/aivony-test-out"
+manifest_path = "~/aivony-test-data/sources.csv"
+execution_policy = "disabled"
+vision_enabled = true
+
+[[providers]]
+id = "local"
+base_url = "http://127.0.0.1:1234/v1"
+api_key_env = "AIVONY_LOCAL_KEY"
+tier = "free"
+supports_json = true
+max_context = 8192
+
+[roles.reviewer]
+provider_id = "local"
+model = "local-model"
+
+[roles.extractor]
+provider_id = "local"
+model = "local-model"
+
+[caps]
+claims_per_paper = 9
+preview_chars = 1200
+
+[budget]
+max_requests = 7
+budget_usd = 0.5
+"""
+
+
+def _write_config(tmp_path: Path, text: str) -> Path:
+    """Write a TOML configuration and return its path."""
+    path = tmp_path / "config.toml"
+    _ = path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_load_app_config_maps_every_section(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, _VALID_CONFIG)
+
+    config = load_app_config(path)
+
+    assert [provider.id for provider in config.providers] == ["local"]
+    assert config.default_provider == "local"
+    assert config.roles[Role.REVIEWER].model == "local-model"
+    assert config.roles[Role.EXTRACTOR].provider_id == "local"
+    assert config.caps.claims_per_paper == 9
+    assert config.caps.preview_chars == 1200
+    assert config.caps.preview_rows == 5
+    assert config.budget.max_requests == 7
+    assert config.budget.budget_usd == pytest.approx(0.5)
+    assert config.execution_policy == "disabled"
+    assert config.vision_enabled is True
+    assert config.data_root == str(Path.home() / "aivony-test-data")
+    assert config.out_root == str(Path.home() / "aivony-test-out")
+    assert config.manifest_path == str(Path.home() / "aivony-test-data" / "sources.csv")
+
+
+def test_load_app_config_uses_aivony_config_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_config(tmp_path, _VALID_CONFIG)
+    monkeypatch.setenv("AIVONY_CONFIG", str(path))
+
+    config = load_app_config()
+
+    assert config.default_provider == "local"
+
+
+def test_load_app_config_missing_file_returns_defaults(tmp_path: Path) -> None:
+    config = load_app_config(tmp_path / "absent.toml")
+
+    assert config.providers == []
+    assert config.roles == {}
+    assert config.caps == Caps()
+    assert config.execution_policy == "disabled"
+    assert config.vision_enabled is False
+
+
+def test_config_hash_is_stable_and_sensitive(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, _VALID_CONFIG)
+    first = config_hash(load_app_config(path))
+    second = config_hash(load_app_config(path))
+
+    modified = _write_config(
+        tmp_path, _VALID_CONFIG.replace("claims_per_paper = 9", "claims_per_paper = 8")
+    )
+    changed = config_hash(load_app_config(modified))
+
+    assert first == second
+    assert first != changed
+    assert len(first) == 64
+
+
+def test_config_hash_ignores_role_insertion_order() -> None:
+    provider = ProviderConfig(
+        id="p",
+        base_url="http://127.0.0.1:1/v1",
+        api_key_env="AIVONY_TEST_KEY",
+    )
+    first = AppConfig(
+        providers=[provider],
+        roles={
+            Role.REVIEWER: RoleConfig(provider_id="p", model="m"),
+            Role.EXTRACTOR: RoleConfig(provider_id="p", model="m"),
+        },
+    )
+    second = AppConfig(
+        providers=[provider],
+        roles={
+            Role.EXTRACTOR: RoleConfig(provider_id="p", model="m"),
+            Role.REVIEWER: RoleConfig(provider_id="p", model="m"),
+        },
+    )
+
+    assert config_hash(first) == config_hash(second)
+
+
+def test_validate_app_config_accepts_consistent_config(tmp_path: Path) -> None:
+    config = load_app_config(_write_config(tmp_path, _VALID_CONFIG))
+
+    assert validate_app_config(config) == []
+
+
+def test_validate_app_config_reports_unknown_role_provider(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace('provider_id = "local"\nmodel', 'provider_id = "missing"\nmodel')
+    config = load_app_config(_write_config(tmp_path, text))
+
+    messages = validate_app_config(config)
+
+    assert any("role 'reviewer'" in message and "missing" in message for message in messages)
+
+
+def test_validate_app_config_reports_unknown_default_provider(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace('default_provider = "local"', 'default_provider = "nowhere"')
+    config = load_app_config(_write_config(tmp_path, text))
+
+    messages = validate_app_config(config)
+
+    assert any("default_provider 'nowhere'" in message for message in messages)
+
+
+def test_validate_app_config_rejects_non_positive_caps() -> None:
+    config = AppConfig(caps=Caps(claims_per_paper=0, preview_rows=-1))
+
+    messages = validate_app_config(config)
+
+    assert any("caps.claims_per_paper" in message for message in messages)
+    assert any("caps.preview_rows" in message for message in messages)
+
+
+def test_validate_app_config_reports_unresolvable_root(tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    _ = blocker.write_text("blocked\n", encoding="utf-8")
+    config = AppConfig(data_root=str(blocker / "child"))
+
+    messages = validate_app_config(config)
+
+    assert any("data root" in message and "not a directory" in message for message in messages)
+
+
+def test_invalid_toml_raises_config_error(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, "default_provider = [unclosed\n")
+
+    with pytest.raises(ConfigError) as raised:
+        _ = load_app_config(path)
+
+    assert raised.value.exit_code == 2
+    assert "invalid TOML" in raised.value.problem
+    assert raised.value.fix
