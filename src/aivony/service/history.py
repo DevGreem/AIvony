@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
-from aivony.types import RunHistoryEntry
+from aivony.types import RunHistoryEntry, elapsed_ms, normalize_run_name
 
 from .config import load_app_config
 from .errors import ConfigError
@@ -139,17 +139,23 @@ class DefaultRunHistory:
             status = _text(document.get("status")) or "unknown"
             paper_count = len(papers) if papers else len(dossier_dirs)
             created_at = _text(document.get("started_at")) or _mtime_text(mtime)
+            name = _run_name(document.get("name"))
+            elapsed = _document_elapsed_ms(document)
         else:
             status = _PUBLISHED_STATUS
             paper_count = len(dossier_dirs)
             created_at = _mtime_text(mtime)
+            name = None
+            elapsed = None
 
         return RunHistoryEntry(
             run_id=run_dir.name,
+            name=name,
             out_dir=str(run_dir),
             status=status,
             paper_count=paper_count,
             created_at=created_at,
+            elapsed_ms=elapsed,
             has_run_log=has_run_log,
             has_index=(run_dir / _INDEX).is_file(),
             has_collection_summary=(run_dir / _COLLECTION_SUMMARY).is_file(),
@@ -177,12 +183,16 @@ class DefaultRunHistory:
             if path.is_file():
                 artifacts[key] = str(path)
 
+        name = None if document is None else _run_name(document.get("name"))
+        elapsed = None if document is None else _document_elapsed_ms(document)
         return RunResult(
             run_id=run_dir.name,
             out_dir=str(run_dir),
             papers=papers,
             exit_code=_exit_code(papers),
             errors=[],
+            name=name,
+            elapsed_ms=elapsed,
             checks_enabled=True,
             artifacts=artifacts,
         )
@@ -222,6 +232,10 @@ def _papers_from_log(run_dir: Path, document: dict[str, Any]) -> list[PaperResul
                 validation_status=_text(record.get("validation_status")) or "ok",
                 dossier_paths=_dossier_paths(run_dir / paper_id),
                 error=_text(record.get("failure_reason")),
+                elapsed_ms=elapsed_ms(
+                    _text(record.get("started_at")),
+                    _text(record.get("ended_at")),
+                ),
             )
         )
     return papers
@@ -315,6 +329,22 @@ def _text(value: object) -> str | None:
         stripped = value.strip()
         return stripped or None
     return None
+
+
+def _run_name(value: object) -> str | None:
+    """Return a usable run label, degrading malformed text to ``None``."""
+    text = _text(value)
+    if text is None:
+        return None
+    try:
+        return normalize_run_name(text)
+    except ValueError:
+        return None
+
+
+def _document_elapsed_ms(document: dict[str, Any]) -> int | None:
+    """Derive a run's elapsed time from its logged ISO-8601 timestamps."""
+    return elapsed_ms(_text(document.get("started_at")), _text(document.get("ended_at")))
 
 
 def _mtime_text(mtime: float) -> str:

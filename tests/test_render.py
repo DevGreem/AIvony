@@ -65,6 +65,7 @@ from aivony.types import (
     VerdictReason,
     VerdictRecord,
     VerdictValue,
+    elapsed_ms,
 )
 from aivony.validate import lint
 
@@ -663,6 +664,57 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
     assert "Total: 3 paper(s); 1 published; 1 failed; 1 not reviewed." in rendered
 
 
+def _single_index_entry(paper_id: str) -> IndexEntry:
+    """Build one minimal index row for header tests."""
+    return IndexEntry(
+        paper_id=paper_id,
+        title=None,
+        status="ok",
+        reason=None,
+        recommendation=None,
+        recommendation_confidence=None,
+        verified=None,
+        contradicted=None,
+        cannot_assess=None,
+        execution_status=None,
+        excluded=None,
+        validation_status=None,
+        elapsed_ms=None,
+        cost_usd=None,
+    )
+
+
+def test_index_header_uses_the_run_name_when_present() -> None:
+    rendered = render_index([_single_index_entry("paper")], "run", name="baseline")
+
+    assert rendered.startswith("# Paper index: baseline (run)\n")
+
+
+def test_index_header_is_unchanged_without_a_name() -> None:
+    for name in (None, "", "   "):
+        rendered = render_index([_single_index_entry("paper")], "run", name=name)
+        assert rendered.startswith("# Paper index: run\n")
+
+
+def test_elapsed_ms_returns_none_for_missing_or_malformed_timestamps() -> None:
+    start = "2025-01-01T00:00:00+00:00"
+    end = "2025-01-01T00:00:01.500000+00:00"
+
+    assert elapsed_ms(start, end) == 1500
+    assert elapsed_ms(start, None) is None
+    assert elapsed_ms(None, end) is None
+    assert elapsed_ms("not-a-timestamp", end) is None
+    assert elapsed_ms(end, start) == 0
+
+
+def test_elapsed_ms_returns_none_when_naive_and_aware_timestamps_are_mixed() -> None:
+    naive = "2025-01-01T00:00:00"
+    aware = "2025-01-01T00:00:01.500000+00:00"
+
+    assert elapsed_ms(naive, aware) is None
+    assert elapsed_ms(aware, naive) is None
+
+
 def test_collection_summary_renders_assertions_and_readable_summarizer() -> None:
     record = CollectionSummaryRecord(
         conflicts=[
@@ -740,6 +792,7 @@ def test_collection_summary_marks_a_single_paper_run_as_not_assessed() -> None:
 def test_run_log_json_is_stable_and_carries_no_prompt_or_key() -> None:
     record = RunLog(
         run_id="run",
+        name="baseline",
         status="complete",
         versions=RunLogVersions(
             schema_version="1",
@@ -799,6 +852,8 @@ def test_run_log_json_is_stable_and_carries_no_prompt_or_key() -> None:
 
     assert first == second
     assert first.endswith("\n")
+    assert payload["run_id"] == "run"
+    assert payload["name"] == "baseline"
     assert payload["versions"]["policy_version"] == "1"
     assert payload["roles"]["reviewer"]["provider_id"] == "mock"
     assert payload["calls"][0]["prompt_hash"] == "prompt-hash"

@@ -155,7 +155,9 @@ from aivony.types import (
     SectionSpan,
     Span,
     VisionNeed,
+    elapsed_ms,
     locator_stable_str,
+    normalize_run_name,
 )
 from aivony.validate import lint, repair
 from aivony.validate.rules import validate_collection_summary
@@ -226,6 +228,7 @@ class PaperResult:
     validation_status: str
     dossier_paths: dict[str, str]
     error: str | None = None
+    elapsed_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +240,8 @@ class RunResult:
     papers: list[PaperResult]
     exit_code: int
     errors: list[str]
+    name: str | None = None
+    elapsed_ms: int | None = None
     checks_enabled: bool = True
     artifacts: dict[str, str] = field(default_factory=dict[str, str])
     too_long_policy: str = _DEFAULT_TOO_LONG_POLICY
@@ -509,6 +514,7 @@ class ReviewService:
         self,
         config: AppConfig,
         *,
+        name: str | None = None,
         mock: bool = False,
         allow_in_repo: bool = False,
         manifest: str | Path | None = None,
@@ -526,6 +532,9 @@ class ReviewService:
         no_cache: bool = False,
     ) -> None:
         self._config: AppConfig = config
+        # Validated eagerly: an unusable label must fail before the first call
+        # and before the output directory is created.
+        self._name: str | None = _validated_run_name(name)
         self._mock: bool = mock
         self._allow_in_repo: bool = allow_in_repo
         self._manifest: Path | None = None if manifest is None else Path(manifest).expanduser()
@@ -710,6 +719,7 @@ class ReviewService:
                 repository = Repository(db)
                 manifest = RunManifest(
                     run_id=paths.run_id,
+                    name=self._name,
                     schema_version=SCHEMA_VERSION,
                     pipeline_version=__version__,
                     policy_version=POLICY_VERSION,
@@ -849,7 +859,9 @@ class ReviewService:
             # already published before the token was observed.
             if stop_reason == _STOPPED_BY_USER and status == RunStatus.COMPLETE:
                 status = RunStatus.PARTIAL
-            repository.set_run_status(paths.run_id, status, _now())
+            run_ended_at = _now()
+            repository.set_run_status(paths.run_id, status, run_ended_at)
+            manifest = manifest.model_copy(update={"ended_at": run_ended_at})
             repository.insert_event(
                 paths.run_id,
                 "run_finished",
@@ -909,6 +921,8 @@ class ReviewService:
             papers=results,
             exit_code=exit_code,
             errors=errors,
+            name=manifest.name,
+            elapsed_ms=elapsed_ms(manifest.started_at, manifest.ended_at),
             checks_enabled=self._checks_enabled,
             artifacts=artifacts,
             too_long_policy=self._too_long_policy,
@@ -1326,6 +1340,7 @@ class ReviewService:
                     paper_client,
                     debug_log,
                     log_event,
+                    started_at=started_at,
                     replace_existing=replace_existing,
                     publish_on_failure=publish_on_failure,
                     metadata_extra=metadata_extra,
@@ -1501,6 +1516,7 @@ class ReviewService:
                         validation_status="not_run",
                         dossier_paths={},
                         error=reason,
+                        elapsed_ms=elapsed_ms(started_at, _now()),
                     ),
                     f"{paper.paper_id}: {reason}",
                     failed,
@@ -1515,7 +1531,7 @@ class ReviewService:
                 replace_existing=replace_existing,
                 execution_artifact=execution_artifact,
             )
-            self._record_paper(
+            ended_at = self._record_paper(
                 repository,
                 paths.run_id,
                 failed,
@@ -1534,6 +1550,7 @@ class ReviewService:
                     validation_status="not_run",
                     dossier_paths=published,
                     error=reason,
+                    elapsed_ms=elapsed_ms(started_at, ended_at),
                 ),
                 f"{paper.paper_id}: {reason}",
                 failed,
@@ -1567,7 +1584,7 @@ class ReviewService:
                 replace_existing=replace_existing,
                 execution_artifact=execution_artifact,
             )
-            self._record_paper(
+            ended_at = self._record_paper(
                 repository,
                 paths.run_id,
                 dossier,
@@ -1585,6 +1602,7 @@ class ReviewService:
                     status=PaperStatus.OK.value,
                     validation_status="ok",
                     dossier_paths=published,
+                    elapsed_ms=elapsed_ms(started_at, ended_at),
                 ),
                 None,
                 dossier,
@@ -1607,6 +1625,7 @@ class ReviewService:
                     validation_status=_VALIDATION_FAILED,
                     dossier_paths={},
                     error=_VALIDATION_FAILED,
+                    elapsed_ms=elapsed_ms(started_at, _now()),
                 ),
                 f"{paper.paper_id}: {_VALIDATION_FAILED}",
                 failed,
@@ -1621,7 +1640,7 @@ class ReviewService:
         )
         validation_path = write_validation(paths, paper.paper_id, report)
         published["validation"] = str(validation_path)
-        self._record_paper(
+        ended_at = self._record_paper(
             repository,
             paths.run_id,
             failed,
@@ -1644,6 +1663,7 @@ class ReviewService:
                 validation_status=_VALIDATION_FAILED,
                 dossier_paths=published,
                 error=_VALIDATION_FAILED,
+                elapsed_ms=elapsed_ms(started_at, ended_at),
             ),
             f"{paper.paper_id}: {_VALIDATION_FAILED}",
             failed,
@@ -1764,6 +1784,7 @@ class ReviewService:
         debug_log: DebugLog | None,
         log_event: Callable[[str, dict[str, Any]], None],
         *,
+        started_at: str,
         replace_existing: bool,
         publish_on_failure: bool = True,
         metadata_extra: dict[str, Any] | None = None,
@@ -1851,6 +1872,7 @@ class ReviewService:
                         validation_status=_VALIDATION_FAILED,
                         dossier_paths={},
                         error="too_long_invalid",
+                        elapsed_ms=elapsed_ms(started_at, _now()),
                     ),
                     f"{paper.paper_id}: too_long_invalid",
                     failed,
@@ -1864,11 +1886,11 @@ class ReviewService:
             )
             validation_path = write_validation(paths, paper.paper_id, report)
             published["validation"] = str(validation_path)
-            self._record_paper(
+            ended_at = self._record_paper(
                 repository,
                 paths.run_id,
                 failed,
-                _now(),
+                started_at,
                 validation_status=_VALIDATION_FAILED,
             )
             repository.insert_event(
@@ -1887,6 +1909,7 @@ class ReviewService:
                     validation_status=_VALIDATION_FAILED,
                     dossier_paths=published,
                     error="too_long_invalid",
+                    elapsed_ms=elapsed_ms(started_at, ended_at),
                 ),
                 f"{paper.paper_id}: too_long_invalid",
                 failed,
@@ -1900,11 +1923,11 @@ class ReviewService:
             resolver,
             replace_existing=replace_existing,
         )
-        self._record_paper(
+        ended_at = self._record_paper(
             repository,
             paths.run_id,
             record,
-            _now(),
+            started_at,
             validation_status="ok",
         )
         repository.insert_event(
@@ -1924,6 +1947,7 @@ class ReviewService:
                 validation_status="ok",
                 dossier_paths=published,
                 error=TOO_LONG_REASON,
+                elapsed_ms=elapsed_ms(started_at, ended_at),
             ),
             None,
             record,
@@ -1981,7 +2005,7 @@ class ReviewService:
 
         try:
             entries = _index_entries(repository, paths, ingested)
-            index_content = render_index(entries, paths.run_id)
+            index_content = render_index(entries, paths.run_id, name=manifest.name)
             artifacts["index"] = str(_publish_text(paths, "index.md", index_content))
         except Exception as error:  # noqa: BLE001 - artifacts must not hide paper results
             errors.append(f"index: {type(error).__name__}: {error}")
@@ -2479,8 +2503,9 @@ class ReviewService:
         started_at: str,
         *,
         validation_status: str,
-    ) -> None:
-        """Upsert the per-paper run record with its aggregated paid cost."""
+    ) -> str:
+        """Upsert the per-paper run record and return its end timestamp."""
+        ended_at = _now()
         repository.upsert_paper(
             PaperRecord(
                 run_id=run_id,
@@ -2490,11 +2515,12 @@ class ReviewService:
                 failure_reason=dossier.failure_reason,
                 sections_not_assessed=list(dossier.sections_not_assessed),
                 started_at=started_at,
-                ended_at=_now(),
+                ended_at=ended_at,
                 cost_usd=repository.paper_cost_usd(run_id, dossier.paper_id),
                 validation_status=validation_status,
             )
         )
+        return ended_at
 
 
 class _RunResolver:
@@ -2740,7 +2766,7 @@ def _index_entry(
         execution_status=execution,
         excluded=len(dossier.excluded_files) if dossier is not None else None,
         validation_status=record.validation_status,
-        elapsed_ms=_elapsed_ms(record.started_at, record.ended_at),
+        elapsed_ms=elapsed_ms(record.started_at, record.ended_at),
         cost_usd=record.cost_usd,
     )
 
@@ -2765,16 +2791,19 @@ def _verdict_counts(dossier: DossierRecord | None) -> tuple[int, int, int]:
     )
 
 
-def _elapsed_ms(started_at: str, ended_at: str | None) -> int | None:
-    """Return elapsed milliseconds, or ``None`` when a timestamp is unusable."""
-    if ended_at is None:
-        return None
+def _validated_run_name(value: str | None) -> str | None:
+    """Normalize a requested run label, reporting an actionable preflight error."""
     try:
-        start = datetime.fromisoformat(started_at)
-        end = datetime.fromisoformat(ended_at)
-    except ValueError:
-        return None
-    return max(0, int((end - start).total_seconds() * 1000))
+        return normalize_run_name(value)
+    except ValueError as error:
+        raise PreflightError(
+            "the run name is not usable",
+            cause=str(error),
+            fix=(
+                "pass at most 80 characters with no newline or other control "
+                "character, or omit --name"
+            ),
+        ) from None
 
 
 def _summarizer_failure_reason(error: BaseException) -> str:
@@ -2905,6 +2934,7 @@ def _stored_paper_result(record: PaperRecord, paths: RunPaths) -> PaperResult:
         validation_status=record.validation_status or "not_run",
         dossier_paths=dossier_paths,
         error=record.failure_reason,
+        elapsed_ms=elapsed_ms(record.started_at, record.ended_at),
     )
 
 

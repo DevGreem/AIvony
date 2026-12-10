@@ -408,6 +408,37 @@ def test_resume_skips_published_and_retries_failed(
     assert index.count("| bad |") == 1
 
 
+def test_resume_keeps_the_recorded_run_name(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    collection = _collection(tmp_path, "good", "bad")
+    config = _config(tmp_path)
+    first = ReviewService(
+        config,
+        name="baseline",
+        out=tmp_path / "run",
+        llm=_FailingLLM(fixture_llm, frozenset({"bad"})),
+    ).start(collection)
+    assert first.name == "baseline"
+    assert first.exit_code == 3
+
+    second = ReviewService(
+        config,
+        name="renamed",
+        resume=tmp_path / "run",
+        llm=fixture_llm,
+    ).start(collection)
+
+    assert second.exit_code == 0
+    assert second.name == "baseline"
+    assert second.elapsed_ms is not None
+    run_log = json.loads((tmp_path / "run" / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["name"] == "baseline"
+    index = (tmp_path / "run" / "index.md").read_text(encoding="utf-8")
+    assert index.startswith("# Paper index: baseline (run)\n")
+
+
 def test_resume_rejects_a_missing_run_directory(tmp_path: Path) -> None:
     with pytest.raises(PreflightError) as raised:
         ReviewService(

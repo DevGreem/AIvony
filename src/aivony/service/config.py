@@ -125,6 +125,21 @@ def validate_app_config(config: AppConfig) -> list[str]:
                 f'add a [[providers]] entry with id = "{provider_id}" or fix roles.{role.value}'
             )
 
+    for provider in config.providers:
+        if provider.api_format != "anthropic":
+            continue
+        if provider.supports_tools:
+            messages.append(
+                f"provider '{provider.id}' uses api_format = \"anthropic\", which does "
+                "not support tool calls; set supports_tools = false or use an "
+                "OpenAI-compatible provider"
+            )
+        if provider.supports_json_schema:
+            messages.append(
+                f"provider '{provider.id}' uses api_format = \"anthropic\", which has no "
+                "strict response_format (json_schema); set supports_json_schema = false"
+            )
+
     for name, value in _caps_values(config.caps):
         if value <= 0:
             messages.append(f"caps.{name} is {value}; every cap must be greater than zero")

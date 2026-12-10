@@ -34,10 +34,20 @@ class IndexEntry:
     cost_usd: float | None
 
 
-def render_index(entries: list[IndexEntry], run_id: str) -> str:
-    """Render the paper index as a deterministic Markdown table."""
+def render_index(
+    entries: list[IndexEntry],
+    run_id: str,
+    name: str | None = None,
+) -> str:
+    """Render the paper index as a deterministic Markdown table.
+
+    A non-empty run name leads the heading; the run ID stays visible as the
+    stable identifier in parentheses.
+    """
+    display_name = "" if name is None else _inline(name)
+    heading = f"{display_name} ({_inline(run_id)})" if display_name else _inline(run_id)
     lines: list[str] = [
-        f"# Paper index: {_inline(run_id)}",
+        f"# Paper index: {heading}",
         "",
         (
             "One row per input paper. Failed and not-reviewed papers stay in the "

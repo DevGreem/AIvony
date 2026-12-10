@@ -527,6 +527,18 @@
       "title": "Run Id",
       "type": "string"
     },
+    "name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Name"
+    },
     "status": {
       "title": "Status",
       "type": "string"

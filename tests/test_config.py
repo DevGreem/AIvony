@@ -263,3 +263,81 @@ def test_config_parses_the_optional_inspector_role(tmp_path: Path) -> None:
 
     assert config.providers[0].supports_tools is True
     assert config.roles[Role.INSPECTOR].model == "local-model"
+
+
+def test_legacy_provider_config_defaults_to_the_openai_api_format(tmp_path: Path) -> None:
+    config = load_app_config(_write_config(tmp_path, _VALID_CONFIG))
+
+    assert config.providers[0].api_format == "openai"
+
+
+def test_provider_config_parses_the_anthropic_api_format(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "max_context = 8192",
+        'max_context = 8192\napi_format = "anthropic"',
+        1,
+    )
+    config = load_app_config(_write_config(tmp_path, text))
+
+    assert config.providers[0].api_format == "anthropic"
+
+
+def test_config_rejects_an_unknown_api_format(tmp_path: Path) -> None:
+    text = _VALID_CONFIG.replace(
+        "max_context = 8192",
+        'max_context = 8192\napi_format = "grpc"',
+        1,
+    )
+
+    with pytest.raises(ConfigError) as raised:
+        load_app_config(_write_config(tmp_path, text))
+
+    assert "api_format" in raised.value.problem
+    assert "openai" in raised.value.problem
+    assert "anthropic" in raised.value.problem
+
+
+@pytest.mark.parametrize(
+    ("flag", "detail"),
+    [
+        ("supports_tools", "does not support tool calls"),
+        ("supports_json_schema", "no strict response_format"),
+    ],
+)
+def test_validate_app_config_rejects_unsupported_anthropic_capabilities(
+    flag: str,
+    detail: str,
+) -> None:
+    # The provider is deliberately unassigned: the wire format itself cannot
+    # honor the flag, so the problem must be reported before a role uses it.
+    provider = ProviderConfig(
+        id="claude",
+        base_url="https://claude.example/v1",
+        api_key_env="AIVONY_ANTHROPIC_KEY",
+        api_format="anthropic",
+    ).model_copy(update={flag: True})
+    config = AppConfig(providers=[provider])
+
+    messages = validate_app_config(config)
+
+    assert any(
+        "provider 'claude'" in message
+        and "anthropic" in message
+        and flag in message
+        and detail in message
+        for message in messages
+    )
+
+
+def test_validate_app_config_accepts_a_safe_anthropic_provider() -> None:
+    provider = ProviderConfig(
+        id="claude",
+        base_url="https://claude.example/v1",
+        api_key_env="AIVONY_ANTHROPIC_KEY",
+        api_format="anthropic",
+        supports_json=True,
+        supports_json_schema=False,
+        supports_tools=False,
+    )
+
+    assert validate_app_config(AppConfig(providers=[provider])) == []

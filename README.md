@@ -34,8 +34,11 @@ uv run python -m aivony --help
 ## Quickstart (offline, no key)
 
 The mock path needs no configuration file. To exercise the same configuration
-used for real providers, copy the example first; its three roles all use the
-`openrouter` provider, so a real run only needs `AIVONY_OPENROUTER_KEY`:
+used for real providers, copy the example first; its three required roles all
+use the `openrouter` provider, so a real run without `--vision` only needs
+`AIVONY_OPENROUTER_KEY`. The optional `vision` role points to the
+Anthropic-compatible example provider and needs `AIVONY_ANTHROPIC_KEY` only
+when vision is enabled:
 
 ```bash
 mkdir -p ~/.aivony
@@ -80,6 +83,45 @@ the run-level
 [`run_log.json`](examples/expected_out/run_log.json). The mock
 responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
 can point `--mock` at another recording.
+
+## Run name and timing
+
+A run always has a generated ID, but `aivony review` accepts an optional human
+label:
+
+```bash
+uv run aivony review examples/mini_paper --mock --name "baseline no vision"
+uv run aivony review examples/mini_paper --mock --name "session 3" --json
+```
+
+`--name` is a label, never the run ID: the output directory, the database key,
+and `--resume` keep using the generated ID. The value is trimmed; an empty or
+whitespace-only value means "no name"; more than 80 characters or a line break
+or another control character stops the run before the first model call. The
+text is stored as typed (no slug, transliteration, or case folding), and two
+runs may share a name. The label appears in the run manifest, `run_log.json`,
+the index heading (`# Paper index: <name> (<run_id>)`), the history list and
+UI, and the CLI header as `name (run_id)`. A run without a name shows its ID;
+no consumer prints an empty string.
+
+Each paper line in the default text output ends with its elapsed time, and a
+final `run time:` line reports the whole run:
+
+```text
+paper mini_paper: ok, validation ok, 12.3 s
+run time: 1m 02s
+```
+
+Durations are `842 ms` below one second, `12.3 s` below one minute, and
+`1m 02s` from one minute. A paper or run that did not record both timestamps
+shows `time unavailable` or `unavailable`, never a fabricated `0`. `--json`
+carries `name` (string or null), `elapsed_ms` on each paper, and the top-level
+`elapsed_ms`; an unavailable duration is `null`.
+
+`--resume` keeps the name recorded when the run first started. A `--name`
+passed together with `--resume` does not rename the run and is ignored. A
+resumed run's `run time` is measured from the first start to the final finish,
+so it includes the time the run was interrupted (the gap is not subtracted).
 
 ## Code execution (opt-in)
 
@@ -327,10 +369,11 @@ for explicit overrides, but a non-loopback bind is unsafe.
 
 The screens cover the current lifecycle: the runs started from this UI session,
 the runs already published under `out_root` (including after the UI restarts),
-a new run (folder, real mode with off-by-default mock and response cache,
-optional output directory and manifest, debug, allow-in-repo, plus code
-execution, vision, and resource resolution switches), the running/result view
-with each paper's status and validation, and a read-only dossier viewer.
+a new run (optional run name, folder, real mode with off-by-default mock and
+response cache, optional output directory and manifest, debug, allow-in-repo,
+plus code execution, vision, and resource resolution switches), the
+running/result view with each paper's status, duration, and validation, and a
+read-only dossier viewer.
 Dossier Markdown is escaped before rendering; the raw `dossier.json` is
 collapsible and read-only. Each paper has a primary **Open Dossier** button
 instead of a decorative link, plus **Ver resultados de ejecución**: the second
@@ -348,7 +391,10 @@ inside `out_root`, rebuilds the view from `run_log.json`, and falls back to the
 dossier files (and `validation.json`) for older runs that predate the run log.
 An older run with no run log keeps the honest `published` state but the badge
 reads **published (legacy, no run log)**. It never opens SQLite, so a UI restart
-shows the same published runs.
+shows the same published runs. A run with a name shows the name and keeps the
+run ID as a secondary identifier; a run without one shows the ID. The run page
+shows the total and per-paper duration, and the history card shows a duration
+when the run log allows deriving it, otherwise `unavailable`.
 
 Dossier, collection index, and collection summary text remains selectable,
 including inside the native desktop window: the `.aivony-selectable` rule sets
@@ -432,8 +478,8 @@ the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
   (`default_provider`, `data_root`, `out_root`, `manifest_path`,
   `vision_enabled`, `resolve_enabled` only when the document already has that
   key, and `too_long_threshold`), provider cards with **Add provider** /
-  **Remove** (id, base URL, `api_key_env`, tier, context and output limits,
-  capability switches, and optional rate limits), **Required roles**
+  **Remove** (id, base URL, `api_key_env`, API format, tier, context and output
+  limits, capability switches, and optional rate limits), **Required roles**
   (`classifier`, `extractor`, `reviewer`) and **Optional roles**
   (`summarizer`, `inspector`, `vision`) with one provider combobox and optional
   model field each, every cap as an editable upper bound, and optional numeric
@@ -443,6 +489,11 @@ the CLI. The screen shows the resolved path (`AIVONY_CONFIG`, then
   run switch (`--allow-exec` / `--no-exec`).
 - **Advanced TOML**: the full document as text for fields the form does not
   expose. Saving there reloads the form; saving the form reloads the TOML view.
+
+Switching a provider's **API format** to `anthropic` shows a note that tools
+and strict JSON schema are not supported and that vision needs
+`supports_vision`; the form saves `api_format` so the next run uses the
+Messages API.
 
 The form validates as you edit. A live panel runs the same loader and validator
 as the CLI over the current widgets (debounced by 300 ms) and lists every
@@ -572,8 +623,10 @@ cp config.example.toml ~/.aivony/config.toml
 
 The TOML file contains no secrets. Each provider names the environment variable
 that holds its key through `api_key_env`. The committed example defines an
-`openrouter` provider plus an optional, unused `openai` entry; all three roles
-point to `openrouter`, so only `AIVONY_OPENROUTER_KEY` is required:
+`openrouter` provider, an optional, unused `openai` entry, and an
+Anthropic-compatible `anthropic` provider used only by the optional `vision`
+role; the three required roles point to `openrouter`, so a run without
+`--vision` only needs `AIVONY_OPENROUTER_KEY`:
 
 ```toml
 default_provider = "openrouter"
@@ -645,10 +698,84 @@ probe. `review` repeats the key and capability checks before the first model
 call; a missing key or unsupported JSON output exits with code 2 before any
 token is spent.
 
-The provider must expose an OpenAI-compatible `POST /chat/completions` endpoint
-(the client builds it from `base_url`). Roles are `classifier`, `extractor`, and
-`reviewer`, plus the optional `vision` role used only with `--vision`; a role
-may name its own provider and model, otherwise `default_provider` applies.
+By default a provider must expose an OpenAI-compatible
+`POST /chat/completions` endpoint (the client builds it from `base_url`). Set
+`api_format = "anthropic"` to use the Messages API instead; see
+[Anthropic-compatible providers](#anthropic-compatible-providers). Roles are
+`classifier`, `extractor`, and `reviewer`, plus the optional `vision` role used
+only with `--vision`; a role may name its own provider and model, otherwise
+`default_provider` applies.
+
+### Anthropic-compatible providers
+
+`api_format` selects the wire format per provider. It defaults to `"openai"`,
+so every existing TOML keeps working. With `api_format = "anthropic"` the
+client posts to `{base_url}/messages` with the `x-api-key` and
+`anthropic-version: 2023-06-01` headers. `base_url` must include the version
+segment; the client ignores a trailing slash and appends `/messages`.
+
+```toml
+[[providers]]
+id = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "AIVONY_ANTHROPIC_KEY"
+api_format = "anthropic"
+tier = "paid"
+supports_json = true
+supports_json_schema = false
+supports_vision = true
+supports_tools = false
+max_context = 200000
+max_output_tokens = 8192
+
+[roles.vision]
+provider_id = "anthropic"
+# Replace with the model ID the provider publishes today.
+model = "claude-sonnet-4-5"
+```
+
+```bash
+export AIVONY_ANTHROPIC_KEY=...   # never commit or paste the key
+export AIVONY_OPENROUTER_KEY=... # the required roles stay on openrouter
+uv run aivony review examples/mini_paper --vision \
+  --out ~/.aivony/out/vision
+```
+
+The context and output values in the block are conservative caps, not a
+promise: adjust them to the limits the provider publishes for the model you
+choose. The example assigns only `roles.vision` to the Anthropic-compatible
+endpoint, so the three required roles stay on `openrouter` and the command
+above needs both keys. If you move the required roles as well, export only the
+keys those providers use. Set `max_output_tokens` explicitly for `api_format =
+"anthropic"`: when neither the request nor the provider sets a cap, the
+transport falls back to 4096 tokens, which can truncate a long dossier and
+surface as invalid JSON (the error then names the truncation at `max_tokens`).
+`doctor` reports the optional vision role without blocking, and `review
+--vision` checks `supports_vision`, `supports_json`, and
+`max_context >= 4096` before the first image.
+
+**What "Anthropic-compatible" means.** Any endpoint that implements the same
+Messages API contract (`POST {base_url}/messages`, `x-api-key`,
+`anthropic-version`) is accepted in principle. The example uses the official
+Anthropic endpoint; this repository does not verify third-party
+implementations, so do not assume an untested proxy works. The model ID is
+supplied by the provider and changes over time: copy the current ID into the
+role instead of treating the example as permanent.
+
+**Supported and unsupported.** Text, prompt-driven JSON, and base64 image input
+are supported. The Messages API has no `response_format`, so structured roles
+still need `supports_json = true`: the prompts embed the schema and ask for
+JSON, and the returned text is parsed and validated locally. Tools and strict
+JSON schema are not supported on this wire format in this version: a provider
+with `api_format = "anthropic"` and `supports_tools = true` or
+`supports_json_schema = true` fails capability validation with an actionable
+message, and a tool request never reaches the network. Keep both `false`.
+
+**Keys and cost.** `api_key_env` is mandatory and environment-only; the key is
+never written to the TOML, the run database, a log, a call record, or an error.
+`pricing.json` has no verified Claude row in this version, so those attempts
+report cost `unavailable` (`cost_* = null`), never an invented `0`. Add a row
+only with the provider's public price and its source URL.
 
 ## Prices and cost
 
@@ -720,6 +847,9 @@ blocks a run, but every cost is then reported unavailable.
 The committed rows were checked against OpenRouter's public model list
 (`https://openrouter.ai/api/v1/models`) on 2026-12-09. Prices change without
 notice: treat `pricing.json` as data to refresh, not as a billing guarantee.
+The example `anthropic` provider has no verified row: its calls report cost
+`unavailable` until a row with the provider's public price and source URL is
+added.
 
 ## Environment variables
 
@@ -734,6 +864,7 @@ Names only; see [`.env.example`](.env.example).
 | `AIVONY_MOCK_RESPONSES` | Recorded responses used by `--mock` |
 | `AIVONY_PRICING` | Price table path when it is not the committed `pricing.json` |
 | `AIVONY_<PROVIDER>_KEY` | Key named by a provider's `api_key_env` |
+| `AIVONY_ANTHROPIC_KEY` | Key for the example `anthropic` provider; needed only when a role uses it (the example `vision` role) |
 
 ## Output tree
 
@@ -778,8 +909,10 @@ pass, including partial runs:
 - `index.md` lists **every** input paper, including failed and not-reviewed
   ones. Each row has the paper ID, title when known, status, failure reason,
   recommendation and confidence, the three verdict counts, execution status,
-  excluded-file count, validation status, elapsed time, and cost. A value the
-  run did not measure says `unavailable`; it is never shown as a measured zero.
+  excluded-file count, validation status, elapsed time, and cost. The heading
+  uses the run name when present (`# Paper index: <name> (<run_id>)`) and the
+  run ID otherwise. A value the run did not measure says `unavailable`; it is
+  never shown as a measured zero.
   Markdown and UI views show confidence as the policy rubric band
   (`low (0–40%)`, `medium (40–70%)`, `high (70–100%)`), while `dossier.json`
   keeps the discrete `low`/`medium`/`high` enum; the band is not a calibrated
@@ -791,11 +924,12 @@ pass, including partial runs:
   inference with a reason. Fewer than two successful dossiers makes the summary
   `not_assessed`; it never invents cross-paper findings.
 - `run_log.json` is generated from SQLite (`runs`, `papers`, and `model_calls`).
-  It carries the schema, pipeline, policy, and prompt versions; provider and
-  role assignments; one record per model attempt with role, provider, configured
-  and returned model, prompt hash, token categories, finish reason, failure
-  class, latency, retry count, and free/paid cost; one record per paper; and the
-  run totals. It contains no API key and no prompt text.
+  It carries the optional run name, the schema, pipeline, policy, and prompt
+  versions; provider and role assignments; one record per model attempt with
+  role, provider, configured and returned model, prompt hash, token categories,
+  finish reason, failure class, latency, retry count, and free/paid cost; one
+  record per paper (including its `elapsed_ms` when measured); and the run
+  totals. It contains no API key and no prompt text.
 
 The collection summary makes at most one optional `summarizer` call per run.
 If the role is not configured, does not resolve, or the call fails, the
@@ -893,8 +1027,9 @@ validates the run ID, takes the lock, skips papers whose stored
 `validation_status` is `ok` and whose dossier still exists, retries failed
 papers, and continues missing ones. It publishes each paper at most once, and
 regenerates `index.md`, `collection_summary.md`, and `run_log.json` at the end.
-Without `--resume`, a non-empty output directory or an existing run database is
-still refused.
+The run keeps the name recorded at its first start; a `--name` passed with
+`--resume` is ignored and never renames the run. Without `--resume`, a
+non-empty output directory or an existing run database is still refused.
 
 `--max-requests`, `--budget-usd`, and `[budget].deadline_seconds` stop the run
 before starting work that would exceed them. A stop writes the completed
@@ -1062,6 +1197,9 @@ uv run aivony review examples/mini_paper --mock --no-checks
 - The mock path needs no key. Reviewing a paper from the local collection, kept
   outside the repository, requires a configured provider and its key; without
   it the run reports the missing variable and does not fabricate a dossier.
+- Anthropic-compatible providers are supported for text, prompt-driven JSON,
+  and vision only. Tools and strict JSON schema are rejected at preflight, and
+  cost is `unavailable` until `pricing.json` has a verified row for the model.
 - A paper may ship several visible PDFs (the article plus PDF supplements).
   Each PDF keeps its own 1-based page numbering and relative path; parse
   quality, page citations, and table/figure IDs are keyed per file, so a

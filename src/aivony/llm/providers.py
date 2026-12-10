@@ -135,6 +135,8 @@ def resolve_provider(
 
 def structured_output_mode(provider: ProviderConfig) -> str:
     """Return the structured-output mode the gateway uses for a provider."""
+    if provider.api_format == "anthropic":
+        return "prompt-embedded JSON"
     return "strict json_schema" if provider.supports_json_schema else "json_object"
 
 
@@ -179,6 +181,21 @@ def validate_capabilities(
                 f"provider '{provider.id}' for role '{role.value}' does not support JSON "
                 "output; set supports_json = true or assign the role to a JSON-capable provider"
             )
+
+        if provider.api_format == "anthropic":
+            if provider.supports_json_schema:
+                messages.append(
+                    f"provider '{provider.id}' for role '{role.value}' uses "
+                    'api_format = "anthropic"; the Messages API has no strict '
+                    "response_format; set supports_json_schema = false"
+                )
+            if provider.supports_tools:
+                messages.append(
+                    f"provider '{provider.id}' for role '{role.value}' uses "
+                    'api_format = "anthropic"; tool calls are not supported by this '
+                    "transport; set supports_tools = false or assign the role to an "
+                    "OpenAI-compatible provider"
+                )
 
         if provider.max_context <= 0:
             messages.append(

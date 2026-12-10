@@ -521,8 +521,11 @@ def test_example_document_parses_the_shipped_example() -> None:
 
     assert document["default_provider"] == "openrouter"
     provider_ids = [provider["id"] for provider in document["providers"]]
-    assert provider_ids == ["openrouter", "openai"]
+    assert provider_ids == ["openrouter", "openai", "anthropic"]
+    providers = {provider["id"]: provider for provider in document["providers"]}
+    assert providers["anthropic"]["api_format"] == "anthropic"
     assert document["roles"]["reviewer"]["provider_id"] == "openrouter"
+    assert document["roles"]["vision"]["provider_id"] == "anthropic"
 
 
 def test_save_document_round_trips_every_section(

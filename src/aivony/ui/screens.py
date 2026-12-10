@@ -30,6 +30,8 @@ from .state import (
     UiState,
     build_run_view,
     escape_markdown,
+    format_elapsed_ms,
+    run_display_name,
     vision_configuration_problem,
 )
 
@@ -151,6 +153,14 @@ _TOO_LONG_OPTIONS: dict[str, str] = {
     "summarize": "Deterministic summary",
 }
 _PROVIDER_TIERS: tuple[str, ...] = ("free", "paid")
+# The wire format selected per provider. ``openai`` is the documented default
+# and keeps every existing configuration unchanged.
+_PROVIDER_API_FORMATS: tuple[str, ...] = ("openai", "anthropic")
+_ANTHROPIC_FORMAT_NOTE = (
+    "Anthropic-compatible endpoints use POST {base_url}/messages with x-api-key. "
+    "Tools and strict json_schema are not supported; vision requires supports_vision."
+)
+_RUN_NAME_MAX_CHARS = 80
 # ``(long key written to TOML, short alias read from older files, label, marker)``
 _PROVIDER_LIMIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
     ("requests_per_minute", "rpm", "Requests per minute", "rpm"),
@@ -196,6 +206,7 @@ class _ProviderCard:
     supports_json_schema: Any
     supports_vision: Any
     supports_tools: Any
+    api_format: Any
     limits: dict[str, Any]
 
 
@@ -274,6 +285,19 @@ def build_pages(
                 placeholder="examples/mini_paper",
             ).classes("w-full")
             folder.mark("ui-folder")
+            run_name = (
+                ui.input(
+                    "Run name (optional)",
+                    placeholder="baseline no vision",
+                )
+                .props(f"maxlength={_RUN_NAME_MAX_CHARS}")
+                .classes("w-full")
+                .mark("ui-run-name")
+            )
+            ui.label(
+                "A label for this run, stored with the results. It never changes the "
+                "run ID or the output directory; leave it empty to show the run ID."
+            ).classes("text-xs text-grey-7 whitespace-pre-wrap")
             mock = ui.switch(
                 "Mock (recorded responses; no API key)",
                 value=False,
@@ -366,6 +390,16 @@ def build_pages(
                 if not folder_value:
                     form_error.set_text("Problem: enter a paper folder.")
                     return
+                name_value = _optional_text(run_name.value)
+                if name_value is not None and (
+                    len(name_value) > _RUN_NAME_MAX_CHARS
+                    or any(ord(character) < 32 for character in name_value)
+                ):
+                    form_error.set_text(
+                        "Problem: the run name must be one line of at most "
+                        f"{_RUN_NAME_MAX_CHARS} characters without control characters."
+                    )
+                    return
                 options = RunOptions(
                     mock=bool(mock.value),
                     out=_optional_text(out.value),
@@ -377,6 +411,7 @@ def build_pages(
                     vision_enabled=bool(vision.value),
                     resolve_enabled=bool(resolve.value),
                     too_long_policy=_ui_too_long_policy(too_long_policy.value),
+                    name=name_value,
                 )
                 try:
                     service = factory(
@@ -385,6 +420,7 @@ def build_pages(
                         manifest=options.manifest,
                         out=options.out,
                         debug=options.debug,
+                        name=options.name,
                         no_cache=not options.use_cache,
                         execution_consent=options.execution_consent,
                         vision_enabled=options.vision_enabled,
@@ -1399,6 +1435,7 @@ def _add_provider_card(
     index = max((card.index for card in cards), default=-1) + 1
     provider_id = _document_text(provider, "id")
     tier = _document_text(provider, "tier") or "free"
+    api_format_value = _document_text(provider, "api_format") or "openai"
     max_output = _provider_optional_int(provider, "max_output_tokens")
     card_holder: list[_ProviderCard] = []
 
@@ -1476,6 +1513,20 @@ def _add_provider_card(
                 .classes("min-w-44")
                 .mark(f"ui-config-provider-max-output-tokens-{index}")
             )
+            api_format_select = (
+                ui.select(
+                    list(dict.fromkeys([*_PROVIDER_API_FORMATS, api_format_value])),
+                    label="API format",
+                    value=api_format_value,
+                )
+                .classes("min-w-40")
+                .mark(f"ui-config-provider-api-format-{index}")
+            )
+        api_format_note = (
+            ui.label("")
+            .classes("text-xs text-orange-8 whitespace-pre-wrap")
+            .mark(f"ui-config-provider-api-format-note-{index}")
+        )
         with ui.row().classes("w-full items-center gap-4 flex-wrap"):
             supports_json = ui.switch(
                 "supports_json",
@@ -1521,10 +1572,20 @@ def _add_provider_card(
         supports_json_schema=supports_json_schema,
         supports_vision=supports_vision,
         supports_tools=supports_tools,
+        api_format=api_format_select,
         limits=limits,
     )
     card_holder.append(card)
     cards.append(card)
+
+    def update_api_format_note() -> None:
+        """Warn about the Anthropic format's unsupported features."""
+        anthropic = _widget_text(api_format_select) == "anthropic"
+        api_format_note.set_text(_ANTHROPIC_FORMAT_NOTE if anthropic else "")
+        api_format_note.set_visibility(anthropic)
+
+    update_api_format_note()
+    api_format_select.on_value_change(update_api_format_note)
     if on_change is not None:
         id_input.on_value_change(on_change)
     if on_edit is not None:
@@ -1540,6 +1601,7 @@ def _add_provider_card(
             supports_json_schema,
             supports_vision,
             supports_tools,
+            api_format_select,
             *limits.values(),
         ):
             widget.on_value_change(on_edit)
@@ -1574,6 +1636,7 @@ def _read_provider_card(card: _ProviderCard) -> dict[str, Any]:
         "base_url": base_url,
         "api_key_env": api_key_env,
         "tier": _widget_text(card.tier) or "free",
+        "api_format": _widget_text(card.api_format) or "openai",
         "supports_json": _widget_bool(card.supports_json),
         "supports_json_schema": _widget_bool(card.supports_json_schema),
         "supports_vision": _widget_bool(card.supports_vision),
@@ -1626,14 +1689,32 @@ def _run_row(session: RunSession, entry: RunHistoryEntry | None = None) -> None:
     with ui.card().classes("w-full"):
         with ui.row().classes("w-full items-start justify-between"):
             with ui.column().classes("gap-1"):
+                duration: int | None = None
                 if session.history:
-                    run_name = entry.run_id if entry is not None else Path(session.out_dir).name
-                    ui.label(run_name).classes("text-lg font-semibold aivony-wrap")
+                    run_id = entry.run_id if entry is not None else Path(session.out_dir).name
+                    ui.label(
+                        run_display_name(entry.name if entry is not None else None, run_id)
+                    ).classes("text-lg font-semibold aivony-wrap")
                     ui.label("previous run").classes("text-xs text-grey-7")
+                    if entry is not None and entry.name:
+                        ui.label(f"run id: {entry.run_id}").classes("text-xs text-grey-7 break-all")
+                    duration = entry.elapsed_ms if entry is not None else None
                 else:
-                    ui.label(session.folder or "(unknown folder)").classes(
-                        "text-lg font-semibold aivony-wrap"
+                    raw_name = (
+                        session.view.name if session.view is not None else session.options.name
                     )
+                    display_name = raw_name.strip() if isinstance(raw_name, str) else ""
+                    if display_name:
+                        ui.label(display_name).classes("text-lg font-semibold aivony-wrap")
+                        ui.label(session.folder or "(unknown folder)").classes(
+                            "text-xs text-grey-7 aivony-wrap"
+                        )
+                    else:
+                        ui.label(session.folder or "(unknown folder)").classes(
+                            "text-lg font-semibold aivony-wrap"
+                        )
+                    if session.view is not None:
+                        duration = session.view.elapsed_ms
                 ui.label(session.out_dir).classes("text-xs text-grey-7 aivony-wrap")
             _run_status_badge(session, entry)
         with ui.row().classes("items-center gap-4"):
@@ -1643,6 +1724,10 @@ def _run_row(session: RunSession, entry: RunHistoryEntry | None = None) -> None:
                 paper_count = len(session.view.papers)
             if paper_count is not None:
                 ui.label(f"{paper_count} paper(s)").classes("text-xs")
+            if session.history or session.view is not None:
+                ui.label(f"time: {format_elapsed_ms(duration)}").classes("text-xs").mark(
+                    "ui-run-row-elapsed"
+                )
             ui.link("Open run", f"/runs/{session.ui_id}")
 
 
@@ -1734,15 +1819,28 @@ def _copy_dossier_button(paper: PaperView) -> None:
 
 
 def _run_summary_card(session: RunSession) -> None:
-    """Render the run title, start time, status badge, and output path."""
+    """Render the run title, name, start time, status badge, and output path."""
     with ui.card().classes("w-full"):
         with ui.row().classes("w-full items-start justify-between"):
             with ui.column().classes("gap-1"):
-                if session.history:
+                run_id: str | None = None
+                if session.view is not None:
+                    title = run_display_name(session.view.name, session.view.run_id)
+                    if session.view.name:
+                        run_id = session.view.run_id
+                elif session.history:
                     title = Path(session.out_dir).name or "(unknown run)"
                 else:
-                    title = session.folder or "(unknown folder)"
+                    raw_name = session.options.name
+                    typed_name = raw_name.strip() if isinstance(raw_name, str) else ""
+                    title = typed_name or session.folder or "(unknown folder)"
                 ui.label(title).classes("text-xl font-semibold aivony-wrap")
+                if run_id is not None:
+                    ui.label(f"run_id: {run_id}").classes("text-xs text-grey-7 aivony-wrap").mark(
+                        "ui-run-id"
+                    )
+                if not session.history and session.folder and session.folder != title:
+                    ui.label(session.folder).classes("text-xs text-grey-7 aivony-wrap")
                 ui.label(f"started {session.created_at}").classes("text-xs text-grey-7")
             _status_badge(session.status)
         ui.label(f"Output: {session.out_dir}").classes("text-xs aivony-wrap")
@@ -1785,11 +1883,18 @@ def _live_text(event: ReasoningProgress) -> str:
 def _render_view(session: RunSession, view: RunView) -> None:
     """Render a completed run: summary, errors, papers, and optional artifacts."""
     with ui.card().classes("w-full"):
-        with ui.row().classes("items-center gap-6"):
-            ui.label(f"Run {view.run_id}").classes("font-semibold break-all")
+        with ui.row().classes("w-full items-start justify-between"):
+            with ui.column().classes("gap-1"):
+                if view.name:
+                    ui.label(view.name).classes("font-semibold break-all").mark("ui-run-name")
+                    ui.label(f"run_id: {view.run_id}").classes("text-xs text-grey-7 break-all")
+                else:
+                    ui.label(f"Run {view.run_id}").classes("font-semibold break-all")
             _status_badge(view.status)
+        with ui.row().classes("items-center gap-6 flex-wrap"):
             ui.label(f"exit code {view.exit_code}")
             ui.label(f"{len(view.papers)} paper(s)")
+            ui.label(f"run time: {format_elapsed_ms(view.elapsed_ms)}").mark("ui-run-elapsed")
         if view.stop_reason == STOPPED_BY_USER:
             ui.label("Stopped by the user.").classes("text-orange-8").mark("ui-run-stopped")
         _render_cache_hits(session, view)
@@ -1833,10 +1938,13 @@ def _paper_card(session: RunSession, paper: PaperView) -> None:
     with ui.card().classes("w-full"):
         with ui.row().classes("w-full items-center justify-between"):
             ui.label(paper.paper_id).classes("text-lg font-semibold break-all")
-            with ui.row().classes("gap-2"):
+            with ui.row().classes("gap-2 items-center"):
                 _status_badge(paper.status)
                 if paper.validation_status != "ok":
                     _status_badge(paper.validation_status)
+                ui.label(format_elapsed_ms(paper.elapsed_ms)).classes("text-sm text-grey-7").mark(
+                    f"ui-paper-elapsed-{paper.paper_id}"
+                )
         if paper.error:
             ui.label(paper.error).classes(
                 "text-negative whitespace-pre-wrap aivony-selectable aivony-wrap"

@@ -96,6 +96,7 @@ class FakeFactory:
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        name: str | None = None,
         no_cache: bool = False,
         execution_consent: str = "disabled",
         vision_enabled: bool = False,
@@ -109,6 +110,7 @@ class FakeFactory:
                 "manifest": manifest,
                 "out": out,
                 "debug": debug,
+                "name": name,
                 "no_cache": no_cache,
                 "execution_consent": execution_consent,
                 "vision_enabled": vision_enabled,
@@ -220,6 +222,7 @@ def _paper(
     validation_status: str = "ok",
     dossier_paths: dict[str, str] | None = None,
     error: str | None = None,
+    elapsed_ms: int | None = None,
 ) -> PaperResult:
     """Build one paper result."""
     return PaperResult(
@@ -228,6 +231,7 @@ def _paper(
         validation_status=validation_status,
         dossier_paths={} if dossier_paths is None else dossier_paths,
         error=error,
+        elapsed_ms=elapsed_ms,
     )
 
 
@@ -239,6 +243,8 @@ def _result(
     errors: list[str] | None = None,
     cache_hits: int = 0,
     stop_reason: str | None = None,
+    name: str | None = None,
+    elapsed_ms: int | None = None,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -249,6 +255,8 @@ def _result(
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
         stop_reason=stop_reason,
+        name=name,
+        elapsed_ms=elapsed_ms,
     )
 
 
@@ -416,6 +424,135 @@ def test_new_run_flow_and_escaped_dossier(
     assert factory.calls
     assert factory.calls[0]["mock"] is False
     assert (out / "paper" / "dossier.md").read_text(encoding="utf-8") == before
+
+
+def test_new_run_name_is_trimmed_and_empty_means_none(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(out, [_paper("paper", dossier_paths=dossier)])
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            await user.should_see("Run name (optional)")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-run-name").type("  baseline run  ")
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+            await user.open("/new-run")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-start-run").click()
+            await user.should_see("Open Dossier", retries=80)
+
+    asyncio.run(scenario())
+
+    assert [call["name"] for call in factory.calls] == ["baseline run", None]
+
+
+def test_new_run_rejects_an_overlong_name_before_building_the_service(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    factory = FakeFactory(FakeService(out=out))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open("/new-run")
+            user.find(marker="ui-folder").type(str(tmp_path / "collection"))
+            user.find(marker="ui-run-name").type("x" * 81)
+            user.find(marker="ui-start-run").click()
+            await user.should_see("at most 80 characters", retries=20)
+            assert not factory.calls
+
+    asyncio.run(scenario())
+
+
+def test_run_page_shows_the_name_and_both_durations(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(
+        out,
+        [
+            _paper("paper", dossier_paths=dossier, elapsed_ms=842),
+            _paper("unfinished", elapsed_ms=None),
+        ],
+        name="baseline no vision",
+        elapsed_ms=62_000,
+    )
+    factory = FakeFactory(FakeService(out=out, result=result))
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(name="baseline no vision"),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("baseline no vision", retries=40)
+            await user.should_see("run_id: run")
+            await user.should_see("run time: 1m 02s")
+            await user.should_see("842 ms")
+            await user.should_see("unavailable")
+
+    asyncio.run(scenario())
+
+    assert session.view is not None
+    assert session.view.elapsed_ms == 62_000
+
+
+def test_history_row_shows_the_name_and_the_human_duration(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    named_out = tmp_path / "named-run"
+    legacy_out = tmp_path / "legacy-run"
+    _write_dossier(named_out, "paper")
+    _write_dossier(legacy_out, "paper")
+    named = _history_entry(named_out, name="baseline", elapsed_ms=12_300)
+    legacy = _history_entry(legacy_out)
+    history = FakeHistory(
+        entries=[named, legacy],
+        results={
+            str(named_out): _result(named_out, [_paper("paper")]),
+            str(legacy_out): _result(legacy_out, [_paper("paper")]),
+        },
+    )
+    factory = FakeFactory(FakeService(out=named_out))
+    state = UiState()
+
+    async def scenario() -> None:
+        async with _user(
+            factory=factory,
+            state=state,
+            build_pages=build_pages,
+            history=history,
+        ) as user:
+            await user.open("/")
+            await user.should_see("baseline")
+            await user.should_see("run id: named-run")
+            await user.should_see("time: 12.3 s")
+            await user.should_see("legacy-run")
+            await user.should_see("time: unavailable")
+
+    asyncio.run(scenario())
 
 
 def test_new_run_cache_switch_defaults_off_and_forwards_the_bypass(
@@ -980,14 +1117,18 @@ def _history_entry(
     *,
     status: str = "complete",
     has_run_log: bool = True,
+    name: str | None = None,
+    elapsed_ms: int | None = None,
 ) -> RunHistoryEntry:
     """Build a published-run entry for the page tests."""
     return RunHistoryEntry(
         run_id=out.name,
+        name=name,
         out_dir=str(out),
         status=status,
         paper_count=1,
         created_at="2026-12-09T10:00:00+00:00",
+        elapsed_ms=elapsed_ms,
         has_run_log=has_run_log,
     )
 

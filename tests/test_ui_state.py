@@ -25,7 +25,9 @@ from aivony.ui.state import (
     build_run_view,
     clip_output_lines,
     escape_markdown,
+    format_elapsed_ms,
     read_artifact,
+    run_display_name,
     vision_configuration_problem,
 )
 
@@ -54,6 +56,7 @@ def _paper(
     validation_status: str = "ok",
     dossier_paths: dict[str, str] | None = None,
     error: str | None = None,
+    elapsed_ms: int | None = None,
 ) -> PaperResult:
     """Build one paper result."""
     return PaperResult(
@@ -62,6 +65,7 @@ def _paper(
         validation_status=validation_status,
         dossier_paths={} if dossier_paths is None else dossier_paths,
         error=error,
+        elapsed_ms=elapsed_ms,
     )
 
 
@@ -73,6 +77,8 @@ def _run(
     errors: list[str] | None = None,
     cache_hits: int = 0,
     stop_reason: str | None = None,
+    name: str | None = None,
+    elapsed_ms: int | None = None,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -83,6 +89,8 @@ def _run(
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
         stop_reason=stop_reason,
+        name=name,
+        elapsed_ms=elapsed_ms,
     )
 
 
@@ -269,6 +277,56 @@ def test_run_view_copies_the_cache_hits_and_options_default_to_off(tmp_path: Pat
     assert RunOptions().vision_enabled is False
     assert RunOptions().resolve_enabled is False
     assert RunOptions().too_long_policy == "stop"
+    assert RunOptions().name is None
+    assert RunOptions(name="baseline").name == "baseline"
+
+
+def test_run_view_carries_the_name_and_elapsed_times(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(
+        _run(
+            out,
+            [_paper("paper", dossier_paths=dossier, elapsed_ms=842)],
+            name="baseline no vision",
+            elapsed_ms=62_000,
+        )
+    )
+
+    assert view.name == "baseline no vision"
+    assert view.elapsed_ms == 62_000
+    assert view.papers[0].elapsed_ms == 842
+
+
+def test_run_view_keeps_unavailable_times_as_none(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(
+        _run(out, [_paper("paper", dossier_paths=dossier)], name=None, elapsed_ms=None)
+    )
+
+    assert view.name is None
+    assert view.elapsed_ms is None
+    assert view.papers[0].elapsed_ms is None
+    assert format_elapsed_ms(view.elapsed_ms) == "unavailable"
+
+
+def test_format_elapsed_ms_uses_the_human_units() -> None:
+    assert format_elapsed_ms(None) == "unavailable"
+    assert format_elapsed_ms(0) == "0 ms"
+    assert format_elapsed_ms(842) == "842 ms"
+    assert format_elapsed_ms(12_300) == "12.3 s"
+    assert format_elapsed_ms(62_000) == "1m 02s"
+
+
+def test_run_display_name_falls_back_to_the_run_id() -> None:
+    assert run_display_name("baseline", "run-1") == "baseline"
+    assert run_display_name("  baseline  ", "run-1") == "baseline"
+    assert run_display_name(None, "run-1") == "run-1"
+    assert run_display_name("   ", "run-1") == "run-1"
+    assert run_display_name(None, "") == "(unknown run)"
 
 
 def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> None:
@@ -976,6 +1034,7 @@ def test_config_summary_reads_the_preview_groups() -> None:
     assert provider.supports == ("json",)
     assert provider.max_context == "128000"
     assert provider.max_output_tokens == "not set"
+    assert provider.api_format == "openai"
     assert [role.role for role in summary.roles] == ["reviewer"]
     assert summary.roles[0].provider_id == "openrouter"
     assert summary.roles[0].model == "openrouter/auto"
@@ -1002,6 +1061,21 @@ def test_config_summary_reads_the_preview_groups() -> None:
 def test_config_summary_rejects_invalid_toml() -> None:
     assert build_config_summary("not toml [") is None
     assert build_config_summary("[[providers]\n") is None
+
+
+def test_config_summary_reads_the_provider_api_format() -> None:
+    summary = build_config_summary(
+        """
+[[providers]]
+id = "claude"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "AIVONY_ANTHROPIC_KEY"
+api_format = "anthropic"
+"""
+    )
+
+    assert summary is not None
+    assert summary.providers[0].api_format == "anthropic"
 
 
 def test_config_summary_tolerates_mistyped_tables() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typer.testing import CliRunner
 
 import aivony.cli.main as main_module
 from aivony.cli.main import app
+from aivony.cli.output import format_elapsed_ms
 from aivony.llm import LLMClient, LLMError
 from aivony.service import ReviewService
 from aivony.store import Database, Repository
@@ -128,6 +130,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
         vision_enabled: bool | None = None,
         resolve_enabled: bool | None = None,
         no_cache: bool = False,
+        name: str | None = None,
     ) -> ReviewService:
         return real_service(
             config,
@@ -145,6 +148,7 @@ def _patch_service(monkeypatch: pytest.MonkeyPatch, llm: LLMClient) -> None:
             vision_enabled=vision_enabled,
             resolve_enabled=resolve_enabled,
             no_cache=no_cache,
+            name=name,
         )
 
     monkeypatch.setattr(main_module, "ReviewService", factory)
@@ -292,6 +296,145 @@ def test_review_json_publishes_dossiers(
     for artifact_path in artifacts.values():
         assert Path(artifact_path).is_file()
     assert "reviewing" in result.stderr
+
+
+def test_review_json_reports_the_run_name_and_elapsed_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+    out = tmp_path / "run"
+
+    result = _invoke(
+        ["review", str(_FIXTURE), "--out", str(out), "--name", "  baseline  ", "--json"]
+    )
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["name"] == "baseline"
+    assert isinstance(payload["elapsed_ms"], int)
+    assert payload["elapsed_ms"] >= 0
+    paper = payload["papers"][0]
+    assert isinstance(paper["elapsed_ms"], int)
+    assert paper["elapsed_ms"] >= 0
+    run_log: dict[str, Any] = json.loads(
+        Path(payload["artifacts"]["run_log"]).read_text(encoding="utf-8")
+    )
+    assert run_log["name"] == "baseline"
+    index = (out / "index.md").read_text(encoding="utf-8")
+    assert index.startswith("# Paper index: baseline (run)\n")
+
+
+def test_review_json_without_name_reports_null(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--json"])
+
+    assert result.exit_code == 0
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["name"] is None
+    assert isinstance(payload["elapsed_ms"], int)
+    assert (
+        (tmp_path / "run" / "index.md")
+        .read_text(encoding="utf-8")
+        .startswith("# Paper index: run\n")
+    )
+
+
+def test_review_allows_the_same_name_on_two_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    first = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "first"), "--name", "baseline", "--json"]
+    )
+    second = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "second"), "--name", "baseline", "--json"]
+    )
+
+    assert first.exit_code == 0
+    assert second.exit_code == 0
+    first_payload: dict[str, Any] = json.loads(first.stdout)
+    second_payload: dict[str, Any] = json.loads(second.stdout)
+    assert first_payload["name"] == second_payload["name"] == "baseline"
+    assert first_payload["run_id"] == "first"
+    assert second_payload["run_id"] == "second"
+    assert first_payload["run_id"] != second_payload["run_id"]
+
+
+def test_review_text_reports_name_paper_time_and_run_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    _patch_service(monkeypatch, fixture_llm)
+
+    result = _invoke(
+        ["review", str(_FIXTURE), "--out", str(tmp_path / "run"), "--name", "baseline"]
+    )
+
+    assert result.exit_code == 0
+    assert "run: baseline (run)" in result.stdout
+    paper_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("paper mini_paper:")
+    )
+    assert re.search(
+        r", (time unavailable|\d+ ms|\d+\.\d s|\d+m \d{2}s)$",
+        paper_line,
+    )
+    assert re.search(
+        r"^run time: (unavailable|\d+ ms|\d+\.\d s|\d+m \d{2}s)$",
+        result.stdout,
+        re.MULTILINE,
+    )
+
+
+def test_review_rejects_an_invalid_run_name_before_creating_the_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIVONY_CONFIG", str(_write_config(tmp_path)))
+    out = tmp_path / "run"
+
+    result = _invoke(
+        [
+            "review",
+            str(_FIXTURE),
+            "--mock",
+            "--out",
+            str(out),
+            "--name",
+            "line\nbreak",
+            "--json",
+        ]
+    )
+
+    assert result.exit_code == 2
+    payload: dict[str, Any] = json.loads(result.stdout)
+    assert payload["error"]["exit_code"] == 2
+    assert "name" in payload["error"]["problem"]
+    assert not out.exists()
+
+
+def test_format_elapsed_ms_matches_the_documented_shapes() -> None:
+    assert format_elapsed_ms(None) == "unavailable"
+    assert format_elapsed_ms(0) == "0 ms"
+    assert format_elapsed_ms(842) == "842 ms"
+    assert format_elapsed_ms(12_345) == "12.3 s"
+    assert format_elapsed_ms(60_000) == "1m 00s"
+    assert format_elapsed_ms(62_000) == "1m 02s"
 
 
 def test_review_records_the_resolution_toggle(

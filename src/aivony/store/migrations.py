@@ -3,9 +3,10 @@
 The slice creates the review-pipeline tables from the design contract. Version 5
 adds the ``executions`` table used by the opt-in sandbox; version 6 adds the
 ``fetches`` and ``resources`` audit tables for the opt-in resource resolver and
-the additive ``runs.resolve_enabled`` toggle. Every migration here is additive
-and keeps existing rows. ``check_results`` is present from version 3 for
-the deterministic data checks. Columns beyond the design DDL are additive
+the additive ``runs.resolve_enabled`` toggle; version 7 adds the optional
+``runs.name`` label. Every migration here is additive and keeps existing rows.
+``check_results`` is present from version 3 for the deterministic data checks.
+Columns beyond the design DDL are additive
 fields the frozen domain models already carry (``files.name``/``reason``,
 ``spans.instruction_like``/``image_hash``/``model_version``, ``claims.span_id``,
 and the run provenance JSON blobs needed to rebuild ``RunManifest``); the design
@@ -17,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 6
+SCHEMA_VERSION: Final[int] = 7
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -42,6 +43,7 @@ TABLES: Final[tuple[str, ...]] = (
 _SCHEMA: Final[str] = """
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
+  name TEXT,
   schema_version TEXT NOT NULL,
   pipeline_version TEXT NOT NULL,
   policy_version TEXT NOT NULL,
@@ -443,10 +445,13 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
 
     ``runs.resolve_enabled`` arrived with the resource resolver. Existing run
     databases keep their rows and default to resolution disabled.
+    ``runs.name`` arrived with the optional run label; legacy rows stay ``NULL``.
     """
     columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(runs)")}
     if columns and "resolve_enabled" not in columns:
         conn.execute("ALTER TABLE runs ADD COLUMN resolve_enabled INTEGER NOT NULL DEFAULT 0")
+    if columns and "name" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
 
 
 def _migrate_parse_quality(conn: sqlite3.Connection) -> None:

@@ -23,6 +23,7 @@ from aivony.llm import LLMRequest, LLMResponse
 from aivony.parse import ParsedDocument, parse_folder
 from aivony.review import PROMPT_VERSION, classify_types, extract_claims, review_paper
 from aivony.service import ReviewService, RunResult
+from aivony.service.config_io import example_config_text, parse_config_text
 from aivony.types import (
     SCHEMA_VERSION,
     AppConfig,
@@ -626,6 +627,23 @@ def test_mock_run_reproduces_expected_dossier(
     record, resolver = _expected_record()
     report = lint(record, resolver, "expected")
     assert report.findings == []
+
+
+def test_shipped_example_config_replays_the_committed_recording(
+    tmp_path: Path,
+    mini_paper_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The README quickstart copies the example; its prompts must replay."""
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(RESPONSES_PATH))
+    example = parse_config_text(example_config_text())
+    config = example.model_copy(update={"data_root": str(tmp_path / "data")})
+
+    result = ReviewService(config, mock=True, out=tmp_path / "run").start(mini_paper_dir)
+
+    assert result.exit_code == 0
+    assert result.errors == []
+    assert result.papers[0].validation_status == "ok"
 
 
 def test_expected_dossier_lints() -> None:
