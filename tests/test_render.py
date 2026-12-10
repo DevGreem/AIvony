@@ -17,8 +17,7 @@ from aivony.render import (
     IndexEntry,
     PlaceholderError,
     compute_derived,
-    confidence_band,
-    confidence_label,
+    confidence_display,
     dossier_dict,
     dossier_json,
     expand_text,
@@ -107,7 +106,7 @@ class FakeResolver:
 
     def get_policy_version(self, run_id: str) -> str | None:
         del run_id
-        return "1"
+        return "2"
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         del run_id, paper_id
@@ -180,7 +179,7 @@ def _verdict(span: Span) -> VerdictRecord:
 def _record() -> DossierRecord:
     span = _span("S1", "The treatment reduced the outcome by 12 points.")
     return DossierRecord(
-        policy_version="1",
+        policy_version="2",
         paper_id="mini_paper",
         title="Añejo trial",
         summary="The paper reports {{span:S1}} and {{derived:D1}} in total.",
@@ -190,6 +189,7 @@ def _record() -> DossierRecord:
         recommendation=Recommendation(
             decision=RecommendationDecision.ACCEPT,
             confidence=Confidence.MEDIUM,
+            confidence_percent=55,
             rationale="The main claim is verified.",
             basis_refs=["C1"],
         ),
@@ -307,39 +307,31 @@ def test_dossier_json_is_stable_and_preserves_unicode() -> None:
     payload: dict[str, object] = json.loads(first)
     assert next(iter(payload)) == "schema_version"
     assert payload["paper_id"] == "mini_paper"
-    assert dossier_dict(record)["policy_version"] == "1"
+    assert dossier_dict(record)["policy_version"] == "2"
 
 
-def test_confidence_bands_follow_the_policy_rubric() -> None:
-    assert confidence_band(Confidence.LOW) == "0–40%"
-    assert confidence_band(Confidence.MEDIUM) == "40–70%"
-    assert confidence_band(Confidence.HIGH) == "70–100%"
-    assert confidence_band("medium") == "40–70%"
-    assert confidence_band("unknown") is None
+def test_confidence_display_uses_the_reviewer_percentage() -> None:
+    assert confidence_display(72, Confidence.HIGH) == "72% (high)"
+    assert confidence_display(None, Confidence.MEDIUM) == "medium"
+    assert confidence_display(None, None) == "-"
 
 
-def test_confidence_label_keeps_the_level_and_the_band() -> None:
-    assert confidence_label(Confidence.LOW) == "low (0–40%)"
-    assert confidence_label(Confidence.MEDIUM) == "medium (40–70%)"
-    assert confidence_label(Confidence.HIGH) == "high (70–100%)"
-    assert confidence_label("unknown") == "unknown"
-
-
-def test_markdown_shows_confidence_bands_while_json_keeps_the_enum() -> None:
+def test_markdown_shows_the_percentage_while_json_keeps_claim_confidence() -> None:
     record = _record()
 
     rendered = render_dossier(record, _resolver())
 
-    assert "| medium \\(40–70%\\) |" in rendered
-    assert "- **Evidence confidence:** medium \\(40–70%\\) —" in rendered
-    assert "- **Confidence:** medium \\(40–70%\\)" in rendered
+    assert "- **Confidence:** 55% \\(medium\\)" in rendered
+    assert "| Confidence |" not in rendered
+    assert "**Evidence confidence:**" not in rendered
     for html_text in (_ui_html(rendered), _commonmark_html(rendered)):
-        assert "medium (40–70%)" in _visible(html_text)
+        assert "55% (medium)" in _visible(html_text)
     payload = dossier_dict(record)
     recommendation = cast(dict[str, Any], payload["recommendation"])
     entries = cast(list[dict[str, Any]], payload["evidence_check"])
     verdict = cast(dict[str, Any], entries[0]["verdict"])
     assert recommendation["confidence"] == "medium"
+    assert recommendation["confidence_percent"] == 55
     assert verdict["evidence_confidence"] == "medium"
 
 
@@ -533,7 +525,7 @@ def test_public_json_truncates_evidence_quotes_and_remains_lintable() -> None:
         ],
     )
     record = DossierRecord(
-        policy_version="1",
+        policy_version="2",
         paper_id="long_quote",
         summary="The paper reports a descriptive claim.",
         main_claims=[claim],
@@ -542,6 +534,7 @@ def test_public_json_truncates_evidence_quotes_and_remains_lintable() -> None:
         recommendation=Recommendation(
             decision=RecommendationDecision.ACCEPT,
             confidence=Confidence.MEDIUM,
+            confidence_percent=55,
             rationale="All main claims are verified.",
             basis_refs=["C1"],
         ),
@@ -944,7 +937,7 @@ def test_metacharacters_do_not_create_structure_or_extra_columns() -> None:
 
         rows = _table_rows(html_text)
         claim_row = next(row for row in rows if row and row[0] == "C1")
-        assert len(claim_row) == 8
+        assert len(claim_row) == 7
         assert claim_row[1] == _HOSTILE_CLAIM_TEXT
         check_row = next(row for row in rows if row and row[0] == "K1")
         assert len(check_row) == 8
@@ -1042,7 +1035,8 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
             status="ok",
             reason=None,
             recommendation="Accept",
-            recommendation_confidence="high",
+            recommendation_confidence="medium",
+            recommendation_confidence_percent=55,
             verified=2,
             contradicted=0,
             cannot_assess=1,
@@ -1059,6 +1053,7 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
             reason="model_unavailable",
             recommendation=None,
             recommendation_confidence=None,
+            recommendation_confidence_percent=None,
             verified=0,
             contradicted=0,
             cannot_assess=0,
@@ -1075,6 +1070,7 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
             reason=None,
             recommendation=None,
             recommendation_confidence=None,
+            recommendation_confidence_percent=None,
             verified=None,
             contradicted=None,
             cannot_assess=None,
@@ -1093,7 +1089,8 @@ def test_index_lists_failed_and_unreviewed_papers() -> None:
     assert "skip" in rendered
     assert "model_unavailable" in rendered
     assert "not_reviewed" in rendered
-    assert "high (70–100%)" in rendered
+    assert "55% (medium)" in rendered
+    assert "not a calibrated probability" in rendered
     assert "$0.0000" in rendered
     assert "unavailable" in rendered
     assert "Total: 3 paper(s); 1 published; 1 failed; 1 not reviewed." in rendered
@@ -1108,6 +1105,7 @@ def _single_index_entry(paper_id: str) -> IndexEntry:
         reason=None,
         recommendation=None,
         recommendation_confidence=None,
+        recommendation_confidence_percent=None,
         verified=None,
         contradicted=None,
         cannot_assess=None,

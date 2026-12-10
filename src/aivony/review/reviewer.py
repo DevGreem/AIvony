@@ -60,6 +60,7 @@ from .schema import (
     DataCodePlan,
     ReviewCandidate,
     ReviewClaimType,
+    ReviewRecommendation,
     ReviewResponse,
     ReviewVerdict,
     review_response_schema,
@@ -140,6 +141,23 @@ class ReviewPolicy(PolicyModule, Protocol):
         parse_quality: list[PageQuality],
     ) -> Confidence:
         """Return the recommendation confidence for the record."""
+        ...
+
+    def confidence_level(self, percent: int) -> Confidence:
+        """Derive the confidence level of an integer percentage."""
+        ...
+
+    def capped_recommendation_confidence(
+        self,
+        percent: int | None,
+        level: Confidence,
+    ) -> tuple[int, Confidence]:
+        """Cap a reviewer percentage to the level and derive its level."""
+        ...
+
+    @property
+    def CONFIDENCE_FALLBACK_PERCENT(self) -> dict[Confidence, int]:
+        """Midpoint percentage used when the reviewer omits a recommendation."""
         ...
 
     def verified_allowed(
@@ -269,7 +287,14 @@ def review_paper(
             parsed.parse_quality,
         )
     else:
-        recommendation = review.recommendation
+        review_rec = review.recommendation
+        recommendation = Recommendation(
+            decision=review_rec.decision,
+            confidence=policy.confidence_level(review_rec.confidence_percent),
+            confidence_percent=review_rec.confidence_percent,
+            rationale=review_rec.rationale,
+            basis_refs=list(review_rec.basis_refs),
+        )
         if changed:
             recommendation = _recalculate_recommendation(
                 policy,
@@ -277,7 +302,7 @@ def review_paper(
                 verdicts,
                 gaps,
                 parsed.parse_quality,
-                recommendation,
+                review_rec,
             )
 
     instruction_spans = sorted(span.span_id for span in visible_spans if span.instruction_like)
@@ -754,14 +779,20 @@ def apply_vision_transcriptions(
                 basis_refs = [gap.id for gap in gaps]
             if not basis_refs:
                 basis_refs = [claim.id for claim in dossier.main_claims]
+            level = policy.recommendation_confidence(
+                dossier.main_claims,
+                verdict_map,
+                dossier.parse_quality,
+            )
+            percent, level = policy.capped_recommendation_confidence(
+                recommendation.confidence_percent,
+                level,
+            )
             recommendation = recommendation.model_copy(
                 update={
                     "decision": decision,
-                    "confidence": policy.recommendation_confidence(
-                        dossier.main_claims,
-                        verdict_map,
-                        dossier.parse_quality,
-                    ),
+                    "confidence": level,
+                    "confidence_percent": percent,
                     "rationale": (
                         "The figure transcription changed the evidence record; the "
                         "recommendation follows the policy."
@@ -896,9 +927,12 @@ def _policy_recommendation(
     basis_refs = [claim.id for claim in claims if claim.is_main]
     if not basis_refs:
         basis_refs = [claim.id for claim in claims]
+    level = policy.recommendation_confidence(claims, verdict_map, parse_quality)
+    percent = policy.CONFIDENCE_FALLBACK_PERCENT[level]
     return Recommendation(
         decision=decision,
-        confidence=policy.recommendation_confidence(claims, verdict_map, parse_quality),
+        confidence=policy.confidence_level(percent),
+        confidence_percent=percent,
         rationale=_POLICY_FALLBACK_RATIONALE,
         basis_refs=basis_refs,
     )
@@ -910,7 +944,7 @@ def _recalculate_recommendation(
     verdicts: list[ClaimVerdict],
     gaps: list[ReportingGap],
     parse_quality: list[PageQuality],
-    response: Recommendation,
+    response: ReviewRecommendation,
 ) -> Recommendation:
     """Recompute a recommendation after a weak contradiction was downgraded."""
     verdict_map = {entry.claim_id: entry.verdict for entry in verdicts}
@@ -925,10 +959,15 @@ def _recalculate_recommendation(
             "missing_recommendation",
             "cannot recalculate a recommendation without main claims",
         )
-    confidence = policy.recommendation_confidence(claims, verdict_map, parse_quality)
+    level = policy.recommendation_confidence(claims, verdict_map, parse_quality)
+    percent, level = policy.capped_recommendation_confidence(
+        response.confidence_percent,
+        level,
+    )
     return Recommendation(
         decision=decision,
-        confidence=confidence,
+        confidence=level,
+        confidence_percent=percent,
         rationale=_WEAK_CONTRADICTION_RATIONALE,
         basis_refs=list(response.basis_refs),
     )

@@ -85,6 +85,19 @@ def _completion_payload(content: str) -> dict[str, object]:
     }
 
 
+def _review_payload(confidence_percent: object) -> dict[str, object]:
+    return {
+        "summary": "ok",
+        "data_code_plan": {},
+        "recommendation": {
+            "decision": "Major revision",
+            "confidence_percent": confidence_percent,
+            "rationale": "a main claim is contradicted",
+            "basis_refs": ["C1"],
+        },
+    }
+
+
 def _request_body(request: httpx.Request) -> dict[str, object]:
     decoded: object = json.loads(request.content.decode("utf-8"))
     assert isinstance(decoded, dict)
@@ -363,3 +376,23 @@ def test_strict_response_missing_a_field_still_fails_pydantic(
     with pytest.raises(ReviewError) as excinfo:
         _ = _decode(response)
     assert excinfo.value.failure_class == "invalid_response"
+
+
+def test_strict_review_schema_accepts_a_percentage_from_0_to_100() -> None:
+    schema = review_response_schema()
+    recommendation = schema["$defs"]["ReviewRecommendation"]
+    percent = recommendation["properties"]["confidence_percent"]
+
+    assert percent["type"] == "integer"
+    assert percent["minimum"] == 0
+    assert percent["maximum"] == 100
+    assert "confidence" not in recommendation["properties"]
+
+    for value in (0, 55, 100):
+        parsed = ReviewResponse.model_validate(_review_payload(value))
+        assert parsed.recommendation is not None
+        assert parsed.recommendation.confidence_percent == value
+
+    for invalid in (101, -1, 55.5):
+        with pytest.raises(ValidationError):
+            _ = ReviewResponse.model_validate(_review_payload(invalid))

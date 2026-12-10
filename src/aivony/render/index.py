@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .confidence import confidence_label
+from .confidence import confidence_display
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +24,7 @@ class IndexEntry:
     reason: str | None
     recommendation: str | None
     recommendation_confidence: str | None
+    recommendation_confidence_percent: int | None
     verified: int | None
     contradicted: int | None
     cannot_assess: int | None
@@ -52,8 +53,9 @@ def render_index(
         (
             "One row per input paper. Failed and not-reviewed papers stay in the "
             "index; `unavailable` marks a value the run did not measure. "
-            "Confidence shows the policy rubric band (for example "
-            "`medium (40–70%)`), not a calibrated probability."
+            "Confidence shows the reviewer's exact percentage and the level derived "
+            "from it (for example `72% (high)`). The percentage is a confidence "
+            "score, not a calibrated probability."
         ),
         "",
         (
@@ -71,7 +73,10 @@ def render_index(
             entry.status,
             entry.reason or "-",
             entry.recommendation or "-",
-            _confidence(entry.recommendation_confidence),
+            confidence_display(
+                entry.recommendation_confidence_percent,
+                entry.recommendation_confidence,
+            ),
             _count(entry.verified),
             _count(entry.contradicted),
             _count(entry.cannot_assess),
@@ -97,11 +102,6 @@ def render_index(
         ]
     )
     return "\n".join(lines)
-
-
-def _confidence(value: str | None) -> str:
-    """Render an optional confidence level with its policy rubric band."""
-    return "-" if value is None else confidence_label(value)
 
 
 def _count(value: int | None) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from aivony.render import check_run_log_schema, write_run_log_schema
@@ -39,6 +40,16 @@ def test_schema_documents_both_records_and_policy_version() -> None:
     assert "CollectionSummaryRecord" in text
     assert "policy_version" in text
     assert '"schema_version"' in text
+
+
+def test_schema_documents_recommendation_confidence_percent() -> None:
+    generated = json.dumps(dossier_json_schema())
+    assert '"confidence_percent"' in generated
+    assert '"minimum": 0' in generated
+    assert '"maximum": 100' in generated
+
+    committed = SCHEMA_PATH.read_text(encoding="utf-8")
+    assert '"confidence_percent"' in committed
 
 
 def test_committed_run_log_schema_matches_generated_bytes(tmp_path: Path) -> None:

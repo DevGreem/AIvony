@@ -61,11 +61,12 @@ Verified claim C6 (predictive) has no matrix row for tier paper_table and basis 
 ```
 
 The same two findings appear in the `validation` event at line 11 of
-`debug.jsonl`. The report also contains nine confidence findings: one for each
-of the eight claims with `evidence_confidence=high` where the tier mapping
-gives `medium`, and one for the `Accept`/`high` recommendation whose rubric
-value is `medium`. The linter did not disagree about the page numbers; it
-disagreed about what the evidence was allowed to prove.
+`debug.jsonl`. That archived report also contains nine confidence findings: one
+for each of the eight claims with `evidence_confidence=high` where the tier
+mapping gives `medium`, and one for the `Accept`/`high` recommendation whose
+rubric value was `medium` under the policy in force then. The linter did not
+disagree about the page numbers; it disagreed about what the evidence was
+allowed to prove.
 
 The relevant policy row is in the evidence matrix in
 [`docs/design/aivony.md`](design/aivony.md#total-evidence-matrix). A
@@ -105,8 +106,20 @@ matrix-invalid predictive `Verified` on `paper_table`, it now:
 - keeps the resolvable evidence references for audit;
 - adds a `missing_information` reporting gap for the absent held-out
   validation;
-- recomputes the recommendation and its confidence from the policy function;
-- records the prior and new values in `metadata.synthesis`.
+- recomputes the per-claim `evidence_confidence` from the cited tiers; the
+  historical run's self-reported `high` maps to `medium` under that rule;
+- recomputes the recommendation decision with the policy function, while
+  preserving the reviewer's confidence percentage and capping it at the maximum
+  of the level implied by the new record (`low` at most 39, `medium` at most 69,
+  `high` at most 100); the cap is recorded in `metadata.synthesis`;
+- records the prior and new verdict and confidence values in
+  `metadata.synthesis`.
+
+The linter still enforces the per-claim tier mapping. It no longer rejects the
+recommendation percentage for differing from an ordered recommendation rubric:
+in a v2 dossier it requires the percentage, checks that the stored level is
+derived from it, and requires a non-empty rationale. The recommendation
+*decision* is still validated against the policy.
 
 The behavior is covered by
 `tests/test_synthesize.py::test_predictive_paper_table_is_downgraded_with_evidence_and_gap`

@@ -142,23 +142,24 @@ These fields are stored on the claim (`is_main`, `is_central`) and on the check 
 
 ### Confidence
 
-There are two named scales; they are not interchangeable.
+There are two confidence values with different meanings; they are not interchangeable.
 
-`Recommendation.confidence` is the dossier-level confidence the competition asks for:
+`Recommendation` carries the dossier-level confidence the competition asks for:
 
-* `high`: every main claim is `Verified`, at least one main claim has `independent_data` or `author_data`, and no pipeline error affects a main claim.
-* `medium`: no main claim is `Contradicted`, but at least one main claim is `Cannot be assessed`, or a key claim's only support is `paper_table` or `transcription`.
-* `low`: any main claim is `Contradicted`, a pipeline error affects a main claim, or `parse_quality` reports a degraded parse (any page skipped or zero spans).
+* `confidence_percent`: an integer 0–100 chosen by the reviewer. It is the reviewer's confidence score on the versioned rubric, not a calibrated probability.
+* `confidence`: the level derived in code from the percentage: `low` 0–39, `medium` 40–69, `high` 70–100. The model never chooses this level for the recommendation.
+* The recommendation **decision** stays deterministic (`Reject` / `Major revision` / `Minor revision` / `Accept`); the percentage does not alter it. Whenever a policy pass (a main value change, a new gap, a check result, or `too_long`) recalculates the recommendation, the reviewer percentage is preserved and capped at the maximum of the implied level: `low` at most 39, `medium` at most 69, `high` at most 100. The cap is recorded in metadata.
+* If the reviewer omits the recommendation, the policy derives the decision and level as before and uses a fixed midpoint percentage per level: `low` 20, `medium` 55, `high` 85. The record is marked `recommendation_source = "policy_fallback"`.
 
-Apply the lowest matching level: `low` > `medium` > `high`.
-
-`Verdict.evidence_confidence` is the per-claim evidence strength:
+`VerdictRecord.evidence_confidence` is the per-claim evidence strength:
 
 * `high`: `independent_data` or `author_data` with a matching basis.
 * `medium`: `processed_data` or `paper_table` with a matching basis.
 * `low`: `transcription` (including vision transcription) or `none`.
 
-The reviewing model chooses both values and writes a one-sentence rationale; the linter checks the recommendation-level conditions and the per-claim tier mapping.
+Synthesis recomputes the per-claim level from the cited evidence tiers, and the linter rejects a mismatch. This value is an internal evidence audit: it stays in `dossier.json`, the linter, and the store, and it is not rendered in `dossier.md` (no `Confidence` column and no `Evidence confidence` line). There is no per-claim percentage.
+
+The reviewer writes a one-sentence recommendation rationale. The linter requires a v2 dossier to carry `confidence_percent`, checks that `confidence == confidence_level(confidence_percent)`, and requires a non-empty rationale. It does not compare the recommendation percentage with the deterministic recommendation rubric; the decision is validated separately by `check_recommendation`.
 
 ### Recommendation function
 
@@ -170,7 +171,7 @@ Apply the first matching rule; do not combine them:
 4. `Accept` if every main claim is `Verified`.
 5. If no main claim was extracted, the paper is `failed` with `no_main_claims`.
 
-The recommendation carries `basis_refs` to the claims and gaps that justify it.
+The recommendation carries `basis_refs` to the claims and gaps that justify it. The decision is independent of the confidence percentage.
 
 ### Locators and spans
 
@@ -212,7 +213,7 @@ The policy is page- and span-level, not only file-level. Each page's header regi
 
 ### Generated enforcement
 
-The matrix, the confidence rules, and the recommendation function are the single source in `src/aivony/policy.py` (`POLICY_VERSION`, `CLAIM_MATRIX`, `BASIS_CODES`, `CONFIDENCE_RULES`, `RECOMMENDATION_RULES`). `validate/rules.py` and `review/prompt.py` import it; the Markdown table is a render, not the source. Tests cover: every claim type has a total mapping; a contradicted main claim cannot be `high`; a `prevalence` claim on `transcription` fails; a `causal` claim relabeled `descriptive` is caught by the type pass or requires a `type_override_reason`; a novelty `Verified` fails; a vision-only `Verified` fails; a collection-summary inference without a flag fails.
+The matrix, the confidence rules, and the recommendation function are the single source in `src/aivony/policy.py` (`POLICY_VERSION`, `CLAIM_MATRIX`, `BASIS_CODES`, `CONFIDENCE_RULES`, `RECOMMENDATION_RULES`). `validate/rules.py` and `review/prompt.py` import it; the Markdown table is a render, not the source. Tests cover: every claim type has a total mapping; a recommendation level must match its derived percentage; a per-claim `evidence_confidence` must match the tier mapping; a `prevalence` claim on `transcription` fails; a `causal` claim relabeled `descriptive` is caught by the type pass or requires a `type_override_reason`; a novelty `Verified` fails; a vision-only `Verified` fails; a collection-summary inference without a flag fails.
 
 ## Technical Plan (Architecture)
 
@@ -251,7 +252,7 @@ folder
 [apply_checks] --> ReviewRecord with check results and vision spans
   |
   v
-[synthesize] --> final verdicts, confidence, recommendation
+[synthesize] --> final verdicts, per-claim confidence, recommendation (% + level)
   |
   v
 [summarize] --> CollectionSummaryRecord
@@ -263,7 +264,7 @@ folder
 [render] --> dossier.md, dossier.json, index.md, collection_summary.md, run_log.json
 ```
 
-The pipeline is deterministic except for model calls: claim extraction, the claim-type classifier for ambiguous claims, the per-paper review, the classifier fallback for ambiguous files, the bounded inspector and vision sub-stages, a confidence-only call when `apply_checks` changes a main verdict, and the collection summary. The reviewer has a closed, read-only tool set over the visible manifest: `list_visible()` and `read_visible(span_id)`, capped at 4 calls. It never receives a filesystem path and cannot open the quarantine store. The inspector is the other tool loop, over data and code. `plan` reports the worst case: 1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 1 confidence + 3 vision + 12 inspector calls per paper, plus 1 collection summary per run.
+The pipeline is deterministic except for model calls: claim extraction, the claim-type classifier for ambiguous claims, the per-paper review, the classifier fallback for ambiguous files, the bounded inspector and vision sub-stages, and the collection summary. The synthesis pass is deterministic: it never calls a model and caps the reviewer's recommendation percentage when a policy change alters the decision. The reviewer has a closed, read-only tool set over the visible manifest: `list_visible()` and `read_visible(span_id)`, capped at 4 calls. It never receives a filesystem path and cannot open the quarantine store. The inspector is the other tool loop, over data and code. `plan` reports the worst case: 1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 3 vision + 12 inspector calls per paper, plus 1 collection summary per run.
 
 ### 1.1 Service sequence
 
@@ -279,7 +280,7 @@ The diagram and `ReviewService` use one ordered list; no second sequence exists.
 8. `resolve` / `vision` — optional, bounded, consent-gated.
 9. `inspect` — deterministic checks first, agentic loop for irregular data.
 10. `apply_checks` — attach results; mark confidence stale on a main-verdict change.
-11. `synthesize` — final verdict, confidence, recommendation.
+11. `synthesize` — final verdicts, tier-derived per-claim confidence, recommendation decision with the reviewer percentage capped.
 12. `summarize` — one collection-summary call.
 13. `lint` — validator over the final `DossierRecord` and `CollectionSummaryRecord`.
 14. `render` — dossier, index, summary, run log.
@@ -328,17 +329,17 @@ Evidence tiers: `independent_data`, `author_data`, `processed_data`, `paper_tabl
 
 Verdict reason codes: `evidence_supports`, `evidence_conflicts`, `no_evidence`, `evidence_not_locatable`, `evidence_quarantined`, `evidence_access_controlled`, `evidence_unreadable`, `execution_disabled`, `vision_disabled`, `vision_transcription_only`, `inference_standard_not_met`. `pipeline_error`, `model_unavailable`, `too_long`, and `failed` are `ClaimStatus` values, not verdicts. A claim with a pipeline error is excluded from the verdict counts and shown as a system failure.
 
-Recommendation confidence and per-claim `evidence_confidence` are chosen by the reviewing model against the two scales in the Review Policy; the rationale and the evidence tier are stored with each. The linter checks the recommendation-level conditions and the per-claim tier mapping.
+The reviewer chooses the recommendation confidence percentage and writes its rationale; code derives the recommendation level. The per-claim `evidence_confidence` is derived from the cited evidence tier, not chosen as a free value. The linter checks the recommendation percentage/level consistency and the per-claim tier mapping.
 
-Additional domain types: `DerivedValue` (operation, input span IDs, unit, precision; the renderer computes the output); `VisionNeed` (claim ID, figure locator, reason); `ReportingGap` (`id`, `gap_type`, `text`, `basis_refs`, `inference`); `Question` (`text`, `basis_refs`); `Recommendation` (`decision`, `confidence`, `rationale`, `basis_refs`). `Claim` carries `status` and `claim_type_source`; `Verdict` carries `basis_code`, `basis_refs`, and `evidence_confidence`.
+Additional domain types: `DerivedValue` (operation, input span IDs, unit, precision; the renderer computes the output); `VisionNeed` (claim ID, figure locator, reason); `ReportingGap` (`id`, `gap_type`, `text`, `basis_refs`, `inference`); `Question` (`text`, `basis_refs`); `Recommendation` (`decision`, `confidence`, `confidence_percent`, `rationale`, `basis_refs`). `Claim` carries `status` and `claim_type_source`; `Verdict` carries `basis_code`, `basis_refs`, and `evidence_confidence`.
 
 ### 4. Review call contract
 
 Input: paper ID, page-anchored visible spans, table and figure captions, a compact data preview (5 rows and 2,000 characters per sheet), the Review Policy (the total matrix, confidence scales, recommendation function), the extracted claims and their types, the closed verdict vocabulary, the placeholder grammar, and the output JSON schema. The review call may raise a claim's standard; a lower type requires a structured `type_dispute`. The reviewer has a closed, read-only tool set over the visible manifest: `list_visible()` and `read_visible(span_id)`, capped at 4 calls. It never receives a filesystem path and cannot read the quarantine store.
 
-Output: a `ReviewRecord` that references the extracted claim IDs. It carries `evidence_candidates` (two or three per claim, each with rank and a reject reason, to populate `claim_decisions`), provisional verdicts with `basis_code`, confidence, rationale, a data and code plan, a `vision_need` list, `derived_values` (operation plus input span IDs), reporting gaps split into documented problems and missing information, questions with `basis_refs`, and a recommendation with `basis_refs`. All model-authored prose uses `{{span:ID}}` and `{{derived:ID}}` placeholders; check results are structured records with a locator, not placeholders. The model does not retype numbers or quotes.
+Output: a `ReviewRecord` that references the extracted claim IDs. It carries `evidence_candidates` (two or three per claim, each with rank and a reject reason, to populate `claim_decisions`), provisional verdicts with `basis_code`, confidence, rationale, a data and code plan, a `vision_need` list, `derived_values` (operation plus input span IDs), reporting gaps split into documented problems and missing information, questions with `basis_refs`, and a recommendation with `basis_refs` and an integer `confidence_percent` (the level is not returned). All model-authored prose uses `{{span:ID}}` and `{{derived:ID}}` placeholders; check results are structured records with a locator, not placeholders. The model does not retype numbers or quotes.
 
-The verdicts are provisional until `apply_checks` and `synthesize` run. If a paper exceeds the token threshold, `review` asks the user (or reads `--on-too-long`) to stop or continue with `too_long_summary`, a deterministic extract of the abstract, section headings, and tables/captions. `stop` marks the paper `too_long`; the run continues other papers and exits 3 at the end. `too_long_summary` records `sections_not_assessed` and caps confidence at `medium`. The default is `ask` on a TTY and `stop` otherwise; the choice is stored in the run manifest.
+The verdicts are provisional until `apply_checks` and `synthesize` run. If a paper exceeds the token threshold, `review` asks the user (or reads `--on-too-long`) to stop or continue with `too_long_summary`, a deterministic extract of the abstract, section headings, and tables/captions. `stop` marks the paper `too_long`; the run continues other papers and exits 3 at the end. `too_long_summary` records `sections_not_assessed` and caps the recommendation confidence percentage at 69 (`medium`). The default is `ask` on a TTY and `stop` otherwise; the choice is stored in the run manifest.
 
 ### 5. Inspector contract
 
@@ -350,7 +351,7 @@ The inspector receives the paper's data and code inventory and the claims that d
 
 If execution is declined, `run_code` is not registered and the dossier records `execution_disabled`. Caps: 12 tool calls, 120 seconds, 100 MB per paper, two data checks per paper. The inspector returns `CheckResult[]` attached to claim IDs and check IDs. Each `CheckResult` carries a locator (`table_cell`, `sheet_cell`, or `file_line`), a `tier`, a `source_kind`, and a `basis_code`; `apply_checks` rejects a result without a locator and materializes an `EvidenceRef` when it changes a verdict.
 
-A bounded vision sub-stage runs before `apply_checks` when the toggle is on and a `vision_need` exists. It stores an `image_transcription` span with its tier and image hash; when vision is off, the claim gets `vision_disabled`. `apply_checks` updates the data and code section and can change a verdict only when the result cites a span and a `basis_code`; the change is logged and marks the confidence stale. `synthesize` then recomputes the recommendation deterministically and makes one confidence-only call if a main verdict changed.
+A bounded vision sub-stage runs before `apply_checks` when the toggle is on and a `vision_need` exists. It stores an `image_transcription` span with its tier and image hash; when vision is off, the claim gets `vision_disabled`. `apply_checks` updates the data and code section and can change a verdict only when the result cites a span and a `basis_code`; the change is logged and marks the confidence stale. `synthesize` then recomputes the recommendation decision deterministically; the reviewer's confidence percentage is preserved and capped at the maximum of the new level, and the cap is recorded in metadata.
 
 ### 6. Quarantine and capability boundary
 
@@ -380,7 +381,7 @@ The linter validates the final `DossierRecord` after `synthesize` and the `Colle
 * Every placeholder resolves (`span`, `derived`); a `derived` value is recomputed by the renderer and matches the record; no numeric literal appears in model-authored prose outside a placeholder.
 * One of the three verdicts; `Verified` and `Contradicted` have at least one evidence reference and a `basis_code`; `Cannot be assessed` has a reason code. `Contradicted` has a conflicting evidence ref with a resolvable span; a `Contradicted` without a conflict fails. The verdict and reason code are compatible: a `Verified` with `no_evidence` or a `Cannot be assessed` with `evidence_supports` fails.
 * The `basis_code` is compatible with the claim type and the evidence tier from the generated Review Policy matrix. A causal `Verified` on `paper_table` or `transcription` fails; a prevalence `Verified` on `paper_table` or `transcription` fails; a novelty `Verified` fails; a `Verified` whose only evidence is a `vision_transcription` fails; a `type_override_reason` is required when the review call lowers a claim's standard.
-* Recommendation confidence follows the ordered rubric: a contradicted main claim forces `low` and cannot be `high`; `high` requires every main claim `Verified` and at least one `independent_data` or `author_data` claim. Per-claim `evidence_confidence` matches the tier mapping. `is_main` and `is_central` come from the claim record.
+* The recommendation carries `confidence_percent` in a v2 dossier, `confidence == confidence_level(confidence_percent)`, and a non-empty rationale. The linter does not compare the percentage with the deterministic recommendation rubric; `check_recommendation` validates the decision separately. Per-claim `evidence_confidence` matches the tier mapping. `is_main` and `is_central` come from the claim record.
 * No citation intersects the quarantine manifest.
 * Summary is 150 words or fewer after placeholder expansion.
 * Reporting gaps and questions have a resolvable `basis_refs` or are marked inference with a reason; the recommendation has `basis_refs`.
@@ -443,7 +444,7 @@ Execution is off by default. Consent is asked once per collection, after invento
 
 ### 13. Failure handling and resume
 
-A failed paper produces a `failed` dossier with `DossierRecord.status=failed` and a reason; the linter validates it as a system-failure record with no verdicts. A failure of a claim-scoped call marks that claim `model_unavailable`; a failure of the review or extraction call marks the paper `failed`. A paper too long for the context prompts the user (or reads `--on-too-long`); `stop` marks it `too_long` and exits 3, `too_long_summary` records `sections_not_assessed` and caps confidence at `medium`. A quota stop replays from the cache and prints the resume command. Partial runs exit 3 and list unreviewed papers in the index. A user-requested stop is a partial run with `stop_reason=stopped_by_user` and exit 3; it is not a paper failure. The run log distinguishes "execution not enabled" from "could not be run".
+A failed paper produces a `failed` dossier with `DossierRecord.status=failed` and a reason; the linter validates it as a system-failure record with no verdicts. A failure of a claim-scoped call marks that claim `model_unavailable`; a failure of the review or extraction call marks the paper `failed`. A paper too long for the context prompts the user (or reads `--on-too-long`); `stop` marks it `too_long` and exits 3, `too_long_summary` records `sections_not_assessed` and caps the recommendation confidence percentage at 69 (`medium`). A quota stop replays from the cache and prints the resume command. Partial runs exit 3 and list unreviewed papers in the index. A user-requested stop is a partial run with `stop_reason=stopped_by_user` and exit 3; it is not a paper failure. The run log distinguishes "execution not enabled" from "could not be run".
 
 ### 14. Observability
 
@@ -453,11 +454,11 @@ SQLite is the single source of truth; `run_log.json` is generated at the end. `c
 
 ### 15. Testing
 
-Unit tests cover locator encoding, linter rules, word counting after expansion, number normalization, placeholder substitution, the generated claim-type/evidence/basis matrix, type overrides, the recommendation/confidence boundary (a contradicted main claim cannot be high), prevalence on a transcription, derived values, check-driven evidence refs, and deny-overrides. A contract-consistency test compares `policy.py`, the locator enum, the domain model, the linter, the role registry, and provider capabilities. Integration tests run the synthetic fixture through a mock LLM and assert a lint-clean dossier, the canary result (separate, embedded, and visible-article instruction), the resume path, CSV/.xls/.xlsx/.rda/.Rd reading, and that a per-paper lint failure still publishes the other dossiers. A quota-fit test asserts the `plan` estimate against a low-RPD provider. Contract tests run the OpenAI adapter against a local stub and the Anthropic adapter through `httpx.MockTransport`; both must normalize into the same call record. CI runs 3.12 and 3.14, a Windows 3.12 smoke job, and an offline test suite. A one-page manual quality rubric covers summary, claim selection, evidence relevance, data/code check, gaps, questions, and recommendation; it is scored on paper 01 before M2.
+Unit tests cover locator encoding, linter rules, word counting after expansion, number normalization, placeholder substitution, the generated claim-type/evidence/basis matrix, type overrides, the recommendation percentage/level consistency and per-claim tier mapping, prevalence on a transcription, derived values, check-driven evidence refs, and deny-overrides. A contract-consistency test compares `policy.py`, the locator enum, the domain model, the linter, the role registry, and provider capabilities. Integration tests run the synthetic fixture through a mock LLM and assert a lint-clean dossier, the canary result (separate, embedded, and visible-article instruction), the resume path, CSV/.xls/.xlsx/.rda/.Rd reading, and that a per-paper lint failure still publishes the other dossiers. A quota-fit test asserts the `plan` estimate against a low-RPD provider. Contract tests run the OpenAI adapter against a local stub and the Anthropic adapter through `httpx.MockTransport`; both must normalize into the same call record. CI runs 3.12 and 3.14, a Windows 3.12 smoke job, and an offline test suite. A one-page manual quality rubric covers summary, claim selection, evidence relevance, data/code check, gaps, questions, and recommendation; it is scored on paper 01 before M2.
 
 ### 16. Performance and cost caps
 
-The measured corpus is about 64k tokens of text; one paper ranges from 28k to 107k characters. Caps: 12 claims per paper, 3 vision calls per paper, 4 reviewer tool calls per paper, 12 tool calls per paper, 2 data checks per paper. Budgets: `--max-requests`, `--budget-usd`, 8 minutes per paper, 60 minutes per collection; `plan` derives the collection deadline from the estimate. The gateway stops starting new work at the deadline and writes what exists. The worst case per paper is 1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 1 confidence + 3 vision + 12 inspector calls, plus 1 collection summary for the run; `plan` reports the estimate. Expected final run: 20-50 calls in the common case, 0.3-1.0M input tokens, 10-45 minutes.
+The measured corpus is about 64k tokens of text; one paper ranges from 28k to 107k characters. Caps: 12 claims per paper, 3 vision calls per paper, 4 reviewer tool calls per paper, 12 tool calls per paper, 2 data checks per paper. Budgets: `--max-requests`, `--budget-usd`, 8 minutes per paper, 60 minutes per collection; `plan` derives the collection deadline from the estimate. The gateway stops starting new work at the deadline and writes what exists. The worst case per paper is 1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 3 vision + 12 inspector calls, plus 1 collection summary for the run; `plan` reports the estimate. Expected final run: 20-50 calls in the common case, 0.3-1.0M input tokens, 10-45 minutes.
 
 ### 17. Repository layout
 
@@ -552,7 +553,7 @@ The author rejected these alternatives for the reasons below; the decision recor
 
 * **Pros**: Comparable across papers, auditable, and easy to test.
 * **Cons**: A deterministic function can hide context the model sees, and a cap can turn a nuanced judgement into a mechanical number.
-* **Reason for Rejection**: The reviewing model chooses the confidence against a versioned rubric; the rationale and the evidence tier are stored for audit.
+* **Reason for Rejection**: The reviewer chooses the recommendation percentage against a versioned rubric; code derives the level, and the percentage is capped whenever a policy pass recalculates the recommendation (a main value change, a new gap, a check result, or `too_long`). Per-claim confidence stays tier-derived. The rationale and the evidence tier are stored for audit.
 
 ### Alternative K: Always-on or never-on figure analysis
 
@@ -601,7 +602,7 @@ The author rejected these alternatives for the reasons below; the decision recor
 ## Non-Functional Requirements
 
 * **Security and privacy**: Execution is off by default and gated by a closed tool set. API keys come from environment variables and never enter the config, database, logs, or dossiers; the keychain is an optional desktop convenience. Competition data stays outside the tracked repository (`.ai/data/` is ignored); a rendered quote is at most 25 words; the public artifacts contain short quotes and locators only. The classifier sees only headers; the reviewer sees only visible spans. The Docker tier uses `--network=none`; the process tier has network available and is disclosed as not a security boundary. Paper text is data; instruction-like spans are flagged and never followed.
-* **Performance and cost**: The measured corpus is about 64k tokens. The common case is 20-50 calls per collection; the worst case is reported by `plan` (1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 1 confidence + 3 vision + 12 inspector calls per paper, plus one summary). Caps: 8 minutes per paper, 60 minutes per collection, 0.3-1.0M input tokens. `plan` and `doctor` check the estimate against the provider's remaining RPD/TPM. The gateway stops starting new work at the deadline and reports both free-tier and paid-equivalent costs.
+* **Performance and cost**: The measured corpus is about 64k tokens. The common case is 20-50 calls per collection; the worst case is reported by `plan` (1 extraction + 1 type + 1 review + 4 reviewer tool calls + 1 classifier + 3 vision + 12 inspector calls per paper, plus one summary). Caps: 8 minutes per paper, 60 minutes per collection, 0.3-1.0M input tokens. `plan` and `doctor` check the estimate against the provider's remaining RPD/TPM. The gateway stops starting new work at the deadline and reports both free-tier and paid-equivalent costs.
 * **Rollout and rollback**: The app is local and keeps no server state between runs; the local SQLite store and the response cache persist. Each lint-clean dossier is published independently; a failed dossier is written as a system record. On Windows, publish to a unique run directory or a pointer file. `--resume` replays the run and hits the response cache. The run manifest stores the config hash and the resolved providers; configuration edits are not a separate event stream.
 
 ## Additional Resources
@@ -735,7 +736,7 @@ render(run, store) -> None
 | `inspect` | `aivony.inspect` | claims + tools | `CheckResult[]` | inspector |
 | `persist_check_span` | `aivony.inspect.apply` | check | `EvidenceRef` | none |
 | `apply_checks` | `aivony.inspect.apply` | record + checks | `ReviewRecord` | none |
-| `synthesize` | `aivony.inspect.synthesize` | record + checks | `DossierRecord` | confidence only if a main verdict changed |
+| `synthesize` | `aivony.inspect.synthesize` | record + checks | `DossierRecord` | none (deterministic; caps the recommendation percentage if a main verdict changes) |
 | `lint` | `aivony.validate` | dossier + summary | `ValidationReport` | none |
 | `summarize` | `aivony.review.summary` | dossiers + manifest | `CollectionSummaryRecord` | summarizer |
 | `render` | `aivony.render` | records | artifacts | none |
@@ -753,17 +754,17 @@ render(run, store) -> None
 `CheckStatus` = `ok`, `not_run`, `execution_disabled`, `failed`, `no_template`.
 
 - `ok` + matching value: supports the claim. `ok` + conflicting value: contradicts.
-- `execution_disabled`, `not_run`, `failed`, `no_template`: if the claim depends on the check, `Cannot be assessed` with the status as reason; confidence capped at `medium`.
+- `execution_disabled`, `not_run`, `failed`, `no_template`: if the claim depends on the check, `Cannot be assessed` with the status as reason; the recommendation confidence percentage is capped at 69 (`medium`) whenever a policy pass recalculates the recommendation (a main value change, a new gap, a check result, or `too_long`).
 - A check changes a verdict only with a stored span, `tier`, `source_kind`, and `basis_code`; the change updates `claim_decisions.updated_by` and records the prior verdict in `events`.
 - A vision transcription corroborates; it is never the sole support for `Verified`.
 
 ### Synthesis
 
-Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `contradicts` check wins over a `Verified` review; a `Cannot be assessed` check downgrades only a claim that depends on it. Recompute confidence and recommendation from `policy.py`. If any main verdict changed, regenerate the summary and evidence prose from templates, or make one bounded reconcile call; mark any overtaken prose `superseded`. If zero main claims, the paper is `failed`.
+Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `contradicts` check wins over a `Verified` review; a `Cannot be assessed` check downgrades only a claim that depends on it. Recompute per-claim `evidence_confidence` from the cited tiers and the recommendation decision from `policy.py`; preserve the reviewer's recommendation percentage and cap it at the maximum of the level implied by the new record (39/69/100), recording the cap in `metadata.synthesis`. A change only to a claim's confidence is recorded as `confidence_recomputed` and does not recompute the recommendation or regenerate the summary. If a main claim's verdict **value** changed, regenerate the summary and evidence prose from templates; mark any overtaken prose `superseded`. If zero main claims, the paper is `failed`.
 
 ### Failure and too-long records
 
-`failure_record(dossier, reason) -> DossierRecord` returns `status=failed`, `failure_reason`, no verdicts, empty sections; the linter accepts it as a system record. A `too_long` dossier keeps `status=too_long`, `sections_not_assessed`, and confidence at most `medium`; the linter accepts the same branch. `review` exits 3 if any paper is `failed` or `too_long`; `validate` exits 4 for a lint failure.
+`failure_record(dossier, reason) -> DossierRecord` returns `status=failed`, `failure_reason`, no verdicts, empty sections; the linter accepts it as a system record. A `too_long` dossier keeps `status=too_long`, `sections_not_assessed`, and a recommendation confidence percentage at most 69 (`medium`); the linter accepts the same branch. `review` exits 3 if any paper is `failed` or `too_long`; `validate` exits 4 for a lint failure.
 
 ### Run log
 
@@ -771,7 +772,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 ```json
 {
-  "schema_version": "1", "run_id": "...", "name": null, "policy_version": "...", "prompt_version": "...",
+  "schema_version": "2", "run_id": "...", "name": null, "policy_version": "...", "prompt_version": "...",
   "providers": [], "roles": {},
   "calls": [{"call_id": "", "role": "", "provider_id": "", "configured_model": "",
     "provider_model_version": "", "prompt_hash": "", "prompt_tokens": 0, "cached_tokens": 0,
@@ -848,7 +849,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Versioned JSON schema for the graded artifact.
 * **Milestone**: M0.
-* **Proposed Changes**: Generated from the Pydantic models and committed. It covers the seven dossier sections, the locator union, the verdict enum, the reason codes, the evidence tiers, the confidence value and rationale, the recommendation enum, and the collection summary record. A test regenerates it and fails on drift.
+* **Proposed Changes**: Generated from the Pydantic models and committed. It covers the seven dossier sections, the locator union, the verdict enum, the reason codes, the evidence tiers, the recommendation percentage, its derived level, and its rationale, the recommendation enum, and the collection summary record. A test regenerates it and fails on drift.
 
 #### 10. `.github/workflows/ci.yml` (Create)
 
@@ -884,7 +885,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Claim and evidence models.
 * **Milestone**: M0.
-* **Proposed Changes**: `Claim` (with `claim_type_source`, `type_dispute`, and `status`), `TypeDispute` (claim ID, original type, proposed type, reason, re-run result), `EvidenceCandidate` (span, rank, reject reason), `EvidenceRef`, `VerdictRecord` (value, reason code, `basis_code`, `basis_refs`, `evidence_confidence`, rationale, evidence references), `DerivedValue` (operation, input span IDs, unit, precision; output computed by the renderer), `VisionNeed`, `CheckResult`, `DataCodeCheck`, `ReportingGap` (`id`, `gap_type`, text, `basis_refs`, `inference`, `inference_reason`), `Question` (text, `basis_refs`, `inference`, `inference_reason`), and `Recommendation` (decision, confidence, rationale, `basis_refs`).
+* **Proposed Changes**: `Claim` (with `claim_type_source`, `type_dispute`, and `status`), `TypeDispute` (claim ID, original type, proposed type, reason, re-run result), `EvidenceCandidate` (span, rank, reject reason), `EvidenceRef`, `VerdictRecord` (value, reason code, `basis_code`, `basis_refs`, `evidence_confidence`, rationale, evidence references), `DerivedValue` (operation, input span IDs, unit, precision; output computed by the renderer), `VisionNeed`, `CheckResult`, `DataCodeCheck`, `ReportingGap` (`id`, `gap_type`, text, `basis_refs`, `inference`, `inference_reason`), `Question` (text, `basis_refs`, `inference`, `inference_reason`), and `Recommendation` (decision, confidence, `confidence_percent`, rationale, `basis_refs`).
 
 #### 16. `src/aivony/types/dossier.py` (Create)
 
@@ -1076,7 +1077,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Review response schema.
 * **Milestone**: M1.
-* **Proposed Changes**: Pydantic models for the review response: `summary` (the 150-word draft), claims with `claim_type_source` and `type_dispute`, `evidence_candidates`, provisional `VerdictRecord`s with `basis_code` and `evidence_confidence`, `derived_values`, data/code plan, `vision_need`, reporting gaps, questions with `basis_refs`, and a recommendation with `basis_refs` and the dossier-level confidence. Reject responses with unknown fields or a fourth verdict.
+* **Proposed Changes**: Pydantic models for the review response: `summary` (the 150-word draft), claims with `claim_type_source` and `type_dispute`, `evidence_candidates`, provisional `VerdictRecord`s with `basis_code` and `evidence_confidence`, `derived_values`, data/code plan, `vision_need`, reporting gaps, questions with `basis_refs`, and a recommendation with `basis_refs` and an integer `confidence_percent` (the model never returns the level). Reject responses with unknown fields or a fourth verdict.
 
 #### 48. `src/aivony/review/reviewer.py` (Create)
 
@@ -1136,7 +1137,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Linter rules.
 * **Milestone**: M1.
-* **Proposed Changes**: One function per rule: schema, required sections, locator resolution, placeholder resolution (`span`, `derived`), no reported quantitative result as a raw numeric literal outside a placeholder except the `policy.py` allowlist (years, table/figure/section numbers, citation numbers, non-result counts); check results are structured records, not placeholders; verdict enum; generated `basis_code`/claim-type/evidence-tier compatibility; `TypeDispute` presence for a type change; recommendation and per-claim evidence confidence rules; reason code presence; quarantine intersection; word count after expansion; structured gaps/questions/recommendation `basis_refs`; and collection summary locators.
+* **Proposed Changes**: One function per rule: schema, required sections, locator resolution, placeholder resolution (`span`, `derived`), no reported quantitative result as a raw numeric literal outside a placeholder except the `policy.py` allowlist (years, table/figure/section numbers, citation numbers, non-result counts); check results are structured records, not placeholders; verdict enum; generated `basis_code`/claim-type/evidence-tier compatibility; `TypeDispute` presence for a type change; recommendation percentage, derived-level, and rationale rules (the decision is checked separately); per-claim evidence confidence tier mapping; reason code presence; quarantine intersection; word count after expansion; structured gaps/questions/recommendation `basis_refs`; and collection summary locators.
 
 #### 58. `src/aivony/validate/linter.py` (Create)
 
@@ -1172,7 +1173,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Collection index.
 * **Milestone**: M2.
-* **Proposed Changes**: One row per paper with ID, title, recommendation, confidence, verdict counts, execution status, excluded file count, validation status, time, and cost. The index is the first artifact a judge sees.
+* **Proposed Changes**: One row per paper with ID, title, recommendation, confidence as `<percent>% (<level>)`, verdict counts, execution status, excluded file count, validation status, time, and cost. The index preamble says the percentage is a confidence score, not a calibrated probability. The index is the first artifact a judge sees.
 
 #### 64. `src/aivony/render/summary.py` (Create)
 
@@ -1310,7 +1311,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Unit tests.
 * **Milestone**: M1.
-* **Proposed Changes**: Every rule, the 150-word count after expansion, number normalization, the generated claim-type/evidence/basis matrix, type overrides, the recommendation/evidence confidence boundary, a contradicted main claim cannot be high, a prevalence claim on a transcription fails, derived-value resolution, reporting-gap/question `basis_refs`, quarantine intersection, missing section, invalid verdict, unknown placeholder, one deterministic repair pass.
+* **Proposed Changes**: Every rule, the 150-word count after expansion, number normalization, the generated claim-type/evidence/basis matrix, type overrides, the recommendation percentage/derived-level boundary, the per-claim tier mapping, a prevalence claim on a transcription fails, derived-value resolution, reporting-gap/question `basis_refs`, quarantine intersection, missing section, invalid verdict, unknown placeholder, one deterministic repair pass.
 
 #### 87. `tests/test_store.py` (Create)
 
@@ -1328,7 +1329,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Unit tests.
 * **Milestone**: M3.
-* **Proposed Changes**: Consent off means no `run_code`; caps; sandbox timeout; env allowlist; check templates; vision on/off; verdict change requires a span and a `basis_code`; `synthesize` recomputes confidence/recommendation.
+* **Proposed Changes**: Consent off means no `run_code`; caps; sandbox timeout; env allowlist; check templates; vision on/off; verdict change requires a span and a `basis_code`; `synthesize` recomputes per-claim confidence, recomputes the recommendation decision, and caps the reviewer percentage without replacing it.
 
 #### 90. `tests/test_end_to_end.py` (Create)
 
@@ -1382,7 +1383,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Final consistency pass.
 * **Milestone**: M2.
-* **Proposed Changes**: After `apply_checks`, recompute verdict consistency, confidence, and recommendation from the structured ledger; make one confidence-only call if a main verdict changed; record the prior and new values. It never edits the dossier prose.
+* **Proposed Changes**: After `apply_checks`, recompute verdict consistency and per-claim confidence from the structured ledger; recompute the recommendation decision and cap the reviewer percentage at the implied level whenever a policy pass recalculates the recommendation (a main value change, a new gap, a check result, or `too_long`); record the prior and new values, including the cap. A confidence-only change does not touch the recommendation or the summary. It never edits the dossier prose.
 
 #### 99. `src/aivony/review/claim_type.py` (Create)
 
@@ -1452,7 +1453,7 @@ The files below are part of the target state. The Review Policy and the Implemen
 
 * **Type / Scope**: Too-long fallback.
 * **Milestone**: M2.
-* **Proposed Changes**: Build the deterministic `too_long_summary` extract (abstract, headings, tables/captions); set `sections_not_assessed`; cap confidence at `medium`; do not call the reviewer on the missing sections.
+* **Proposed Changes**: Build the deterministic `too_long_summary` extract (abstract, headings, tables/captions); set `sections_not_assessed`; cap the recommendation confidence percentage at 69 (`medium`); do not call the reviewer on the missing sections.
 
 #### 110. `schemas/run_log.schema.json` (Create)
 

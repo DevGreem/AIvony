@@ -300,7 +300,7 @@ class PromptAwareLLM:
             "questions": [],
             "recommendation": {
                 "decision": "Major revision",
-                "confidence": "medium",
+                "confidence_percent": 55,
                 "rationale": (
                     "The descriptive claims cite visible spans; the other claims "
                     "cannot be assessed under the policy matrix."

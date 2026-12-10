@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from aivony import policy
+from aivony.inspect.vision import VisionTranscription
 from aivony.llm import LLMError, LLMResponse
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
 from aivony.review import (
@@ -19,8 +20,10 @@ from aivony.review import (
     ReviewCandidate,
     ReviewClaimType,
     ReviewError,
+    ReviewRecommendation,
     ReviewResponse,
     ReviewVerdict,
+    apply_vision_transcriptions,
     build_review_request,
     failure_dossier,
     review_paper,
@@ -48,7 +51,6 @@ from aivony.types import (
     PageQuality,
     PaperStatus,
     Question,
-    Recommendation,
     RecommendationDecision,
     ReportingGap,
     Role,
@@ -381,9 +383,9 @@ def _response() -> ReviewResponse:
             )
         ],
         questions=[Question(text="Which test compared the two groups?", basis_refs=["C2"])],
-        recommendation=Recommendation(
+        recommendation=ReviewRecommendation(
             decision=RecommendationDecision.MAJOR_REVISION,
-            confidence=Confidence.LOW,
+            confidence_percent=55,
             rationale="a main claim is contradicted",
             basis_refs=["C2"],
         ),
@@ -444,7 +446,7 @@ def test_review_paper_builds_an_evidence_traced_dossier() -> None:
 
     assert dossier.status is PaperStatus.OK
     assert dossier.policy_version == policy.POLICY_VERSION
-    assert dossier.schema_version == "1"
+    assert dossier.schema_version == "2"
     assert dossier.paper_id == "mini_paper"
     assert dossier.summary
     assert [claim.claim_type for claim in dossier.main_claims] == [
@@ -467,7 +469,13 @@ def test_review_paper_builds_an_evidence_traced_dossier() -> None:
     assert conflicting.evidence_refs[0].matches_claim is False
     assert conflicting.evidence_refs[0].tier is EvidenceTier.AUTHOR_DATA
 
-    assert dossier.recommendation == _response().recommendation
+    recommendation = dossier.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
+    assert recommendation.rationale == "a main claim is contradicted"
+    assert recommendation.basis_refs == ["C2"]
     assert "recommendation_source" not in dossier.metadata
     assert len(llm.requests) == 1
     assert llm.requests[0].response_schema is not None
@@ -655,7 +663,20 @@ def test_review_paper_emits_derived_values_and_candidates() -> None:
 
 
 def test_review_paper_derives_a_missing_recommendation_from_policy() -> None:
-    response = _response().model_copy(update={"recommendation": None})
+    base = _response()
+    verdicts = [
+        base.verdicts[0],
+        ReviewVerdict(
+            claim_id="C2",
+            value=VerdictValue.CANNOT_ASSESS,
+            reason_code=VerdictReason.INFERENCE_STANDARD_NOT_MET,
+            basis_code=BasisCode.NONE,
+            evidence_confidence=Confidence.LOW,
+            evidence_confidence_rationale="the paper reports no randomized comparison",
+        ),
+        base.verdicts[2],
+    ]
+    response = base.model_copy(update={"recommendation": None, "verdicts": verdicts})
 
     dossier = review_paper(
         _parsed(),
@@ -671,13 +692,154 @@ def test_review_paper_derives_a_missing_recommendation_from_policy() -> None:
     recommendation = dossier.recommendation
     assert recommendation is not None
     assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
-    assert recommendation.confidence is Confidence.LOW
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
     assert recommendation.basis_refs == ["C1", "C2", "C3"]
     assert "omitted a recommendation" in recommendation.rationale
     assert not any(character.isdigit() for character in recommendation.rationale)
     report = lint(dossier, _Resolver(_spans()), "run-1")
     assert report.ok
     assert report.findings == []
+
+
+def test_review_paper_maps_a_high_recommendation_percentage() -> None:
+    response = _response().model_copy(
+        update={
+            "recommendation": ReviewRecommendation(
+                decision=RecommendationDecision.MAJOR_REVISION,
+                confidence_percent=72,
+                rationale="the descriptive claims are supported",
+                basis_refs=["C1"],
+            )
+        }
+    )
+
+    dossier = review_paper(
+        _parsed(),
+        _spans(),
+        _claims(),
+        FakeReviewLLM(response),
+        policy,
+        _manifest(),
+    )
+
+    recommendation = dossier.recommendation
+    assert recommendation is not None
+    assert recommendation.confidence is Confidence.HIGH
+    assert recommendation.confidence_percent == 72
+
+
+def test_review_rejects_a_recommendation_level_instead_of_a_percentage() -> None:
+    payload = _response().model_dump(mode="json")
+    payload["recommendation"] = {
+        "decision": "Major revision",
+        "confidence": "medium",
+        "rationale": "a main claim is contradicted",
+        "basis_refs": ["C2"],
+    }
+
+    with pytest.raises(ValidationError):
+        ReviewResponse.model_validate(payload)
+
+    llm = FakeReviewLLM(raw=payload)
+    with pytest.raises(ReviewError) as error:
+        review_paper(_parsed(), _spans(), _claims(), llm, policy, _manifest())
+    assert error.value.failure_class == "invalid_response"
+
+
+def test_review_weak_contradiction_caps_the_reviewer_percentage() -> None:
+    base = _weak_contradiction_response("S2", Confidence.MEDIUM)
+    recommendation = ReviewRecommendation(
+        decision=RecommendationDecision.MAJOR_REVISION,
+        confidence_percent=90,
+        rationale="the descriptive claims are supported",
+        basis_refs=["C1"],
+    )
+    response = base.model_copy(update={"recommendation": recommendation})
+
+    dossier = review_paper(
+        _parsed(),
+        _spans(),
+        _claims(),
+        FakeReviewLLM(response),
+        policy,
+        _manifest(),
+    )
+
+    assert _verdict(dossier, "C2").value is VerdictValue.CANNOT_ASSESS
+    capped = dossier.recommendation
+    assert capped is not None
+    assert capped.decision is RecommendationDecision.MAJOR_REVISION
+    assert capped.confidence is Confidence.MEDIUM
+    assert capped.confidence_percent == 69
+    assert capped.basis_refs == ["C1"]
+
+
+def test_apply_vision_transcriptions_caps_the_recommendation_percentage() -> None:
+    base = _response()
+    verdicts = [
+        ReviewVerdict(
+            claim_id="C1",
+            value=VerdictValue.CANNOT_ASSESS,
+            reason_code=VerdictReason.VISION_DISABLED,
+            basis_code=BasisCode.INTERNAL_CONSISTENCY,
+            evidence_confidence=Confidence.MEDIUM,
+            evidence_confidence_rationale="the paper table reports the mean",
+            evidence_span_ids=["S2"],
+        ),
+        ReviewVerdict(
+            claim_id="C2",
+            value=VerdictValue.CANNOT_ASSESS,
+            reason_code=VerdictReason.INFERENCE_STANDARD_NOT_MET,
+            basis_code=BasisCode.NONE,
+            evidence_confidence=Confidence.LOW,
+            evidence_confidence_rationale="the paper reports no randomized comparison",
+        ),
+        base.verdicts[2],
+    ]
+    response = base.model_copy(
+        update={
+            "verdicts": verdicts,
+            "recommendation": ReviewRecommendation(
+                decision=RecommendationDecision.MAJOR_REVISION,
+                confidence_percent=90,
+                rationale="the descriptive claims are supported",
+                basis_refs=["C1"],
+            ),
+        }
+    )
+    dossier = review_paper(
+        _parsed(),
+        _spans(),
+        _claims(),
+        FakeReviewLLM(response),
+        policy,
+        _manifest(),
+    )
+    transcribed = "The mean primary score was 12.4."
+    transcription = Span(
+        span_id="S100",
+        file="paper.pdf",
+        kind=LocatorKind.IMAGE_TRANSCRIPTION,
+        page=2,
+        bbox=(0.0, 0.0, 10.0, 10.0),
+        text=transcribed,
+        text_hash=_hash(transcribed),
+        image_hash="a" * 64,
+        model_version="fake-vision",
+    )
+
+    updated = apply_vision_transcriptions(
+        dossier,
+        [VisionTranscription(claim_ids=("C1",), span=transcription)],
+        policy,
+    )
+
+    assert _verdict(updated, "C1").value is VerdictValue.VERIFIED
+    recommendation = updated.recommendation
+    assert recommendation is not None
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 69
 
 
 def test_review_paper_without_main_claims_still_fails_without_a_recommendation() -> None:
@@ -777,6 +939,8 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
     assert ">>>" in content
     assert "| Claim type |" in content
     assert "VERDICT VOCABULARY" in content
+    assert "confidence_percent as an integer from 0 to 100" in content
+    assert "never return a level" in content
     assert "{{span:ID}}" in content
     assert "{{derived:ID}}" in content
     assert "Vision is disabled" in content

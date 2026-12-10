@@ -918,10 +918,10 @@ pass, including partial runs:
   uses the run name when present (`# Paper index: <name> (<run_id>)`) and the
   run ID otherwise. A value the run did not measure says `unavailable`; it is
   never shown as a measured zero.
-  Markdown and UI views show confidence as the policy rubric band
-  (`low (0–40%)`, `medium (40–70%)`, `high (70–100%)`), while `dossier.json`
-  keeps the discrete `low`/`medium`/`high` enum; the band is not a calibrated
-  probability.
+  Markdown and UI views show the reviewer's exact confidence percentage with
+  the level derived from it, for example `55% (medium)`; `dossier.json` keeps
+  both `confidence_percent` and the derived `low`/`medium`/`high` enum. The
+  percentage is a confidence score, not a calibrated probability.
 - `collection_summary.md` covers cross-paper conflicts, shared data inputs, and
   further evidence needed. Conflicts and shared data are derived from the stored
   dossiers, input hashes, and the manifest, not from free model prose. Every
@@ -1000,7 +1000,7 @@ plus an output reserve against `provider.max_context` and
 - `summarize` sends only a deterministic extract (abstract, headings, table
   captions, and figure captions) to the reviewer. The record still has
   `status=too_long`, keeps the missing sections explicit, and caps the
-  recommendation confidence at `medium`. It also exits `3`.
+  recommendation confidence percentage at 69 (`medium`). It also exits `3`.
 
 The effective too-long policy is recorded in the run manifest and in the CLI
 output.
@@ -1087,21 +1087,30 @@ are local, may contain paper and model text, and are not committed.
 
 ## Policy synthesis
 
-The reviewer model proposes verdicts, evidence confidence, and a recommendation;
-it does not have the last word. After the review and before lint,
-`review.synthesize` applies the versioned Review Policy deterministically:
+The reviewer model proposes verdicts, per-claim evidence confidence, and a
+recommendation with an integer confidence percentage (0–100); it does not have
+the last word. After the review and before lint, `review.synthesize` applies the
+versioned Review Policy deterministically:
 
 - a `Verified` verdict with no evidence, with only a vision transcription, or
   without a matrix row for its claim type, evidence tier, and basis becomes
   `Cannot be assessed` with the matching reason code; resolvable evidence
   references are kept for audit;
 - each verdict's `evidence_confidence` is mapped from the cited tiers, and its
-  rationale is rewritten only when the value changes;
-- when a main claim changes, the recommendation is recomputed with
-  `policy.recommendation_for` and `policy.recommendation_confidence`, the summary
-  is replaced with a deterministic policy summary, and each downgraded claim gets
+  rationale is rewritten only when the value changes. The per-claim level stays
+  in `dossier.json`; it is not rendered in `dossier.md`;
+- when a main claim's verdict **value** changes, the recommendation decision is
+  recomputed with `policy.recommendation_for`; the reviewer's confidence
+  percentage is preserved and capped at the maximum of the implied level
+  (`low` at most 39, `medium` at most 69, `high` at most 100), and the cap is
+  recorded in `metadata.synthesis.recommendation_confidence`. The summary is
+  replaced with a deterministic policy summary, and each downgraded claim gets
   a `missing_information` reporting gap. A new gap alone can also move an
-  all-verified paper from `Accept` to `Minor revision`;
+  all-verified paper from `Accept` to `Minor revision`, and it caps the
+  percentage the same way;
+- a change only to a claim's `evidence_confidence` is recorded with
+  `reason="confidence_recomputed"`; it does not recompute the recommendation or
+  regenerate the summary;
 - every `missing_information` gap produces one question for the authors, with
   `basis_refs` to the gap, claim, and evidence spans. Existing questions that
   already reference the gap are reused, and a second pass adds nothing.
@@ -1109,11 +1118,16 @@ it does not have the last word. After the review and before lint,
 The linter then validates the synthesized record. Synthesis never adds evidence,
 changes a claim type, touches checks, or repairs non-policy failures such as an
 unknown placeholder. Every change is recorded in `metadata.synthesis` (policy
-version, prior and new verdict and confidence per claim, whether the summary was
-regenerated, whether the recommendation was recomputed, and the gap ids whose
-author questions were added), so the audit is in the dossier itself. A second
+version, prior and new verdict and confidence per claim, whether a change was
+only a recomputed confidence, whether the summary was regenerated, whether the
+recommendation was recomputed, the recommendation confidence cap when one was
+applied, and the gap ids whose author questions were added), so the audit is in
+the dossier itself. A second
 pass makes no changes, and the committed mock dossier is unchanged because its
-claims already satisfy the matrix and it has no gaps.
+claims already satisfy the matrix and it has no gaps. The linter checks the
+recommendation percentage, its derived level, and its rationale; it does not
+reject a percentage because it differs from the deterministic recommendation
+rubric, since the decision is validated separately.
 
 ## Deterministic data checks
 
@@ -1150,9 +1164,11 @@ Statuses are honest: `ok`, `not_run`, `failed`, `no_template`, and
 Policy matrix. A mismatch becomes `Contradicted` only for `author_data`,
 `processed_data`, or `independent_data`; weaker tiers stay data-integrity
 findings. A claim that depends on a check that did not run becomes
-`Cannot be assessed` with the check status as the reason, confidence capped at
-`medium`. The check stage itself runs no script; a code-dependent claim without
-an opt-in execution keeps `execution_disabled`.
+`Cannot be assessed` with the check status as the reason, and the recommendation
+confidence percentage is capped at 69 (`medium`) whenever a policy pass
+recalculates the recommendation (a main value change, a new gap, a check result,
+or `too_long`). The check stage itself runs no script; a code-dependent claim
+without an opt-in execution keeps `execution_disabled`.
 
 Results are stored in the `check_results` table (keyed by
 `run_id, paper_id, check_id`) and rendered in the dossier's data and code

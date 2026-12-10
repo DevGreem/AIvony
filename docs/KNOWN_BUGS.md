@@ -1,10 +1,13 @@
 # Known content-quality bugs in the review pipeline
 
-> **Status:** documented, not fixed. Scope: `feat/wave2-integration`
-> ([PR #6](https://github.com/DevGreem/AIvony/pull/6)). This branch contains the
-> report only; the fixes are deferred until PR #6 lands. Both bugs pass the
-> mechanical linter. They are content-quality failures: the dossier is
-> structurally valid but scores poorly on the manual quality rubric.
+> **Status:** Bug 1 is **fixed** by the `recommendation-confidence-percent`
+> change: synthesis now distinguishes a verdict value change from a
+> confidence-only change, so a confidence-only pass no longer regenerates the
+> summary or recomputes the recommendation. Bug 2 remains documented and
+> unfixed. Both cases pass the mechanical linter; they are content-quality
+> failures, not structural ones. Scope of the original report:
+> `feat/wave2-integration`
+> ([PR #6](https://github.com/DevGreem/AIvony/pull/6)).
 
 ## Why these are bugs
 
@@ -12,12 +15,19 @@ The linter answers "is this record structurally valid?"; the quality rubric
 answers "is this a good review?". The paper-01 baseline in
 [`QUALITY_SCORE.md`](https://github.com/DevGreem/AIvony/blob/feat/wave2-integration/docs/QUALITY_SCORE.md)
 (run `01_Meigs_2008_Type_2_Diabetes-20261209-044901-c162`) passed lint and still
-scored **2.57 / 5.0**. The two behaviours below account for a material part of
-that loss. They are deterministic pipeline behaviours, not model
-hallucinations, so they can be fixed without changing the policy or the
-evidence matrix.
+scored **2.57 / 5.0**. The behaviours below account for a material part of that
+loss. They are deterministic pipeline behaviours, not model hallucinations, so
+they can be fixed without changing the policy or the evidence matrix. Bug 1 is
+fixed in the current tree; Bug 2 remains open.
 
-## Bug 1 — A confidence-only change replaces the paper-specific summary
+## Bug 1 — A confidence-only change replaces the paper-specific summary (fixed)
+
+> **Resolved** by the `recommendation-confidence-percent` change.
+> `synthesize` now derives `main_value_changed` from verdict **value** changes,
+> records a confidence-only normalization with
+> `reason="confidence_recomputed"`, and does not regenerate the summary or
+> recompute the recommendation for it. The historical evidence below documents
+> the failure that motivated the fix.
 
 ### Symptom
 
@@ -54,8 +64,13 @@ lint-clean, so the loss is invisible to validation.
 
 - A confidence-only change must keep the reviewer's paper-specific summary
   byte-identical.
-- Regenerate the summary only when a main claim's verdict value changes or the
-  recommendation decision changes.
+- Regenerate the summary only when a main claim's verdict **value** changes.
+  This is the implemented trigger: `summary_regenerated = main_value_changed`.
+- A new reporting gap, including a gap on a non-main claim, can change the
+  recommendation decision without regenerating the summary. That narrowing is
+  deliberate: the reviewer's summary is not replaced for a decision change that
+  is not a main verdict value change, and in particular a confidence-only
+  normalization must not overwrite it.
 - If a policy note is required, append it to the reviewer summary instead of
   replacing the whole text.
 - `summary_regenerated` must reflect the actual trigger, so the audit remains
@@ -65,10 +80,12 @@ lint-clean, so the loss is invisible to validation.
 
 1. Derive `main_value_changed` from
    `change.prior_value is not change.new_value` for claims in `main_ids`.
-2. Use `main_value_changed` (and `main_downgraded`) for the summary branch;
-   keep confidence recomputation independent.
-3. Keep the recommendation recomputation if desired, but preserve the
-   reviewer rationale when the decision does not change.
+2. Use `main_value_changed` for the summary branch; `main_downgraded` only
+   selects the recommendation rationale. Keep confidence recomputation
+   independent.
+3. Keep the recommendation recomputation; preserve the reviewer percentage and
+   record the cap, and let the policy rationale describe the recomputed
+   decision.
 4. Add a regression test with a confidence-only change and assert the summary
    is unchanged; add a second test where a value change still regenerates it.
 
@@ -152,7 +169,7 @@ These were observed in the same review but are separate scopes:
 
 - No model calls and no prompt change for Bug 1; it is pure policy-synthesis
   logic.
-- No policy matrix, linter rule, or schema change for either bug.
+- Neither bug requires a change to the evidence matrix or the claim-type rules.
 - Keep the synthesis audit trail (`metadata.synthesis`) accurate.
 - No paper text, competition data, or credentials in tests; use synthetic
   fixtures and short locators only.

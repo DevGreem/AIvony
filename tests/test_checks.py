@@ -22,6 +22,7 @@ from aivony.inspect import apply_checks, not_run_checks, run_checks
 from aivony.llm import LLMClient, LLMRequest, LLMResponse
 from aivony.parse import SheetData, parse_folder
 from aivony.parse.document import ParsedDocument
+from aivony.policy import CONFIDENCE_FALLBACK_PERCENT, POLICY_VERSION
 from aivony.service import ReviewService
 from aivony.store import SCHEMA_VERSION, TABLES, Database, Repository
 from aivony.types import (
@@ -226,10 +227,11 @@ def _record(
     verdict: VerdictRecord | None = None,
     decision: RecommendationDecision = RecommendationDecision.MAJOR_REVISION,
     confidence: Confidence = Confidence.MEDIUM,
+    confidence_percent: int | None = None,
 ) -> DossierRecord:
     """Build a minimal dossier record around one claim."""
     return DossierRecord(
-        policy_version="1",
+        policy_version=POLICY_VERSION,
         paper_id="paper-1",
         summary="temporary summary",
         main_claims=[claim],
@@ -245,6 +247,11 @@ def _record(
         recommendation=Recommendation(
             decision=decision,
             confidence=confidence,
+            confidence_percent=(
+                CONFIDENCE_FALLBACK_PERCENT[confidence]
+                if confidence_percent is None
+                else confidence_percent
+            ),
             rationale="temporary rationale",
             basis_refs=[claim.id],
         ),
@@ -693,6 +700,61 @@ def test_apply_failed_check_downgrades_a_verified_claim_without_evidence() -> No
         "not_applied_due_to_existing_evidence"
     ]
     assert skipped == {"claim_ids": [], "check_ids": []}
+
+
+def test_apply_check_degrades_a_main_and_caps_the_reviewer_percent() -> None:
+    parsed = _fixture_parsed("groups.csv")
+    claim = _claim(text="The mean score was 12.4 in the intervention group.", value=12.4)
+    prior = _verdict(
+        value=VerdictValue.VERIFIED,
+        reason=VerdictReason.EVIDENCE_SUPPORTS,
+        confidence=Confidence.HIGH,
+    )
+    failed = CheckResult(
+        check_id="K1",
+        claim_id=claim.id,
+        template_id="group_comparison",
+        inputs={"reason": "unreadable_data: bad zip"},
+        status=CheckStatus.FAILED,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+    record = _record(
+        claim,
+        verdict=prior,
+        decision=RecommendationDecision.MAJOR_REVISION,
+        confidence=Confidence.HIGH,
+        confidence_percent=90,
+    )
+
+    applied = apply_checks(record, [failed], _spans_by_id(parsed))
+
+    recommendation = applied.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 69
+    metadata = cast(dict[str, Any], applied.metadata["checks"])
+    assert metadata["recommendation_confidence"] == {
+        "prior_percent": 90,
+        "new_percent": 69,
+        "cap": 69,
+    }
+
+    preserved = _record(
+        claim,
+        verdict=prior,
+        decision=RecommendationDecision.MAJOR_REVISION,
+        confidence=Confidence.MEDIUM,
+        confidence_percent=55,
+    )
+    applied_preserved = apply_checks(preserved, [failed], _spans_by_id(parsed))
+    preserved_recommendation = applied_preserved.recommendation
+    assert preserved_recommendation is not None
+    assert preserved_recommendation.confidence_percent == 55
+    preserved_metadata = cast(dict[str, Any], applied_preserved.metadata["checks"])
+    assert "recommendation_confidence" not in preserved_metadata
 
 
 def test_apply_ok_match_adds_evidence_to_an_already_verified_claim() -> None:

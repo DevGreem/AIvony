@@ -3,20 +3,20 @@
   "name": null,
   "status": "complete",
   "versions": {
-    "schema_version": "1",
+    "schema_version": "2",
     "pipeline_version": "0.1.0",
-    "policy_version": "1",
-    "prompt_version": "1"
+    "policy_version": "2",
+    "prompt_version": "2"
   },
-  "git_commit": "692c2bb87083197c8baf4554e98fb7ccb2d13d9c",
-  "config_hash": "ad8127f307293075f936545e609bb8cbfac0c0f54f4b32de3c20defbcd28dd43",
-  "started_at": "2026-12-09T06:29:00.553084+00:00",
-  "ended_at": "2026-12-09T06:29:00.630468+00:00",
+  "git_commit": "a21896865ae04a2ce0514d82359d025dea77b272",
+  "config_hash": "19d49a2ad726789b694ba6d78e60376d912fc54d75ceae8cf632e16634932396",
+  "started_at": "2026-12-10T00:38:53.495188+00:00",
+  "ended_at": "2026-12-10T00:38:53.607933+00:00",
   "providers": [],
   "roles": {},
   "calls": [
     {
-      "call_id": "239d17857be54ad88d53609cf6120b4c",
+      "call_id": "0a7a37f282cb4b2d857e5b42ac37f61e",
       "paper_id": "mini_paper",
       "role": "extractor",
       "provider_id": "mock",
@@ -37,10 +37,10 @@
       "http_status": null,
       "cost_free_usd": 0.0,
       "cost_paid_usd": 0.0,
-      "created_at": "2026-12-09T06:29:00.620405+00:00"
+      "created_at": "2026-12-10T00:38:53.596144+00:00"
     },
     {
-      "call_id": "eba107ebda0a418196f966a736c14d6e",
+      "call_id": "bc3e5ad2535448f282d42cc739c2ff16",
       "paper_id": "mini_paper",
       "role": "classifier",
       "provider_id": "mock",
@@ -61,16 +61,16 @@
       "http_status": null,
       "cost_free_usd": 0.0,
       "cost_paid_usd": 0.0,
-      "created_at": "2026-12-09T06:29:00.621006+00:00"
+      "created_at": "2026-12-10T00:38:53.596822+00:00"
     },
     {
-      "call_id": "0f2a32dd51ce4782aaf90eca7ece6ebc",
+      "call_id": "f6bec02b4eb54c2cb7207441d28b98d8",
       "paper_id": "mini_paper",
       "role": "reviewer",
       "provider_id": "mock",
       "configured_model": "mock",
       "returned_model": "mock",
-      "prompt_hash": "a13b66201d9ecfca3c24bf986ddbc4047381c0c7dbb516f7c0b50e0704307176",
+      "prompt_hash": "8865e6ed37d2af05152fc17ec6620896042f907341dd73e5a7a32c9bee2d65d8",
       "tokens": {
         "prompt": 0,
         "cached": 0,
@@ -85,7 +85,7 @@
       "http_status": null,
       "cost_free_usd": 0.0,
       "cost_paid_usd": 0.0,
-      "created_at": "2026-12-09T06:29:00.627708+00:00"
+      "created_at": "2026-12-10T00:38:53.604196+00:00"
     }
   ],
   "papers": [
@@ -95,9 +95,9 @@
       "status": "ok",
       "failure_reason": null,
       "validation_status": "ok",
-      "started_at": "2026-12-09T06:29:00.556489+00:00",
-      "ended_at": "2026-12-09T06:29:00.630178+00:00",
-      "elapsed_ms": 73,
+      "started_at": "2026-12-10T00:38:53.496600+00:00",
+      "ended_at": "2026-12-10T00:38:53.607613+00:00",
+      "elapsed_ms": 111,
       "cost_usd": 0.0
     }
   ],
