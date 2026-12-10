@@ -44,13 +44,16 @@ _DATA_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 _DOCUMENT_SUFFIXES: Final[frozenset[str]] = frozenset({".md", ".txt", ".rd"})
 _DOCUMENT_NAMES: Final[frozenset[str]] = frozenset({"description", "license"})
-_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".r", ".py", ".do", ".sas", ".sh", ".ipynb"})
+# The parser reads Python and R files as inert text so their lines can be cited.
+# Other code formats are recognized but not read in this slice.
+_READABLE_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".r", ".py"})
+_OPAQUE_CODE_SUFFIXES: Final[frozenset[str]] = frozenset({".do", ".sas", ".sh", ".ipynb"})
 
 # Deny-overrides on the relative path, matched against normalized separators.
 _DENY_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    ("retraction", re.compile(r"\bretract(?:ion|ed|s|ing)\b")),
-    ("erratum", re.compile(r"\berrat(?:um|a)\b|\bcorrigend(?:um|a)\b")),
-    ("correction", re.compile(r"\bcorrections?\b")),
+    ("retraction", re.compile(r"\bretract(?:ions?|ed|s|ing)(?=\b|\d)")),
+    ("erratum", re.compile(r"\berrat(?:um|a)(?=\b|\d)|\bcorrigend(?:um|a)(?=\b|\d)")),
+    ("correction", re.compile(r"\bcorrections?(?=\b|\d)")),
     ("commentary", re.compile(r"\bcommentary\b|\bcomment on\b")),
     ("peer review", re.compile(r"\bpeer review(?:er|ed)?\b|\breferee report\b")),
     ("replication study", re.compile(r"\breplication (?:study|studies|of|report|paper)\b")),
@@ -63,7 +66,13 @@ _DENY_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 # because a notice can appear in a footer or far below the page header.
 _HEADER_DENY_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("erratum", re.compile(r"\berrat(?:um|a)\b|\bcorrigend(?:um|a)\b")),
-    ("correction", re.compile(r"\bcorrections? to\b")),
+    (
+        "correction",
+        re.compile(
+            r"\b(?:author|publisher|editorial)\s+corrections?\b"
+            r"|\bcorrections? (?:to|notice)\b"
+        ),
+    ),
     ("commentary", re.compile(r"\bcommentary\b|\bcomment on\b")),
     (
         "peer review",
@@ -76,6 +85,9 @@ _RETRACTION_NOTICE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\bhas been retracted\b"),
     re.compile(r"\bthis article has been retracted\b"),
     re.compile(r"\bretraction notice\b"),
+    re.compile(r"\bretraction note\b"),
+    re.compile(r"\b(?:authors?|editors?)\s+have\s+retracted\b"),
+    re.compile(r"\bretracted (?:article|paper|study)\b"),
 )
 _EXACT_RETRACTED_LINE_RE: Final[re.Pattern[str]] = re.compile(
     r"[\s\(\[]*retracted[\s\)\]]*[.:;!?,\-\u2013\u2014]*",
@@ -159,7 +171,17 @@ def classify_name(name: str) -> LabelResult:
             reason="documentation_metadata",
         )
 
-    if suffix in _CODE_SUFFIXES:
+    if suffix in _READABLE_CODE_SUFFIXES:
+        return LabelResult(
+            label="code",
+            tier=EvidenceTier.NONE,
+            visible=True,
+            prohibited=False,
+            held=False,
+            reason="code_file",
+        )
+
+    if suffix in _OPAQUE_CODE_SUFFIXES:
         return LabelResult(
             label="code",
             tier=EvidenceTier.NONE,

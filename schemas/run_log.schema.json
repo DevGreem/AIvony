@@ -1,0 +1,646 @@
+{
+  "$defs": {
+    "RunLogCall": {
+      "additionalProperties": false,
+      "description": "One model attempt as stored in ``model_calls``.",
+      "properties": {
+        "call_id": {
+          "title": "Call Id",
+          "type": "string"
+        },
+        "paper_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Paper Id"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "provider_id": {
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "configured_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Configured Model"
+        },
+        "returned_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Returned Model"
+        },
+        "prompt_hash": {
+          "title": "Prompt Hash",
+          "type": "string"
+        },
+        "tokens": {
+          "$ref": "#/$defs/RunLogTokens",
+          "default": {
+            "prompt": 0,
+            "cached": 0,
+            "output": 0,
+            "reasoning": 0,
+            "image": 0
+          }
+        },
+        "finish_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finish Reason"
+        },
+        "failure_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Class"
+        },
+        "latency_ms": {
+          "default": 0,
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "retry_count": {
+          "default": 0,
+          "title": "Retry Count",
+          "type": "integer"
+        },
+        "http_status": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Http Status"
+        },
+        "cost_free_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Free Usd"
+        },
+        "cost_paid_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Paid Usd"
+        },
+        "created_at": {
+          "title": "Created At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "role",
+        "provider_id",
+        "prompt_hash",
+        "created_at"
+      ],
+      "title": "RunLogCall",
+      "type": "object"
+    },
+    "RunLogPaper": {
+      "additionalProperties": false,
+      "description": "One per-paper record as stored in ``papers``.",
+      "properties": {
+        "paper_id": {
+          "title": "Paper Id",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Reason"
+        },
+        "validation_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Validation Status"
+        },
+        "started_at": {
+          "title": "Started At",
+          "type": "string"
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ended At"
+        },
+        "elapsed_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Elapsed Ms"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Usd"
+        }
+      },
+      "required": [
+        "paper_id",
+        "status",
+        "started_at"
+      ],
+      "title": "RunLogPaper",
+      "type": "object"
+    },
+    "RunLogProvider": {
+      "additionalProperties": false,
+      "description": "A provider entry without its key variable or endpoint credentials.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "tier": {
+          "default": "free",
+          "enum": [
+            "free",
+            "paid"
+          ],
+          "title": "Tier",
+          "type": "string"
+        },
+        "supports_json": {
+          "default": true,
+          "title": "Supports Json",
+          "type": "boolean"
+        },
+        "supports_json_schema": {
+          "default": false,
+          "title": "Supports Json Schema",
+          "type": "boolean"
+        },
+        "max_context": {
+          "default": 128000,
+          "title": "Max Context",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "RunLogProvider",
+      "type": "object"
+    },
+    "RunLogRole": {
+      "additionalProperties": false,
+      "description": "The provider and model assigned to one role.",
+      "properties": {
+        "provider_id": {
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        }
+      },
+      "required": [
+        "provider_id"
+      ],
+      "title": "RunLogRole",
+      "type": "object"
+    },
+    "RunLogSummarizer": {
+      "additionalProperties": false,
+      "description": "How the collection-summary prose was produced.",
+      "properties": {
+        "status": {
+          "enum": [
+            "model",
+            "deterministic_fallback",
+            "not_called"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "RunLogSummarizer",
+      "type": "object"
+    },
+    "RunLogSummary": {
+      "additionalProperties": false,
+      "description": "Publication status of the collection summary.",
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "not_assessed",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "summarizer": {
+          "$ref": "#/$defs/RunLogSummarizer"
+        }
+      },
+      "required": [
+        "status",
+        "summarizer"
+      ],
+      "title": "RunLogSummary",
+      "type": "object"
+    },
+    "RunLogTokens": {
+      "additionalProperties": false,
+      "description": "Token usage categories recorded for one provider attempt.",
+      "properties": {
+        "prompt": {
+          "default": 0,
+          "title": "Prompt",
+          "type": "integer"
+        },
+        "cached": {
+          "default": 0,
+          "title": "Cached",
+          "type": "integer"
+        },
+        "output": {
+          "default": 0,
+          "title": "Output",
+          "type": "integer"
+        },
+        "reasoning": {
+          "default": 0,
+          "title": "Reasoning",
+          "type": "integer"
+        },
+        "image": {
+          "default": 0,
+          "title": "Image",
+          "type": "integer"
+        }
+      },
+      "title": "RunLogTokens",
+      "type": "object"
+    },
+    "RunLogTotals": {
+      "additionalProperties": false,
+      "description": "Aggregated run counters and token/cost totals.\n\nA cost total is ``None`` (unavailable) when at least one contributing record\nhas no measured price; it is never a silently partial sum.",
+      "properties": {
+        "papers": {
+          "default": 0,
+          "title": "Papers",
+          "type": "integer"
+        },
+        "published": {
+          "default": 0,
+          "title": "Published",
+          "type": "integer"
+        },
+        "failed": {
+          "default": 0,
+          "title": "Failed",
+          "type": "integer"
+        },
+        "calls": {
+          "default": 0,
+          "title": "Calls",
+          "type": "integer"
+        },
+        "tokens": {
+          "$ref": "#/$defs/RunLogTokens",
+          "default": {
+            "prompt": 0,
+            "cached": 0,
+            "output": 0,
+            "reasoning": 0,
+            "image": 0
+          }
+        },
+        "cost_free_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Free Usd"
+        },
+        "cost_paid_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Paid Usd"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Usd"
+        }
+      },
+      "title": "RunLogTotals",
+      "type": "object"
+    },
+    "RunLogVersions": {
+      "additionalProperties": false,
+      "description": "The versions that identify the code and policy behind a run log.",
+      "properties": {
+        "schema_version": {
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "pipeline_version": {
+          "title": "Pipeline Version",
+          "type": "string"
+        },
+        "policy_version": {
+          "title": "Policy Version",
+          "type": "string"
+        },
+        "prompt_version": {
+          "title": "Prompt Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "pipeline_version",
+        "policy_version",
+        "prompt_version"
+      ],
+      "title": "RunLogVersions",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The auditable ``run_log.json`` projection of a run database.",
+  "properties": {
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Name"
+    },
+    "status": {
+      "title": "Status",
+      "type": "string"
+    },
+    "versions": {
+      "$ref": "#/$defs/RunLogVersions"
+    },
+    "git_commit": {
+      "title": "Git Commit",
+      "type": "string"
+    },
+    "config_hash": {
+      "title": "Config Hash",
+      "type": "string"
+    },
+    "started_at": {
+      "title": "Started At",
+      "type": "string"
+    },
+    "ended_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ended At"
+    },
+    "providers": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RunLogProvider"
+      },
+      "title": "Providers",
+      "type": "array"
+    },
+    "roles": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RunLogRole"
+      },
+      "default": {},
+      "title": "Roles",
+      "type": "object"
+    },
+    "calls": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RunLogCall"
+      },
+      "title": "Calls",
+      "type": "array"
+    },
+    "papers": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RunLogPaper"
+      },
+      "title": "Papers",
+      "type": "array"
+    },
+    "summary": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunLogSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "totals": {
+      "$ref": "#/$defs/RunLogTotals",
+      "default": {
+        "papers": 0,
+        "published": 0,
+        "failed": 0,
+        "calls": 0,
+        "tokens": {
+          "cached": 0,
+          "image": 0,
+          "output": 0,
+          "prompt": 0,
+          "reasoning": 0
+        },
+        "cost_free_usd": null,
+        "cost_paid_usd": null,
+        "cost_usd": null
+      }
+    }
+  },
+  "required": [
+    "run_id",
+    "status",
+    "versions",
+    "git_commit",
+    "config_hash",
+    "started_at"
+  ],
+  "title": "RunLog",
+  "type": "object"
+}

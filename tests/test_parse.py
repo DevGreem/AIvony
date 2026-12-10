@@ -27,7 +27,9 @@ from aivony.parse import (
     read_xlsx,
     text_hash,
 )
+from aivony.parse.spreadsheets import PreviewLimits
 from aivony.types import (
+    Caps,
     FigureCaption,
     FileLine,
     FileRecord,
@@ -178,6 +180,63 @@ def test_read_csv_bounds_the_preview(tmp_path: Path) -> None:
     assert sheet.row_count == 2
     assert sheet.rows == []
     assert sheet.preview_chars == 0
+
+
+def test_read_csv_honors_the_preview_row_limit(tmp_path: Path) -> None:
+    path = tmp_path / "rows.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    sheet = read_csv(path, limits=PreviewLimits(rows=2, chars=2000))[0]
+
+    assert sheet.row_count == 7
+    assert sheet.rows == [["1", "value1"], ["2", "value2"]]
+    assert sheet.preview_chars > 0
+
+
+def test_read_csv_honors_the_preview_char_limit(tmp_path: Path) -> None:
+    path = tmp_path / "chars.csv"
+    path.write_text("id,label\n1,abc\n2,def\n3,ghi\n", encoding="utf-8")
+
+    sheet = read_csv(path, limits=PreviewLimits(rows=5, chars=5))[0]
+
+    assert sheet.row_count == 3
+    assert sheet.rows == [["1", "abc"]]
+    assert sheet.preview_chars == 5
+
+
+def test_read_csv_keeps_the_default_preview_limits(tmp_path: Path) -> None:
+    path = tmp_path / "default.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 9))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    sheet = read_csv(path)[0]
+
+    assert sheet.row_count == 8
+    assert len(sheet.rows) == 5
+    assert sheet.preview_chars <= 2000
+
+
+def test_parse_folder_applies_the_preview_caps(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    doc = parse_folder([_record("data.csv")], "paper", tmp_path, caps=Caps(preview_rows=2))
+
+    sheet = doc.data_documents[0]
+    assert sheet.row_count == 7
+    assert sheet.rows == [["1", "value1"], ["2", "value2"]]
+
+
+def test_parse_folder_default_preview_matches_five_rows(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    rows = "\n".join(f"{index},value{index}" for index in range(1, 8))
+    path.write_text("id,label\n" + rows + "\n", encoding="utf-8")
+
+    doc = parse_folder([_record("data.csv")], "paper", tmp_path)
+
+    assert len(doc.data_documents[0].rows) == 5
 
 
 def test_read_xlsx_describes_sheets(tmp_path: Path) -> None:
@@ -459,3 +518,49 @@ def test_file_line_locator_round_trips(tmp_path: Path) -> None:
     assert isinstance(locator, FileLine)
     assert locator.line_start == 1
     assert locator.file == "DESCRIPTION"
+
+
+def test_code_files_produce_file_line_spans_without_running(tmp_path: Path) -> None:
+    python_text = "import os\n\ntouched = False\n"
+    r_text = "x <- 1\nprint(x)\n"
+    (tmp_path / "analysis.py").write_text(python_text, encoding="utf-8")
+    (tmp_path / "analysis.R").write_text(r_text, encoding="utf-8")
+
+    doc = parse_folder(
+        [_record("analysis.py"), _record("analysis.R")],
+        "code-paper",
+        tmp_path,
+    )
+
+    python_lines = [
+        span
+        for span in doc.spans
+        if span.file == "analysis.py" and span.kind is LocatorKind.FILE_LINE
+    ]
+    r_lines = [
+        span
+        for span in doc.spans
+        if span.file == "analysis.R" and span.kind is LocatorKind.FILE_LINE
+    ]
+    assert [(span.line_start, span.line_end, span.text) for span in python_lines] == [
+        (1, 1, "import os"),
+        (3, 3, "touched = False"),
+    ]
+    assert [(span.line_start, span.text) for span in r_lines] == [
+        (1, "x <- 1"),
+        (2, "print(x)"),
+    ]
+    assert all(
+        span.text_hash == hashlib.sha256(span.text.encode("utf-8")).hexdigest()
+        for span in [*python_lines, *r_lines]
+    )
+    assert not (tmp_path / "touched").exists()
+
+
+def test_undecodable_code_file_records_a_reason(tmp_path: Path) -> None:
+    (tmp_path / "broken.py").write_bytes(b"\xff\xfe\x81\x8d")
+
+    doc = parse_folder([_record("broken.py")], "code-paper", tmp_path)
+
+    assert not any(span.file == "broken.py" for span in doc.spans)
+    assert any("broken.py: unsupported_encoding" in warning for warning in doc.warnings)

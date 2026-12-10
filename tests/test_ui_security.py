@@ -104,6 +104,35 @@ def test_cookie_matches_only_the_exact_session_token() -> None:
     assert not cookie_matches("not-a-cookie", COOKIE_NAME, _TOKEN)
 
 
+def test_cookie_matches_rejects_a_non_ascii_token_without_raising() -> None:
+    assert not cookie_matches(f'{COOKIE_NAME}="ñ"', COOKIE_NAME, _TOKEN)
+
+
+def test_request_with_a_non_ascii_cookie_is_rejected() -> None:
+    middleware = _middleware()
+
+    async def scenario() -> int:
+        async with _client(middleware, "127.0.0.1") as client:
+            response = await client.get(
+                "/",
+                headers=[(b"cookie", f'{COOKIE_NAME}="ñ"'.encode("latin-1"))],
+            )
+        return response.status_code
+
+    assert asyncio.run(scenario()) == 403
+
+
+def test_request_with_a_non_ascii_token_header_is_rejected() -> None:
+    middleware = _middleware()
+
+    async def scenario() -> int:
+        async with _client(middleware, "127.0.0.1") as client:
+            response = await client.get("/", headers=[(b"x-aivony-token", b"\xf1")])
+        return response.status_code
+
+    assert asyncio.run(scenario()) == 403
+
+
 def test_request_without_the_token_is_rejected() -> None:
     middleware = _middleware()
 
@@ -191,6 +220,20 @@ def test_auth_endpoint_rejects_a_wrong_token() -> None:
         async with _client(middleware, "127.0.0.1") as client:
             response = await client.get(
                 "/__aivony/auth?token=wrong",
+                follow_redirects=False,
+            )
+        return response.status_code
+
+    assert asyncio.run(scenario()) == 403
+
+
+def test_auth_endpoint_rejects_a_non_ascii_token_without_a_server_error() -> None:
+    middleware = _middleware()
+
+    async def scenario() -> int:
+        async with _client(middleware, "127.0.0.1") as client:
+            response = await client.get(
+                "/__aivony/auth?token=%C3%B1",
                 follow_redirects=False,
             )
         return response.status_code

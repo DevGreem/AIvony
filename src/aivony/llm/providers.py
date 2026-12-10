@@ -133,12 +133,27 @@ def resolve_provider(
     return ResolvedProvider(provider=provider, model=model, api_key=api_key)
 
 
-def validate_capabilities(config: AppConfig, roles: list[Role]) -> list[str]:
+def structured_output_mode(provider: ProviderConfig) -> str:
+    """Return the structured-output mode the gateway uses for a provider."""
+    if provider.api_format == "anthropic":
+        return "prompt-embedded JSON"
+    return "strict json_schema" if provider.supports_json_schema else "json_object"
+
+
+def validate_capabilities(
+    config: AppConfig,
+    roles: list[Role],
+    mode_details: list[str] | None = None,
+) -> list[str]:
     """Return actionable messages for JSON, context, or model problems.
 
     An empty list means every required role resolves to a provider that can
     serve structured output with a usable context size and a concrete model.
     Keys are not checked here; ``resolve_provider`` owns that check.
+
+    ``mode_details`` collects one informational line per role describing
+    whether its structured calls will use strict ``json_schema`` or JSON-object
+    mode. Missing strict support is never an error.
     """
 
     messages: list[str] = []
@@ -155,11 +170,32 @@ def validate_capabilities(config: AppConfig, roles: list[Role]) -> list[str]:
             messages.append(str(exc))
             continue
 
+        if mode_details is not None:
+            mode_details.append(
+                f"role '{role.value}' uses {structured_output_mode(provider)} "
+                f"via provider '{provider.id}'"
+            )
+
         if not provider.supports_json:
             messages.append(
                 f"provider '{provider.id}' for role '{role.value}' does not support JSON "
                 "output; set supports_json = true or assign the role to a JSON-capable provider"
             )
+
+        if provider.api_format == "anthropic":
+            if provider.supports_json_schema:
+                messages.append(
+                    f"provider '{provider.id}' for role '{role.value}' uses "
+                    'api_format = "anthropic"; the Messages API has no strict '
+                    "response_format; set supports_json_schema = false"
+                )
+            if provider.supports_tools:
+                messages.append(
+                    f"provider '{provider.id}' for role '{role.value}' uses "
+                    'api_format = "anthropic"; tool calls are not supported by this '
+                    "transport; set supports_tools = false or assign the role to an "
+                    "OpenAI-compatible provider"
+                )
 
         if provider.max_context <= 0:
             messages.append(

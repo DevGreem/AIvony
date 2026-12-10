@@ -7,9 +7,11 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-from aivony.policy import POLICY_VERSION, evidence_confidence
+from aivony.inspect import EXECUTION_TEMPLATE_ID
+from aivony.policy import CONFIDENCE_FALLBACK_PERCENT, POLICY_VERSION, evidence_confidence
 from aivony.types import (
     BasisCode,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimStatus,
@@ -23,6 +25,7 @@ from aivony.types import (
     EvidenceRef,
     EvidenceTier,
     GapType,
+    IsolationTier,
     LocatorKind,
     PageQuality,
     PaperStatus,
@@ -202,10 +205,15 @@ def _contradicted(
 def _recommendation(
     decision: RecommendationDecision,
     confidence: Confidence,
+    *,
+    percent: int | None = None,
 ) -> Recommendation:
     return Recommendation(
         decision=decision,
         confidence=confidence,
+        confidence_percent=(
+            CONFIDENCE_FALLBACK_PERCENT[confidence] if percent is None else percent
+        ),
         rationale="The recommendation follows the policy.",
         basis_refs=["C1", "G1"],
     )
@@ -234,7 +242,7 @@ def _clean_record() -> DossierRecord:
         span=s2,
     )
     return DossierRecord(
-        policy_version="1",
+        policy_version=POLICY_VERSION,
         paper_id="mini_paper",
         title="A synthetic trial",
         summary="The paper reports {{span:S2}} and evaluates the intervention.",
@@ -352,7 +360,7 @@ def test_clean_dossier_passes() -> None:
 
 
 def test_schema_version_mismatch_fails() -> None:
-    record = _clean_record().model_copy(update={"schema_version": "2"})
+    record = _clean_record().model_copy(update={"schema_version": "1"})
     _assert_rule(lint(record, _clean_resolver(), RUN_ID), "schema")
 
 
@@ -366,6 +374,103 @@ def test_missing_summary_section_fails_and_is_not_repaired() -> None:
 def test_missing_data_code_section_fails() -> None:
     record = _clean_record().model_copy(update={"data_code_check": DataCodeCheck()})
     _assert_rule(lint(record, _clean_resolver(), RUN_ID), "required_sections")
+
+
+def _with_check(record: DossierRecord, check: CheckResult) -> DossierRecord:
+    """Attach one structured check result to the data/code section."""
+    section = record.data_code_check.model_copy(update={"checks": [check]})
+    return record.model_copy(update={"data_code_check": section})
+
+
+def test_clean_dossier_with_a_resolved_check_passes() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=_evidence(s1, EvidenceTier.AUTHOR_DATA),
+    )
+
+    report = lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID)
+
+    assert report.findings == []
+    assert report.ok
+
+
+def test_invented_check_result_fails() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=None,
+    )
+
+    _assert_rule(
+        lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID),
+        "invented_check_result",
+    )
+
+
+def test_unrun_check_without_a_reason_fails() -> None:
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="none",
+        inputs={},
+        status=CheckStatus.NOT_RUN,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    _assert_rule(
+        lint(_with_check(_clean_record(), check), _clean_resolver(), RUN_ID),
+        "check_results",
+    )
+
+
+def test_check_locator_in_quarantine_fails() -> None:
+    s1, _ = _base_spans()
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id="row_count",
+        inputs={"match": True},
+        output="row_count(paper.pdf) = 12",
+        reported_value="12",
+        locator=s1.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.TEXT,
+        evidence_ref=_evidence(s1, EvidenceTier.AUTHOR_DATA),
+    )
+    resolver = FakeResolver(
+        spans=list(_base_spans()),
+        policy_version=POLICY_VERSION,
+        quarantined_pages={("paper.pdf", 1)},
+    )
+
+    report = lint(_with_check(_clean_record(), check), resolver, RUN_ID)
+
+    assert any("check K1 locator" in finding.message for finding in report.findings)
 
 
 def test_summary_over_150_words_fails() -> None:
@@ -425,6 +530,159 @@ def test_allowed_numeric_literals_pass() -> None:
     record = _clean_record().model_copy(update={"summary": "Table 2 and the 2024 update agree."})
     report = lint(record, _clean_resolver(), RUN_ID)
     assert "numeric_literals" not in _rule_names(report)
+
+
+def _cited_numeric_record() -> tuple[DossierRecord, FakeResolver]:
+    """A record whose claim and evidence report 12% and 1.12 verbatim."""
+    source = _span(
+        "S1",
+        "The sex-adjusted odds ratio for diabetes was 1.12 per risk allele; "
+        "diabetes increased by 12% per risk allele.",
+    )
+    _, s2 = _base_spans()
+    c1 = _claim(
+        "C1",
+        "diabetes increased by 12% per risk allele",
+        ClaimType.CAUSAL,
+        span=source,
+        central=True,
+    )
+    c2 = _claim(
+        "C2",
+        "Table 1 lists the baseline characteristics of both groups.",
+        ClaimType.DESCRIPTIVE,
+        span=s2,
+    )
+    verdict = _verified(
+        source,
+        EvidenceTier.AUTHOR_DATA,
+        BasisCode.RANDOMIZED,
+    ).model_copy(
+        update={
+            "evidence_confidence_rationale": (
+                "The 12% per-allele increase is the adjusted association reported by "
+                "the authors, with odds ratio 1.12."
+            )
+        }
+    )
+    record = _clean_record()
+    record = record.model_copy(
+        update={
+            "main_claims": [c1, c2],
+            "evidence_check": [
+                ClaimVerdict(claim_id="C1", verdict=verdict),
+                record.evidence_check[1],
+            ],
+        }
+    )
+    return record, _clean_resolver(spans=[source, s2])
+
+
+def test_cited_numeric_literals_in_confidence_rationale_pass() -> None:
+    record, resolver = _cited_numeric_record()
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert report.findings == []
+
+
+def test_uncited_numeric_literal_in_confidence_rationale_fails() -> None:
+    record, resolver = _cited_numeric_record()
+    verdict = record.evidence_check[0].verdict
+    rationale = verdict.evidence_confidence_rationale + " A 999 threshold is also reported."
+    record = _replace_verdict(
+        record,
+        "C1",
+        verdict.model_copy(update={"evidence_confidence_rationale": rationale}),
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+    messages = [
+        finding.message for finding in report.findings if finding.rule == "numeric_literals"
+    ]
+    assert any("'999'" in message for message in messages)
+    assert not any("'12%'" in message or "'1.12'" in message for message in messages)
+
+
+def test_allowlisted_numeric_literal_in_confidence_rationale_passes() -> None:
+    record, resolver = _cited_numeric_record()
+    verdict = record.evidence_check[0].verdict
+    record = _replace_verdict(
+        record,
+        "C1",
+        verdict.model_copy(
+            update={"evidence_confidence_rationale": "Table 2 in the 2024 update agrees."}
+        ),
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert "numeric_literals" not in _rule_names(report)
+
+
+def test_cited_numeric_literal_in_recommendation_rationale_passes() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={"rationale": "The 12% effect and the 1.12 odds ratio follow the policy."}
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    assert "numeric_literals" not in _rule_names(report)
+
+
+def test_uncited_numeric_literal_in_recommendation_rationale_fails() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={"rationale": "The 999 effect follows the policy."}
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+
+
+def test_rationale_without_cited_sources_stays_conservative() -> None:
+    record, resolver = _cited_numeric_record()
+    recommendation = record.recommendation
+    assert recommendation is not None
+    record = record.model_copy(
+        update={
+            "recommendation": recommendation.model_copy(
+                update={
+                    "rationale": "The 12% effect follows the policy.",
+                    "basis_refs": [],
+                }
+            )
+        }
+    )
+
+    report = lint(record, resolver, RUN_ID)
+
+    _assert_rule(report, "numeric_literals")
+
+
+def test_numeric_literal_rule_does_not_change_the_record() -> None:
+    record, resolver = _cited_numeric_record()
+    before = record.model_dump()
+
+    lint(record, resolver, RUN_ID)
+
+    assert record.model_dump() == before
 
 
 def test_fourth_verdict_fails() -> None:
@@ -690,7 +948,63 @@ def test_type_dispute_record_is_accepted() -> None:
     assert "type_disputes" not in _rule_names(report)
 
 
-def test_high_confidence_for_contradicted_main_fails() -> None:
+def test_recommendation_percent_and_level_mismatch_fails() -> None:
+    record = _clean_record().model_copy(
+        update={
+            "recommendation": _recommendation(
+                RecommendationDecision.MINOR_REVISION,
+                Confidence.MEDIUM,
+                percent=85,
+            )
+        }
+    )
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        "does not match the percentage 85 (high)" in finding.message
+        for finding in report.findings
+        if finding.rule == "confidence"
+    )
+
+
+def test_recommendation_without_a_percent_fails() -> None:
+    recommendation = Recommendation(
+        decision=RecommendationDecision.MINOR_REVISION,
+        confidence=Confidence.HIGH,
+        rationale="Only reporting gaps remain.",
+        basis_refs=["C1", "G1"],
+    )
+    record = _clean_record().model_copy(update={"recommendation": recommendation})
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        finding.rule == "confidence"
+        and finding.message == "recommendation confidence_percent is missing"
+        for finding in report.findings
+    )
+
+
+def test_recommendation_with_an_empty_rationale_fails() -> None:
+    recommendation = _recommendation(
+        RecommendationDecision.MINOR_REVISION,
+        Confidence.HIGH,
+    ).model_copy(update={"rationale": ""})
+    record = _clean_record().model_copy(update={"recommendation": recommendation})
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        finding.rule == "confidence" and finding.message == "recommendation rationale is empty"
+        for finding in report.findings
+    )
+
+
+def test_contradicted_main_with_a_high_percent_passes_the_confidence_rule() -> None:
     _, s2 = _base_spans()
     verdict = _contradicted(
         s2,
@@ -701,11 +1015,17 @@ def test_high_confidence_for_contradicted_main_fails() -> None:
     record = _replace_verdict(_clean_record(), "C2", verdict).model_copy(
         update={
             "recommendation": _recommendation(
-                RecommendationDecision.MAJOR_REVISION, Confidence.HIGH
+                RecommendationDecision.MAJOR_REVISION,
+                Confidence.HIGH,
+                percent=85,
             )
         }
     )
-    _assert_rule(lint(record, _clean_resolver(), RUN_ID), "confidence")
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    assert "confidence" not in _rule_names(report)
+    assert report.ok
 
 
 def test_wrong_recommendation_fails() -> None:
@@ -738,6 +1058,7 @@ def test_unresolved_basis_ref_fails() -> None:
     recommendation = Recommendation(
         decision=RecommendationDecision.MINOR_REVISION,
         confidence=Confidence.HIGH,
+        confidence_percent=85,
         rationale="Only reporting gaps remain.",
         basis_refs=["C404"],
     )
@@ -773,7 +1094,7 @@ def test_citation_to_quarantine_fails() -> None:
 def test_policy_version_drift_fails() -> None:
     resolver = FakeResolver(
         spans=list(_base_spans()),
-        policy_version="2",
+        policy_version="1",
         parse_quality=[
             PageQuality(file="paper.pdf", page=1, chars=1200),
             PageQuality(file="paper.pdf", page=2, chars=800),
@@ -867,6 +1188,84 @@ def test_lint_accepts_failed_system_record() -> None:
     assert report.ok
 
 
+def test_lint_accepts_a_too_long_stop_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results", "Discussion"],
+        metadata={"too_long": {"policy": "stop"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_lint_accepts_a_summarized_too_long_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results"],
+        summary=(
+            "The paper exceeded the provider context limit; only the deterministic "
+            "extract was reviewed."
+        ),
+        recommendation=Recommendation(
+            decision=RecommendationDecision.MAJOR_REVISION,
+            confidence=Confidence.MEDIUM,
+            confidence_percent=55,
+            rationale="The review covers only the deterministic extract.",
+            basis_refs=[],
+        ),
+        metadata={"too_long": {"policy": "summarize"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_lint_rejects_a_too_long_record_without_missing_sections() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        metadata={"too_long": {"policy": "stop"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert any(finding.rule == "too_long" for finding in report.findings)
+
+
+def test_lint_rejects_high_confidence_on_a_too_long_record() -> None:
+    record = DossierRecord(
+        policy_version=POLICY_VERSION,
+        paper_id="paper",
+        status=PaperStatus.TOO_LONG,
+        failure_reason="too_long",
+        sections_not_assessed=["Results"],
+        summary="Only the deterministic extract was reviewed.",
+        recommendation=Recommendation(
+            decision=RecommendationDecision.MAJOR_REVISION,
+            confidence=Confidence.HIGH,
+            confidence_percent=85,
+            rationale="The extract supports the decision.",
+            basis_refs=[],
+        ),
+        metadata={"too_long": {"policy": "summarize"}},
+    )
+
+    report = lint(record, FakeResolver(), RUN_ID)
+
+    assert any(finding.rule == "too_long" for finding in report.findings)
+
+
 def test_write_validation_creates_json(tmp_path: Path) -> None:
     record = _clean_record().model_copy(update={"schema_version": "2"})
     report = lint(record, _clean_resolver(), RUN_ID)
@@ -875,3 +1274,138 @@ def test_write_validation_creates_json(tmp_path: Path) -> None:
     payload: dict[str, object] = json.loads(target.read_text(encoding="utf-8"))
     assert payload["paper_id"] == "mini_paper"
     assert isinstance(payload["findings"], list)
+
+
+def _code_span() -> Span:
+    text = "print(sum(values) / len(values))"
+    return Span(
+        span_id="S3",
+        file="analysis.py",
+        kind=LocatorKind.FILE_LINE,
+        text=text,
+        text_hash=_hash(text),
+        line_start=3,
+        line_end=3,
+        visible=True,
+    )
+
+
+def _code_check(span: Span) -> CheckResult:
+    return CheckResult(
+        check_id="E1",
+        claim_id="C1",
+        template_id=EXECUTION_TEMPLATE_ID,
+        inputs={
+            "file": "analysis.py",
+            "line_start": 3,
+            "line_end": 3,
+            "command": "python analysis.py",
+            "execution_id": "X1234",
+            "computed": "2",
+            "match": True,
+        },
+        output="python analysis.py -> 2",
+        reported_value="2",
+        locator=span.to_locator(),
+        status=CheckStatus.OK,
+        basis_code=BasisCode.INTERNAL_CONSISTENCY,
+        tier=EvidenceTier.AUTHOR_DATA,
+        source_kind=SourceKind.FILE,
+        evidence_ref=_evidence(
+            span,
+            EvidenceTier.AUTHOR_DATA,
+            source_kind=SourceKind.FILE,
+        ),
+    )
+
+
+def _record_with_code_check(check: CheckResult) -> DossierRecord:
+    return _clean_record().model_copy(
+        update={
+            "data_code_check": DataCodeCheck(
+                files=["analysis.py"],
+                tiers=[EvidenceTier.AUTHOR_DATA],
+                checks=[check],
+                execution_status=CheckStatus.OK,
+                isolation_tier=IsolationTier.PROCESS,
+                outcomes=["Execution: 1 run with process isolation."],
+            )
+        }
+    )
+
+
+def test_valid_code_execution_check_passes_every_rule() -> None:
+    span = _code_span()
+    record = _record_with_code_check(_code_check(span))
+
+    report = lint(record, _clean_resolver(spans=[*_base_spans(), span]), RUN_ID)
+
+    assert report.findings == []
+
+
+def test_code_check_rejects_a_missing_execution_id() -> None:
+    span = _code_span()
+    check = _code_check(span).model_copy(
+        update={"inputs": {**_code_check(span).inputs, "execution_id": ""}}
+    )
+
+    report = lint(_record_with_code_check(check), _clean_resolver(spans=[span]), RUN_ID)
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_code_check_rejects_an_unknown_failure_class() -> None:
+    span = _code_span()
+    failed = _code_check(span).model_copy(
+        update={
+            "status": CheckStatus.FAILED,
+            "inputs": {
+                "reason": "because_it_failed",
+                "execution_id": "X1234",
+                "command": "python analysis.py",
+            },
+            "locator": None,
+            "tier": EvidenceTier.NONE,
+            "basis_code": BasisCode.NONE,
+            "evidence_ref": None,
+            "output": None,
+        }
+    )
+
+    report = lint(_record_with_code_check(failed), _clean_resolver(spans=[span]), RUN_ID)
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_execution_disabled_cannot_carry_a_code_check() -> None:
+    span = _code_span()
+    record = _record_with_code_check(_code_check(span))
+    section = record.data_code_check.model_copy(
+        update={"execution_status": CheckStatus.EXECUTION_DISABLED}
+    )
+
+    report = lint(
+        record.model_copy(update={"data_code_check": section}),
+        _clean_resolver(spans=[span]),
+        RUN_ID,
+    )
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)
+
+
+def test_code_check_requires_a_file_line_locator() -> None:
+    span = _code_span()
+    check = _code_check(span).model_copy(
+        update={
+            "locator": _base_spans()[0].to_locator(),
+            "evidence_ref": _evidence(_base_spans()[0], EvidenceTier.AUTHOR_DATA),
+        }
+    )
+
+    report = lint(
+        _record_with_code_check(check),
+        _clean_resolver(spans=[*_base_spans(), span]),
+        RUN_ID,
+    )
+
+    assert any(finding.rule == "execution_check" for finding in report.findings)

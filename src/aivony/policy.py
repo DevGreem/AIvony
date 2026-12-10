@@ -27,7 +27,7 @@ from aivony.types import (
     VerdictValue,
 )
 
-POLICY_VERSION: Final[str] = "1"
+POLICY_VERSION: Final[str] = "2"
 NO_MAIN_CLAIMS_REASON: Final[str] = "no_main_claims"
 
 
@@ -147,6 +147,17 @@ CONFIDENCE_RULES: dict[str, Any] = {
             "no main claim is Contradicted and no pipeline error affects a main claim",
         ],
     },
+}
+
+CONFIDENCE_PERCENT_BANDS: Final[tuple[tuple[int, int, Confidence], ...]] = (
+    (0, 39, Confidence.LOW),
+    (40, 69, Confidence.MEDIUM),
+    (70, 100, Confidence.HIGH),
+)
+CONFIDENCE_FALLBACK_PERCENT: Final[dict[Confidence, int]] = {
+    Confidence.LOW: 20,
+    Confidence.MEDIUM: 55,
+    Confidence.HIGH: 85,
 }
 
 RECOMMENDATION_RULES: list[dict[str, Any]] = [
@@ -347,6 +358,37 @@ def recommendation_confidence(
     return Confidence.MEDIUM
 
 
+def confidence_level(percent: int) -> Confidence:
+    """Return the level for an integer 0..100; raise ValueError outside it."""
+    if not 0 <= percent <= 100:
+        raise ValueError(f"confidence percent must be between 0 and 100, got {percent}")
+    for start, end, level in CONFIDENCE_PERCENT_BANDS:
+        if start <= percent <= end:
+            return level
+    raise ValueError(f"no confidence band covers percent {percent}")
+
+
+def confidence_percent_cap(level: Confidence) -> int:
+    """Return the maximum percent allowed for a level: low 39, medium 69, high 100."""
+    for _start, end, band_level in CONFIDENCE_PERCENT_BANDS:
+        if band_level is level:
+            return end
+    raise ValueError(f"unknown confidence level: {level!r}")
+
+
+def capped_recommendation_confidence(
+    percent: int | None,
+    level: Confidence,
+) -> tuple[int, Confidence]:
+    """Cap a reviewer percent to the level; None becomes the cap.
+
+    Returns the effective percent and its derived level.
+    """
+    cap = confidence_percent_cap(level)
+    value = cap if percent is None else min(percent, cap)
+    return value, confidence_level(value)
+
+
 def is_allowed_numeric_literal(token: str) -> bool:
     """Whether a numeric literal is an allowed non-result reference.
 
@@ -383,6 +425,10 @@ def render_policy_table() -> str:
                 "Major revision if any main claim is Contradicted or Cannot be assessed, "
                 "or a key analysis Cannot be assessed; Minor revision if only reporting "
                 "gaps remain; Accept if every main claim is Verified."
+            ),
+            (
+                "Recommendation confidence is an integer 0-100 chosen by the reviewer; "
+                "the level is derived: low 0-39, medium 40-69, high 70-100."
             ),
         ]
     )

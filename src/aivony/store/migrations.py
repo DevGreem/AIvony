@@ -1,12 +1,16 @@
 """Schema migrations for the per-run SQLite store.
 
-The slice creates the review-pipeline tables from the design contract and omits
-``executions``, ``fetches``, ``resources``, and ``check_results`` because the
-inspector, resolver, and deterministic checks are out of scope. Columns beyond
-the design DDL are additive fields the frozen domain models already carry
-(``files.name``/``reason``, ``spans.instruction_like``/``image_hash``/
-``model_version``, ``claims.span_id``, and the run provenance JSON blobs needed
-to rebuild ``RunManifest``); the design column list does not cover them.
+The slice creates the review-pipeline tables from the design contract. Version 5
+adds the ``executions`` table used by the opt-in sandbox; version 6 adds the
+``fetches`` and ``resources`` audit tables for the opt-in resource resolver and
+the additive ``runs.resolve_enabled`` toggle; version 7 adds the optional
+``runs.name`` label. Every migration here is additive and keeps existing rows.
+``check_results`` is present from version 3 for the deterministic data checks.
+Columns beyond the design DDL are additive
+fields the frozen domain models already carry (``files.name``/``reason``,
+``spans.instruction_like``/``image_hash``/``model_version``, ``claims.span_id``,
+and the run provenance JSON blobs needed to rebuild ``RunManifest``); the design
+column list does not cover them.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 7
 
 TABLES: Final[tuple[str, ...]] = (
     "runs",
@@ -26,14 +30,20 @@ TABLES: Final[tuple[str, ...]] = (
     "claim_decisions",
     "verdicts",
     "derived_values",
+    "check_results",
+    "executions",
+    "fetches",
+    "resources",
     "model_calls",
     "quarantine",
+    "manifest_versions",
     "events",
 )
 
 _SCHEMA: Final[str] = """
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
+  name TEXT,
   schema_version TEXT NOT NULL,
   pipeline_version TEXT NOT NULL,
   policy_version TEXT NOT NULL,
@@ -43,6 +53,7 @@ CREATE TABLE IF NOT EXISTS runs (
   manifest_path TEXT,
   execution_consent TEXT NOT NULL,
   vision_enabled INTEGER NOT NULL,
+  resolve_enabled INTEGER NOT NULL DEFAULT 0,
   allow_in_repo INTEGER NOT NULL,
   too_long_policy TEXT NOT NULL,
   budget_json TEXT NOT NULL,
@@ -179,6 +190,65 @@ CREATE TABLE IF NOT EXISTS derived_values (
   PRIMARY KEY (paper_id, derived_id)
 );
 
+CREATE TABLE IF NOT EXISTS check_results (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  check_id TEXT NOT NULL,
+  claim_id TEXT NOT NULL,
+  template_id TEXT NOT NULL,
+  inputs_json TEXT NOT NULL,
+  output TEXT,
+  reported_value TEXT,
+  locator_json TEXT,
+  status TEXT NOT NULL,
+  basis_code TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  evidence_ref_json TEXT,
+  PRIMARY KEY (run_id, paper_id, check_id)
+);
+
+CREATE TABLE IF NOT EXISTS executions (
+  execution_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  command TEXT NOT NULL,
+  isolation_tier TEXT NOT NULL,
+  exit_code INTEGER,
+  duration_ms INTEGER NOT NULL,
+  input_hash TEXT NOT NULL,
+  output_hash TEXT,
+  failure_class TEXT,
+  output_summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fetches (
+  fetch_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  identifier TEXT NOT NULL,
+  url TEXT NOT NULL,
+  doi TEXT,
+  resource_type TEXT,
+  license TEXT,
+  size_bytes INTEGER,
+  access_status TEXT,
+  http_status INTEGER,
+  sha256 TEXT,
+  failure_class TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resources (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  card_json TEXT NOT NULL,
+  sha256 TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, paper_id, resource_id)
+);
+
 CREATE TABLE IF NOT EXISTS model_calls (
   call_id TEXT PRIMARY KEY,
   run_id TEXT,
@@ -215,6 +285,20 @@ CREATE TABLE IF NOT EXISTS quarantine (
   PRIMARY KEY (paper_id, quarantine_id)
 );
 
+CREATE TABLE IF NOT EXISTS manifest_versions (
+  run_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  visible_json TEXT NOT NULL,
+  held_json TEXT NOT NULL,
+  reason TEXT,
+  actor TEXT,
+  created_at TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  PRIMARY KEY (run_id, paper_id, version)
+);
+
 CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -225,9 +309,13 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_spans_run_paper ON spans (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_claims_run_paper ON claims (run_id, paper_id);
+CREATE INDEX IF NOT EXISTS idx_executions_run_paper ON executions (run_id, paper_id);
+CREATE INDEX IF NOT EXISTS idx_fetches_run_paper ON fetches (run_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_file ON quarantine (file);
 CREATE INDEX IF NOT EXISTS idx_quarantine_page ON quarantine (page);
 CREATE INDEX IF NOT EXISTS idx_quarantine_span ON quarantine (span_id);
+CREATE INDEX IF NOT EXISTS idx_manifest_versions_active
+  ON manifest_versions (run_id, paper_id, active);
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events (run_id, seq);
 """
 
@@ -347,8 +435,23 @@ def migrate(conn: sqlite3.Connection) -> None:
     _migrate_parse_quality(conn)
     _migrate_model_calls(conn)
     conn.executescript(_SCHEMA)
+    _add_missing_columns(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Add additive columns that ``CREATE TABLE IF NOT EXISTS`` cannot add.
+
+    ``runs.resolve_enabled`` arrived with the resource resolver. Existing run
+    databases keep their rows and default to resolution disabled.
+    ``runs.name`` arrived with the optional run label; legacy rows stay ``NULL``.
+    """
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(runs)")}
+    if columns and "resolve_enabled" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN resolve_enabled INTEGER NOT NULL DEFAULT 0")
+    if columns and "name" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
 
 
 def _migrate_parse_quality(conn: sqlite3.Connection) -> None:

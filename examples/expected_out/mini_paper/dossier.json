@@ -1,6 +1,6 @@
 {
-  "schema_version": "1",
-  "policy_version": "1",
+  "schema_version": "2",
+  "policy_version": "2",
   "paper_id": "mini_paper",
   "title": null,
   "status": "ok",
@@ -244,6 +244,7 @@
   "recommendation": {
     "decision": "Major revision",
     "confidence": "medium",
+    "confidence_percent": 55,
     "rationale": "The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.",
     "basis_refs": [
       "C1",
@@ -300,7 +301,7 @@
     }
   ],
   "metadata": {
-    "prompt_version": "1",
+    "prompt_version": "2",
     "vision_enabled": false,
     "instruction_like_spans": [
       "S2",

@@ -374,7 +374,7 @@
       "description": "The full review dossier for one paper.",
       "properties": {
         "schema_version": {
-          "default": "1",
+          "default": "2",
           "title": "Schema Version",
           "type": "string"
         },
@@ -1183,6 +1183,20 @@
         },
         "confidence": {
           "$ref": "#/$defs/Confidence"
+        },
+        "confidence_percent": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence Percent"
         },
         "rationale": {
           "title": "Rationale",

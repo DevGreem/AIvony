@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, cast
 
 from aivony.types import (
     BasisCode,
     Budget,
+    CheckResult,
+    CheckStatus,
     Claim,
     ClaimStatus,
     ClaimType,
@@ -26,7 +29,10 @@ from aivony.types import (
     EvidenceCandidate,
     EvidenceRef,
     EvidenceTier,
+    ExecutionRecord,
+    FetchRecord,
     FileRecord,
+    IsolationTier,
     LLMCall,
     LocatorKind,
     PageQuality,
@@ -35,10 +41,14 @@ from aivony.types import (
     ProviderConfig,
     QuantitativeClaim,
     QuarantineRecord,
+    ResourceAccess,
+    ResourceCard,
+    ResourceType,
     Role,
     RoleConfig,
     RunManifest,
     RunStatus,
+    SourceKind,
     Span,
     TypeDispute,
     VerdictReason,
@@ -95,6 +105,27 @@ def _load_bbox(raw: object) -> tuple[float, float, float, float] | None:
     return (float(items[0]), float(items[1]), float(items[2]), float(items[3]))
 
 
+@dataclass(frozen=True, slots=True)
+class ManifestVersion:
+    """One immutable visible-manifest version of a paper.
+
+    ``visible`` holds the IDs of the visible files, pages, and spans. ``held``
+    holds the serialized held records, including a held span's ``span_id``.
+    The active version is the highest ``version`` with ``active`` set.
+    """
+
+    run_id: str
+    paper_id: str
+    version: int
+    hash: str
+    visible: dict[str, list[str]]
+    held: list[dict[str, Any]]
+    reason: str | None
+    actor: str | None
+    created_at: str
+    active: bool
+
+
 class Repository:
     """Typed access to the run database."""
 
@@ -109,15 +140,16 @@ class Repository:
             _ = conn.execute(
                 """
                 INSERT INTO runs (
-                    run_id, schema_version, pipeline_version, policy_version,
+                    run_id, name, schema_version, pipeline_version, policy_version,
                     prompt_version, git_commit, config_hash, manifest_path,
-                    execution_consent, vision_enabled, allow_in_repo,
-                    too_long_policy, budget_json, providers_json, roles_json,
-                    input_hashes_json, started_at, ended_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    execution_consent, vision_enabled, resolve_enabled,
+                    allow_in_repo, too_long_policy, budget_json, providers_json,
+                    roles_json, input_hashes_json, started_at, ended_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     manifest.run_id,
+                    manifest.name,
                     manifest.schema_version,
                     manifest.pipeline_version,
                     manifest.policy_version,
@@ -127,6 +159,7 @@ class Repository:
                     manifest.manifest_path,
                     manifest.execution_consent,
                     int(manifest.vision_enabled),
+                    int(manifest.resolve_enabled),
                     int(manifest.allow_in_repo),
                     manifest.too_long_policy,
                     _dumps(manifest.budget.model_dump(mode="json")),
@@ -154,6 +187,7 @@ class Repository:
             roles[Role(key)] = RoleConfig.model_validate(payload)
         return RunManifest(
             run_id=str(row["run_id"]),
+            name=_optional_str(row["name"]),
             schema_version=str(row["schema_version"]),
             pipeline_version=str(row["pipeline_version"]),
             policy_version=str(row["policy_version"]),
@@ -168,6 +202,7 @@ class Repository:
             roles=roles,
             execution_consent=str(row["execution_consent"]),
             vision_enabled=bool(row["vision_enabled"]),
+            resolve_enabled=bool(row["resolve_enabled"]),
             allow_in_repo=bool(row["allow_in_repo"]),
             too_long_policy=str(row["too_long_policy"]),
             budget=Budget.model_validate(_loads_object(str(row["budget_json"]))),
@@ -197,6 +232,38 @@ class Repository:
             )
             if cursor.rowcount == 0:
                 raise KeyError(f"unknown run: {run_id}")
+
+    def set_too_long_policy(self, run_id: str, policy: str) -> None:
+        """Record the effective too-long policy of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET too_long_policy = ? WHERE run_id = ?",
+                (policy, run_id),
+            )
+
+    def set_execution_consent(self, run_id: str, consent: str) -> None:
+        """Record the effective execution consent of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET execution_consent = ? WHERE run_id = ?",
+                (consent, run_id),
+            )
+
+    def set_vision_enabled(self, run_id: str, enabled: bool) -> None:
+        """Record the effective vision toggle of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET vision_enabled = ? WHERE run_id = ?",
+                (int(enabled), run_id),
+            )
+
+    def set_resolve_enabled(self, run_id: str, enabled: bool) -> None:
+        """Record the effective resource-resolution toggle of a resumed run."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                "UPDATE runs SET resolve_enabled = ? WHERE run_id = ?",
+                (int(enabled), run_id),
+            )
 
     # Papers ---------------------------------------------------------------
 
@@ -650,7 +717,255 @@ class Repository:
             computed_output=_optional_str(row["computed_output"]),
         )
 
-    # Model calls ----------------------------------------------------------
+    # Check results --------------------------------------------------------
+
+    def insert_check_result(self, run_id: str, paper_id: str, check: CheckResult) -> None:
+        """Insert or replace one deterministic check result."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO check_results (
+                    run_id, paper_id, check_id, claim_id, template_id,
+                    inputs_json, output, reported_value, locator_json, status,
+                    basis_code, tier, source_kind, evidence_ref_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    paper_id,
+                    check.check_id,
+                    check.claim_id,
+                    check.template_id,
+                    _dumps(check.inputs),
+                    check.output,
+                    check.reported_value,
+                    None if check.locator is None else _dumps(locator_to_json(check.locator)),
+                    check.status.value,
+                    check.basis_code.value,
+                    check.tier.value,
+                    check.source_kind.value,
+                    None
+                    if check.evidence_ref is None
+                    else _dumps(check.evidence_ref.model_dump(mode="json")),
+                ),
+            )
+
+    def get_check_results(self, run_id: str, paper_id: str) -> list[CheckResult]:
+        """Read a paper's check results in deterministic check-ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM check_results
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY CAST(SUBSTR(check_id, 2) AS INTEGER), check_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        results: list[CheckResult] = []
+        for row in rows:
+            locator_json = _optional_str(row["locator_json"])
+            evidence_json = _optional_str(row["evidence_ref_json"])
+            results.append(
+                CheckResult(
+                    check_id=str(row["check_id"]),
+                    claim_id=str(row["claim_id"]),
+                    template_id=str(row["template_id"]),
+                    inputs=_loads_object(str(row["inputs_json"])),
+                    output=_optional_str(row["output"]),
+                    reported_value=_optional_str(row["reported_value"]),
+                    locator=None
+                    if locator_json is None
+                    else locator_from_json(_loads_object(locator_json)),
+                    status=CheckStatus(str(row["status"])),
+                    basis_code=BasisCode(str(row["basis_code"])),
+                    tier=EvidenceTier(str(row["tier"])),
+                    source_kind=SourceKind(str(row["source_kind"])),
+                    evidence_ref=None
+                    if evidence_json is None
+                    else EvidenceRef.model_validate(_loads_object(evidence_json)),
+                )
+            )
+        return results
+
+    # Executions -----------------------------------------------------------
+
+    def insert_execution(self, record: ExecutionRecord) -> None:
+        """Insert or replace one bounded execution record.
+
+        The execution ID is deterministic, so replaying the same execution
+        rewrites one row instead of duplicating it.
+        """
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO executions (
+                    execution_id, run_id, paper_id, command, isolation_tier,
+                    exit_code, duration_ms, input_hash, output_hash,
+                    failure_class, output_summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.execution_id,
+                    record.run_id,
+                    record.paper_id,
+                    record.command,
+                    record.isolation_tier.value,
+                    record.exit_code,
+                    record.duration_ms,
+                    record.input_hash,
+                    record.output_hash,
+                    record.failure_class,
+                    record.output_summary,
+                ),
+            )
+
+    def get_execution(self, execution_id: str) -> ExecutionRecord | None:
+        """Return one stored execution by its deterministic ID."""
+        row = (
+            self.db.connect()
+            .execute("SELECT * FROM executions WHERE execution_id = ?", (execution_id,))
+            .fetchone()
+        )
+        return None if row is None else _execution_from_row(row)
+
+    def get_executions(self, run_id: str, paper_id: str) -> list[ExecutionRecord]:
+        """Read a paper's executions in deterministic ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM executions
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY execution_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [_execution_from_row(row) for row in rows]
+
+    # Resource resolver ----------------------------------------------------
+
+    def insert_fetch(self, record: FetchRecord) -> None:
+        """Insert or replace one resource fetch attempt."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO fetches (
+                    fetch_id, run_id, paper_id, identifier, url, doi,
+                    resource_type, license, size_bytes, access_status,
+                    http_status, sha256, failure_class, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.fetch_id,
+                    record.run_id,
+                    record.paper_id,
+                    record.identifier,
+                    record.url,
+                    record.doi,
+                    None if record.resource_type is None else record.resource_type.value,
+                    record.license,
+                    record.size_bytes,
+                    None if record.access_status is None else record.access_status.value,
+                    record.http_status,
+                    record.sha256,
+                    record.failure_class,
+                    record.created_at,
+                ),
+            )
+
+    def get_fetches(self, run_id: str, paper_id: str | None = None) -> list[FetchRecord]:
+        """Read resource fetch attempts in insertion order."""
+        query = "SELECT * FROM fetches WHERE run_id = ?"
+        parameters: tuple[object, ...] = (run_id,)
+        if paper_id is not None:
+            query += " AND paper_id = ?"
+            parameters = (run_id, paper_id)
+        rows = self.db.connect().execute(query + " ORDER BY rowid", parameters).fetchall()
+        records: list[FetchRecord] = []
+        for row in rows:
+            resource_type = _optional_str(row["resource_type"])
+            access_status = _optional_str(row["access_status"])
+            records.append(
+                FetchRecord(
+                    fetch_id=str(row["fetch_id"]),
+                    run_id=str(row["run_id"]),
+                    paper_id=str(row["paper_id"]),
+                    identifier=str(row["identifier"]),
+                    url=str(row["url"]),
+                    doi=_optional_str(row["doi"]),
+                    resource_type=None if resource_type is None else ResourceType(resource_type),
+                    license=_optional_str(row["license"]),
+                    size_bytes=_optional_int(row["size_bytes"]),
+                    access_status=None if access_status is None else ResourceAccess(access_status),
+                    http_status=_optional_int(row["http_status"]),
+                    sha256=_optional_str(row["sha256"]),
+                    failure_class=_optional_str(row["failure_class"]),
+                    created_at=str(row["created_at"]),
+                )
+            )
+        return records
+
+    def insert_resource(self, run_id: str, card: ResourceCard, created_at: str) -> None:
+        """Insert or replace one resource catalog card."""
+        with self.db.transaction() as conn:
+            _ = conn.execute(
+                """
+                INSERT OR REPLACE INTO resources (
+                    run_id, paper_id, resource_id, card_json, sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    card.paper_id,
+                    card.resource_id,
+                    _dumps(card.model_dump(mode="json")),
+                    card.sha256,
+                    created_at,
+                ),
+            )
+
+    def get_resources(self, run_id: str, paper_id: str) -> list[ResourceCard]:
+        """Read a paper's resource cards in resource-ID order."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM resources
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY resource_id
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [ResourceCard.model_validate(_loads_object(str(row["card_json"]))) for row in rows]
+
+    def get_resource(
+        self,
+        run_id: str,
+        paper_id: str,
+        resource_id: str,
+    ) -> ResourceCard | None:
+        """Return one stored catalog card or ``None``."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT card_json FROM resources
+                WHERE run_id = ? AND paper_id = ? AND resource_id = ?
+                """,
+                (run_id, paper_id, resource_id),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return ResourceCard.model_validate(_loads_object(str(row["card_json"])))
 
     def insert_model_call(self, call: LLMCall) -> None:
         """Insert or replace one normalized provider attempt."""
@@ -722,6 +1037,18 @@ class Repository:
         total = row["total"]
         return None if total is None else float(total)
 
+    def count_cache_hits(self, run_id: str) -> int:
+        """Return the number of cache hits recorded for the run."""
+        row = (
+            self.db.connect()
+            .execute(
+                "SELECT COUNT(*) AS hits FROM model_calls WHERE run_id = ? AND cache_hit = 1",
+                (run_id,),
+            )
+            .fetchone()
+        )
+        return 0 if row is None else int(row["hits"])
+
     # Quarantine -----------------------------------------------------------
 
     def insert_quarantine(self, record: QuarantineRecord) -> None:
@@ -781,7 +1108,145 @@ class Repository:
         row = self.db.connect().execute(query, tuple(parameters)).fetchone()
         return row is not None
 
+    # Manifest versions ----------------------------------------------------
+
+    def insert_manifest_version(self, record: ManifestVersion) -> None:
+        """Insert one immutable version, deactivating older active rows first."""
+        with self.db.transaction() as conn:
+            if record.active:
+                _ = conn.execute(
+                    """
+                    UPDATE manifest_versions SET active = 0
+                    WHERE run_id = ? AND paper_id = ? AND active = 1
+                    """,
+                    (record.run_id, record.paper_id),
+                )
+            _ = conn.execute(
+                """
+                INSERT INTO manifest_versions (
+                    run_id, paper_id, version, hash, visible_json, held_json,
+                    reason, actor, created_at, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.paper_id,
+                    record.version,
+                    record.hash,
+                    _dumps(record.visible),
+                    _dumps(record.held),
+                    record.reason,
+                    record.actor,
+                    record.created_at,
+                    1 if record.active else 0,
+                ),
+            )
+
+    def get_manifest_version(
+        self,
+        run_id: str,
+        paper_id: str,
+        version: int,
+    ) -> ManifestVersion | None:
+        """Return one stored manifest version, if it exists."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ? AND version = ?
+                """,
+                (run_id, paper_id, version),
+            )
+            .fetchone()
+        )
+        return None if row is None else _manifest_from_row(row)
+
+    def get_active_manifest_version(self, run_id: str, paper_id: str) -> ManifestVersion | None:
+        """Return the active manifest version of one paper, if any."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ? AND active = 1
+                ORDER BY version DESC LIMIT 1
+                """,
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        return None if row is None else _manifest_from_row(row)
+
+    def list_active_manifest_versions(self, run_id: str) -> list[ManifestVersion]:
+        """Return every paper's active manifest version in a run."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND active = 1
+                ORDER BY paper_id, version
+                """,
+                (run_id,),
+            )
+            .fetchall()
+        )
+        return [_manifest_from_row(row) for row in rows]
+
+    def list_manifest_versions(self, run_id: str, paper_id: str) -> list[ManifestVersion]:
+        """Return every stored version of one paper, oldest first."""
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT * FROM manifest_versions
+                WHERE run_id = ? AND paper_id = ?
+                ORDER BY version
+                """,
+                (run_id, paper_id),
+            )
+            .fetchall()
+        )
+        return [_manifest_from_row(row) for row in rows]
+
+    def next_manifest_version(self, run_id: str, paper_id: str) -> int:
+        """Return the next version number for one paper (1 when none exists)."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+                FROM manifest_versions WHERE run_id = ? AND paper_id = ?
+                """,
+                (run_id, paper_id),
+            )
+            .fetchone()
+        )
+        return 1 if row is None else int(row["next_version"])
+
     # Events ---------------------------------------------------------------
+
+    def get_event_record(self, run_id: str, kind: str) -> dict[str, Any] | None:
+        """Return the latest stored payload of ``kind``, if any."""
+        row = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT record_json FROM events
+                WHERE run_id = ? AND kind = ?
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (run_id, kind),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        try:
+            return _loads_object(str(row["record_json"]))
+        except (TypeError, ValueError):
+            return None
 
     def insert_event(self, run_id: str, kind: str, record: dict[str, Any]) -> None:
         """Append one ordered event to the run log."""
@@ -811,6 +1276,22 @@ class Repository:
         if row is None:
             return None
         return str(row["policy_version"])
+
+
+def _manifest_from_row(row: sqlite3.Row) -> ManifestVersion:
+    """Rebuild one manifest-version row into its typed record."""
+    return ManifestVersion(
+        run_id=str(row["run_id"]),
+        paper_id=str(row["paper_id"]),
+        version=int(row["version"]),
+        hash=str(row["hash"]),
+        visible=cast(dict[str, list[str]], _loads_object(str(row["visible_json"]))),
+        held=[cast(dict[str, Any], item) for item in _loads_list(str(row["held_json"]))],
+        reason=_optional_str(row["reason"]),
+        actor=_optional_str(row["actor"]),
+        created_at=str(row["created_at"]),
+        active=bool(row["active"]),
+    )
 
 
 def _span_from_row(row: sqlite3.Row) -> Span:
@@ -879,4 +1360,21 @@ def _verdict_from_row(row: sqlite3.Row) -> VerdictRecord:
             EvidenceRef.model_validate(payload)
             for payload in _loads_list(str(row["evidence_refs_json"]))
         ],
+    )
+
+
+def _execution_from_row(row: sqlite3.Row) -> ExecutionRecord:
+    """Rebuild an execution record from its row."""
+    return ExecutionRecord(
+        execution_id=str(row["execution_id"]),
+        run_id=str(row["run_id"]),
+        paper_id=str(row["paper_id"]),
+        command=str(row["command"]),
+        isolation_tier=IsolationTier(str(row["isolation_tier"])),
+        exit_code=_optional_int(row["exit_code"]),
+        duration_ms=int(row["duration_ms"]),
+        input_hash=str(row["input_hash"]),
+        output_hash=_optional_str(row["output_hash"]),
+        failure_class=_optional_str(row["failure_class"]),
+        output_summary=str(row["output_summary"]),
     )

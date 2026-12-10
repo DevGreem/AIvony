@@ -10,11 +10,16 @@ import pytest
 from aivony.policy import (
     BASIS_CODES,
     CLAIM_MATRIX,
+    CONFIDENCE_FALLBACK_PERCENT,
+    CONFIDENCE_PERCENT_BANDS,
     CONFIDENCE_RULES,
     MATERIAL_TYPE_MAP,
     NUMERIC_LITERAL_ALLOWLIST,
     POLICY_VERSION,
     RECOMMENDATION_RULES,
+    capped_recommendation_confidence,
+    confidence_level,
+    confidence_percent_cap,
     evidence_confidence,
     is_allowed_numeric_literal,
     recommendation_confidence,
@@ -137,7 +142,7 @@ def _failed_check() -> CheckResult:
 
 
 def test_policy_version() -> None:
-    assert POLICY_VERSION == "1"
+    assert POLICY_VERSION == "2"
 
 
 def test_claim_matrix_is_total() -> None:
@@ -289,6 +294,68 @@ def test_evidence_confidence_mapping() -> None:
     assert evidence_confidence(EvidenceTier.PAPER_TABLE) is Confidence.MEDIUM
     assert evidence_confidence(EvidenceTier.TRANSCRIPTION) is Confidence.LOW
     assert evidence_confidence(EvidenceTier.NONE) is Confidence.LOW
+
+
+def test_confidence_percent_bands_are_contiguous() -> None:
+    assert CONFIDENCE_PERCENT_BANDS == (
+        (0, 39, Confidence.LOW),
+        (40, 69, Confidence.MEDIUM),
+        (70, 100, Confidence.HIGH),
+    )
+
+
+@pytest.mark.parametrize(
+    ("percent", "level"),
+    [
+        (0, Confidence.LOW),
+        (39, Confidence.LOW),
+        (40, Confidence.MEDIUM),
+        (69, Confidence.MEDIUM),
+        (70, Confidence.HIGH),
+        (100, Confidence.HIGH),
+    ],
+)
+def test_confidence_level_derives_from_percent(percent: int, level: Confidence) -> None:
+    assert confidence_level(percent) is level
+
+
+@pytest.mark.parametrize("percent", [-1, 101])
+def test_confidence_level_rejects_out_of_range(percent: int) -> None:
+    with pytest.raises(ValueError):
+        confidence_level(percent)
+
+
+def test_confidence_percent_cap_matches_band_ends() -> None:
+    assert confidence_percent_cap(Confidence.LOW) == 39
+    assert confidence_percent_cap(Confidence.MEDIUM) == 69
+    assert confidence_percent_cap(Confidence.HIGH) == 100
+
+
+def test_confidence_percent_cap_rejects_unknown_level() -> None:
+    with pytest.raises(ValueError):
+        confidence_percent_cap(cast(Confidence, "certain"))
+
+
+def test_confidence_fallback_percent_stays_inside_its_band() -> None:
+    assert CONFIDENCE_FALLBACK_PERCENT == {
+        Confidence.LOW: 20,
+        Confidence.MEDIUM: 55,
+        Confidence.HIGH: 85,
+    }
+    for level, percent in CONFIDENCE_FALLBACK_PERCENT.items():
+        assert confidence_level(percent) is level
+
+
+def test_capped_recommendation_confidence_caps_to_level() -> None:
+    assert capped_recommendation_confidence(90, Confidence.MEDIUM) == (69, Confidence.MEDIUM)
+
+
+def test_capped_recommendation_confidence_keeps_lower_percent() -> None:
+    assert capped_recommendation_confidence(55, Confidence.HIGH) == (55, Confidence.MEDIUM)
+
+
+def test_capped_recommendation_confidence_uses_cap_for_none() -> None:
+    assert capped_recommendation_confidence(None, Confidence.LOW) == (39, Confidence.LOW)
 
 
 def test_recommendation_rejects_contradicted_central_claim() -> None:
@@ -508,3 +575,7 @@ def test_render_policy_table_contains_every_claim_type() -> None:
     assert "| `novelty` | (none) | (none) |" in table
     assert "Recommendation order:" in table
     assert "Evidence confidence:" in table
+    assert (
+        "Recommendation confidence is an integer 0-100 chosen by the reviewer; "
+        "the level is derived: low 0-39, medium 40-69, high 70-100."
+    ) in table

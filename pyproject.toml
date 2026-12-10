@@ -39,12 +39,17 @@ dependencies = [
 ui = [
   "nicegui==4.1.0",
 ]
+desktop = [
+  "pywebview==6.2.1",
+]
 dev = [
   "pytest",
   "ruff",
   "pyright",
   "reportlab",
   "xlwt",
+  "markdown2",
+  "markdown-it-py",
 ]
 
 [project.scripts]

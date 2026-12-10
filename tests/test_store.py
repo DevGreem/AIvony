@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -17,6 +18,7 @@ from aivony.store import (
     TABLES,
     Database,
     LockError,
+    ManifestVersion,
     Repository,
     UnsafePathError,
     compute_file_hashes,
@@ -314,10 +316,89 @@ def test_migration_creates_schema_and_is_idempotent(db: Database) -> None:
     conn = db.connect()
     assert _scalar_int(conn, "PRAGMA user_version") == SCHEMA_VERSION
     assert _table_names(conn) == set(TABLES)
-    assert {"executions", "fetches", "resources", "check_results"}.isdisjoint(_table_names(conn))
+    assert {"fetches", "resources"} <= _table_names(conn)
+    assert "executions" in _table_names(conn)
     assert _scalar_str(conn, "PRAGMA journal_mode").lower() == "wal"
     assert _scalar_int(conn, "PRAGMA busy_timeout") == 5000
     assert _scalar_int(conn, "PRAGMA foreign_keys") == 1
+
+
+def test_migration_adds_manifest_versions_to_a_v3_database(db: Database) -> None:
+    db.migrate()
+    conn = db.connect()
+    _ = conn.execute("DROP TABLE manifest_versions")
+    _ = conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+
+    db.migrate()
+
+    assert _scalar_int(conn, "PRAGMA user_version") == SCHEMA_VERSION
+    assert "manifest_versions" in _table_names(conn)
+
+
+def test_manifest_versions_keep_one_active_and_preserve_old_rows(
+    repository: Repository,
+    db: Database,
+) -> None:
+    first = ManifestVersion(
+        run_id=RUN_ID,
+        paper_id=PAPER_ID,
+        version=1,
+        hash="a" * 64,
+        visible={"files": ["paper.pdf"], "pages": ["paper.pdf:1"], "spans": ["S1"]},
+        held=[
+            {
+                "held_id": "H1",
+                "paper_id": PAPER_ID,
+                "file": "paper.pdf",
+                "page": 2,
+                "reason": "ambiguous_header",
+                "redacted_header": "Corrections",
+                "span_id": None,
+            }
+        ],
+        reason="initial",
+        actor="run",
+        created_at=STARTED_AT,
+        active=True,
+    )
+    repository.insert_manifest_version(first)
+
+    stored = repository.get_active_manifest_version(RUN_ID, PAPER_ID)
+    assert stored == first
+    assert repository.next_manifest_version(RUN_ID, PAPER_ID) == 2
+
+    second = ManifestVersion(
+        run_id=RUN_ID,
+        paper_id=PAPER_ID,
+        version=2,
+        hash="b" * 64,
+        visible={"files": ["paper.pdf"], "pages": ["paper.pdf:1", "paper.pdf:2"], "spans": ["S1"]},
+        held=[],
+        reason="reviewed",
+        actor="tester",
+        created_at=ENDED_AT,
+        active=True,
+    )
+    repository.insert_manifest_version(second)
+
+    active = repository.get_active_manifest_version(RUN_ID, PAPER_ID)
+    assert active == second
+    versions = repository.list_manifest_versions(RUN_ID, PAPER_ID)
+    assert [version.version for version in versions] == [1, 2]
+    assert [version.active for version in versions] == [False, True]
+    assert repository.get_manifest_version(RUN_ID, PAPER_ID, 1) == replace(first, active=False)
+    assert repository.list_active_manifest_versions(RUN_ID) == [second]
+    assert repository.next_manifest_version("missing", PAPER_ID) == 1
+    row = (
+        db.connect()
+        .execute(
+            "SELECT COUNT(*) FROM manifest_versions WHERE run_id = ? AND active = 1",
+            (RUN_ID,),
+        )
+        .fetchone()
+    )
+    assert row is not None and int(row[0]) == 1
 
 
 def test_run_manifest_round_trip(repository: Repository, db: Database) -> None:

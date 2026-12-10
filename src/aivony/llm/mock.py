@@ -31,10 +31,14 @@ class MockLLMClient:
         responses: Mapping[str, Mapping[str, object]],
         call_sink: Callable[[LLMCall], None] | None = None,
         strict: bool = True,
+        reasoning: Mapping[str, str] | None = None,
     ) -> None:
         self._responses: dict[str, dict[str, object]] = {
             key: copy.deepcopy(dict(value)) for key, value in responses.items()
         }
+        # Optional reasoning text keyed by prompt hash. It never changes the
+        # recorded ``data`` object or the hash that selects it.
+        self._reasoning: dict[str, str] = dict(reasoning) if reasoning is not None else {}
         self._call_sink: Callable[[LLMCall], None] | None = call_sink
         self._strict: bool = strict
 
@@ -43,6 +47,7 @@ class MockLLMClient:
 
         hash_value = prompt_hash(request, MODEL_NAME)
         recorded = self._responses.get(hash_value)
+        recorded_reasoning = self._reasoning.get(hash_value, "")
 
         if recorded is None:
             call = _build_mock_call(
@@ -62,6 +67,7 @@ class MockLLMClient:
                 text="",
                 data=None,
                 finish_reason="mock_miss",
+                reasoning=recorded_reasoning,
                 call=call,
             )
 
@@ -73,6 +79,7 @@ class MockLLMClient:
             text=text,
             data=payload,
             finish_reason=MODEL_NAME,
+            reasoning=recorded_reasoning,
             call=call,
         )
 
@@ -109,11 +116,13 @@ def _mock_response(
     text: str,
     data: dict[str, object] | None,
     finish_reason: str,
+    reasoning: str,
     call: LLMCall,
 ) -> LLMResponse:
     return LLMResponse(
         text=text,
         data=data,
+        reasoning=reasoning,
         prompt_tokens=0,
         cached_tokens=0,
         output_tokens=0,

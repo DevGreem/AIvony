@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -45,7 +46,10 @@ def _provider(
     provider_id: str,
     *,
     api_key_env: str | None = None,
+    api_format: Literal["openai", "anthropic"] = "openai",
     supports_json: bool = True,
+    supports_json_schema: bool = False,
+    supports_tools: bool = False,
     max_context: int = 8000,
     max_output_tokens: int | None = None,
 ) -> ProviderConfig:
@@ -53,7 +57,10 @@ def _provider(
         id=provider_id,
         base_url=f"https://{provider_id}.example/v1",
         api_key_env=api_key_env if api_key_env is not None else f"TEST_{provider_id.upper()}_KEY",
+        api_format=api_format,
         supports_json=supports_json,
+        supports_json_schema=supports_json_schema,
+        supports_tools=supports_tools,
         max_context=max_context,
         max_output_tokens=max_output_tokens,
     )
@@ -83,6 +90,24 @@ def test_load_provider_section_from_explicit_path(tmp_path: Path) -> None:
     assert section.roles[Role.REVIEWER].model == "alpha-reviewer"
     assert section.roles[Role.EXTRACTOR].provider_id == "beta"
     assert section.default_provider == "beta"
+    # A legacy config without the flag keeps the safe JSON-object default.
+    assert section.providers[0].supports_json_schema is False
+    assert section.providers[1].supports_json_schema is False
+
+
+def test_load_provider_section_parses_the_strict_flag(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    _ = config_path.write_text(
+        TOML_CONFIG.replace(
+            "supports_json = true", "supports_json = true\nsupports_json_schema = true", 1
+        ),
+        encoding="utf-8",
+    )
+
+    section = load_provider_section(config_path)
+
+    assert section.providers[0].supports_json_schema is True
+    assert section.providers[1].supports_json_schema is False
 
 
 def test_load_provider_section_missing_file_is_empty(tmp_path: Path) -> None:
@@ -308,6 +333,44 @@ def test_validate_capabilities_accepts_a_role_with_a_model() -> None:
     assert validate_capabilities(config, [Role.REVIEWER]) == []
 
 
+def test_validate_capabilities_reports_json_object_mode_as_informational() -> None:
+    config = _config(
+        providers=[_provider("alpha", supports_json_schema=False)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+    details: list[str] = []
+
+    messages = validate_capabilities(config, [Role.REVIEWER], details)
+
+    assert messages == []
+    assert details == ["role 'reviewer' uses json_object via provider 'alpha'"]
+
+
+def test_validate_capabilities_reports_strict_mode_as_informational() -> None:
+    config = _config(
+        providers=[_provider("alpha", supports_json_schema=True)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+    details: list[str] = []
+
+    messages = validate_capabilities(config, [Role.REVIEWER], details)
+
+    assert messages == []
+    assert details == ["role 'reviewer' uses strict json_schema via provider 'alpha'"]
+
+
+def test_validate_capabilities_strict_flag_does_not_replace_supports_json() -> None:
+    config = _config(
+        providers=[_provider("alpha", supports_json=False, supports_json_schema=True)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+
+    messages = validate_capabilities(config, [Role.REVIEWER])
+
+    assert len(messages) == 1
+    assert "supports_json" in messages[0]
+
+
 def test_validate_capabilities_accepts_a_valid_setup() -> None:
     config = _config(
         providers=[_provider("alpha")],
@@ -352,3 +415,62 @@ def test_validate_capabilities_reports_context_problems() -> None:
     assert len(messages) == 2
     assert "max_context" in messages[0]
     assert "max_output_tokens" in messages[1]
+
+
+def test_validate_capabilities_rejects_anthropic_without_json() -> None:
+    config = _config(
+        providers=[_provider("alpha", api_format="anthropic", supports_json=False)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+
+    messages = validate_capabilities(config, [Role.REVIEWER])
+
+    assert len(messages) == 1
+    assert "supports_json" in messages[0]
+    assert "alpha" in messages[0]
+    assert "reviewer" in messages[0]
+
+
+def test_validate_capabilities_rejects_strict_schema_on_anthropic() -> None:
+    config = _config(
+        providers=[_provider("alpha", api_format="anthropic", supports_json_schema=True)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+
+    messages = validate_capabilities(config, [Role.REVIEWER])
+
+    assert len(messages) == 1
+    assert "supports_json_schema" in messages[0]
+    assert "Messages API" in messages[0]
+    assert "set supports_json_schema = false" in messages[0]
+    assert "alpha" in messages[0]
+    assert "reviewer" in messages[0]
+
+
+def test_validate_capabilities_rejects_tools_on_anthropic() -> None:
+    config = _config(
+        providers=[_provider("alpha", api_format="anthropic", supports_tools=True)],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+
+    messages = validate_capabilities(config, [Role.REVIEWER])
+
+    assert len(messages) == 1
+    assert "supports_tools" in messages[0]
+    assert "not supported" in messages[0]
+    assert "OpenAI-compatible" in messages[0]
+    assert "alpha" in messages[0]
+    assert "reviewer" in messages[0]
+
+
+def test_validate_capabilities_accepts_a_valid_anthropic_provider() -> None:
+    config = _config(
+        providers=[_provider("alpha", api_format="anthropic")],
+        roles={Role.REVIEWER: RoleConfig(provider_id="alpha", model="m")},
+    )
+    details: list[str] = []
+
+    messages = validate_capabilities(config, [Role.REVIEWER], details)
+
+    assert messages == []
+    assert details == ["role 'reviewer' uses prompt-embedded JSON via provider 'alpha'"]
