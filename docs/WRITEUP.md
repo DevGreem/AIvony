@@ -123,7 +123,7 @@ but it is not the final collection run.
 | Claims | 8: 7 `Verified`, 1 `Cannot be assessed`, 0 `Contradicted` |
 | Validation | `ok` |
 | Evidence | 23 references, all `paper_table` |
-| Cost | **unavailable** (no `opencode` row in `pricing.json`) |
+| Cost | **unavailable in the archived run** (no `opencode` row when it ran; rows added 2026-12-09) |
 
 The full breakdown, including per-role tokens and latency, is in
 [`RUN_DETAILS.md`](RUN_DETAILS.md). The five-paper estimate is a plan, not a
@@ -185,11 +185,12 @@ the two provider calls and about 1.9 s of local overhead. The collection plan
 estimates 15 calls and 89,331 input tokens for five papers, but it does not model
 output tokens and it underestimates input by about 3.1× on paper 01.
 
-The measured cost is **unavailable**. The configured tier is `paid`, both
-`cost_free_usd` and `cost_paid_usd` are `NULL`, and `pricing.json` has no entry
-for the three `opencode` models. The code never invents a fallback price. A final
-collection cost requires adding public prices with a source URL or keeping the
-honest unavailable value; see [`RUN_DETAILS.md`](RUN_DETAILS.md#7-cost-why-it-is-unavailable).
+The archived measured cost is **unavailable**. The configured tier is `paid`,
+both `cost_free_usd` and `cost_paid_usd` are `NULL`, and `pricing.json` had no
+entry for the three `opencode` models when the run was made. The code never
+invents a fallback price. OpenCode Console rows were added on 2026-12-09, so a
+new run is priced; the archived run keeps its honest `unavailable` value. See
+[`RUN_DETAILS.md`](RUN_DETAILS.md#7-cost-why-the-archived-run-is-unavailable).
 
 ## Data use
 

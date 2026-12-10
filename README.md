@@ -294,10 +294,11 @@ real measurement, but it is **not** the final five-paper collection run:
 | Claims | 8: 7 `Verified`, 1 `Cannot be assessed`, 0 `Contradicted` |
 | Validation | `ok` |
 | Evidence | 23 references, all `paper_table` |
-| Cost | **unavailable** — no `opencode` row in [`pricing.json`](pricing.json) |
+| Cost | **unavailable in the archived run** — [`pricing.json`](pricing.json) had no `opencode` row when it ran; OpenCode Console rows were added on 2026-12-09 |
 
 The collection is still a plan, not a run: 5 papers, 15 calls, 89,331 input
-tokens, cost unavailable. The plan underestimates paper-01 input tokens by
+tokens; the archived plan reports cost as unavailable, but a new plan can price
+the OpenCode Console rows. The plan underestimates paper-01 input tokens by
 3.09× and total tokens by 4.61×; the final run must replace the estimate. The
 run details, including per-role tokens and the cost rationale, are in
 [`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md). The real failure from the same
@@ -661,8 +662,12 @@ estimate. `AIVONY_PRICING` points the loader at another table, which is useful
 for an offline or institutional price list; a missing or malformed table never
 blocks a run, but every cost is then reported unavailable.
 
-The committed rows were checked against OpenRouter's public model list
-(`https://openrouter.ai/api/v1/models`) on 2026-12-09. Prices change without
+The committed rows were checked on 2026-12-09 against the official DeepSeek,
+Gemini, Anthropic, and OpenAI pricing pages, against OpenCode Console
+(`https://opencode.ai/console/models`), and against OpenRouter's public model
+list (`https://openrouter.ai/api/v1/models`). The table uses the `deepseek`,
+`gemini`, `anthropic`, `openai`, and `opencode` provider IDs; a provider's `id`
+in the configuration must match its `provider_id` here. Prices change without
 notice: treat `pricing.json` as data to refresh, not as a billing guarantee.
 
 ## Environment variables
@@ -1016,8 +1021,9 @@ uv run aivony review examples/mini_paper --mock --no-checks
   in the `## Safety flags` section.
 - The final five-paper collection run is **pending / blocked**: `AIVONY_API_KEY`
   was absent during packaging. There is no measured collection time or cost yet.
-- The measured cost is **unavailable**, not zero: [`pricing.json`](pricing.json)
-  has no `opencode` rows. Add public prices or keep the honest unavailable value.
+- The archived measured cost is **unavailable**, not zero: it was recorded
+  before [`pricing.json`](pricing.json) had `opencode` rows. The table now has
+  OpenCode Console prices, so a new run is priced.
 - `plan` underestimates paper-01 input tokens by 3.09× and total tokens by
   4.61×; do not treat the five-paper estimate as a measured budget.
 - The quality score is a **pre-change** baseline (2.57 / 5.0). The final score

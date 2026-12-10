@@ -77,7 +77,8 @@ Then:
 ## What is intentionally not claimed
 
 - The final collection run, its per-paper time, and its cost do not exist yet.
-- The measured cost is `unavailable`; it is not zero.
+- The archived measured cost is `unavailable`; it is not zero. OpenCode Console
+  prices were added after the run, so a new run is priced.
 - The pre-change quality score is 2.57, below the 4.0 threshold.
 - No prompt iterations have been performed.
 - The video is not recorded.
