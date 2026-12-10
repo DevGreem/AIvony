@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from aivony.types import RunHistoryEntry
+
 from .config import config_hash, load_app_config, resolve_config_path, validate_app_config
 from .errors import (
     AivonyError,
@@ -11,6 +13,7 @@ from .errors import (
     ValidationFailure,
     format_error,
 )
+from .history import DefaultRunHistory
 from .preflight import (
     DoctorCheck,
     DoctorReport,
@@ -19,11 +22,13 @@ from .preflight import (
     doctor,
     plan,
 )
+from .release_held import ReleaseHeldService, ReleaseResult
 from .review_service import PaperResult, ReviewService, RunResult
 
 __all__ = [
     "AivonyError",
     "ConfigError",
+    "DefaultRunHistory",
     "DoctorCheck",
     "DoctorReport",
     "PaperFailure",
@@ -31,7 +36,10 @@ __all__ = [
     "PlanPaper",
     "PlanReport",
     "PreflightError",
+    "ReleaseHeldService",
+    "ReleaseResult",
     "ReviewService",
+    "RunHistoryEntry",
     "RunResult",
     "ValidationFailure",
     "config_hash",

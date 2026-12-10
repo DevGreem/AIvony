@@ -2,12 +2,14 @@
 
 The reviewer proposes verdicts, evidence confidence, and a recommendation. This
 pass applies the versioned Review Policy to the structured record: it downgrades
-``Verified`` verdicts without a matrix row, recomputes evidence confidence from
-the cited tiers, and, when a main claim changes, recomputes the recommendation
-and replaces an overtaken summary. It never calls a model, adds evidence, changes
-a claim type, or fabricates a check. Every change is recorded under
-``metadata["synthesis"]`` so the transformation is auditable, and a second pass
-over the result makes no further changes.
+``Verified`` verdicts without a matrix row, infers the conservative descriptive
+basis when the reviewer omitted it, recomputes evidence confidence from the
+cited tiers, and, when a main claim changes, recomputes the recommendation and
+replaces an overtaken summary. It never calls a model, adds evidence, changes a
+claim type, or fabricates a check. Every change is recorded under
+``metadata["synthesis"]`` (and an inferred basis under
+``metadata["basis_fallback"]``) so the transformation is auditable, and a second
+pass over the result makes no further changes.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from aivony.types import (
     GapType,
     PageQuality,
     PaperStatus,
+    Question,
     Recommendation,
     RecommendationDecision,
     ReportingGap,
@@ -75,6 +78,11 @@ _GENERAL_RATIONALE: Final[str] = (
     "policy; the recommendation follows the policy."
 )
 _CONFIDENCE_REASON: Final[str] = "confidence_recomputed"
+_POLICY_FALLBACK_SOURCE: Final[str] = "policy_fallback"
+_POLICY_FALLBACK_RATIONALE: Final[str] = (
+    "The reviewer response omitted a recommendation; the review policy computed this "
+    "decision from the recorded verdicts and gaps."
+)
 
 _GAP_TEXT_BY_REASON: Final[dict[VerdictReason, str]] = {
     VerdictReason.NO_EVIDENCE: (
@@ -145,11 +153,16 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
     """Apply the Review Policy to a reviewed record without calling a model.
 
     Matrix-invalid ``Verified`` verdicts become ``Cannot be assessed`` with a
-    policy reason code, evidence confidence is mapped from the cited tiers, and
-    a main-claim change recomputes the recommendation and summary. Resolvable
+    policy reason code, except that a descriptive claim whose omitted basis has
+    a single safe value records ``internal_consistency`` instead. Evidence
+    confidence is mapped from the cited tiers, and a main-claim change
+    recomputes the recommendation and summary. Resolvable
     evidence references are kept so the downgrade stays auditable, and each
-    downgraded claim gets a reporting gap. The input record is frozen: a record
-    without changes is returned as is, and the transform is idempotent.
+    downgraded claim gets a reporting gap. A recommendation the reviewer omitted
+    (``metadata["recommendation_source"] == "policy_fallback"``) is always
+    recomputed from the final record so it stays consistent with the verdicts
+    and gaps the linter evaluates. The input record is frozen: a record without
+    changes is returned as is, and the transform is idempotent.
 
     Args:
         record: the dossier produced by the reviewer.
@@ -162,17 +175,27 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
     active = _active_policy(policy)
     if record.status is not PaperStatus.OK:
         return record
+    policy_fallback = record.metadata.get("recommendation_source") == _POLICY_FALLBACK_SOURCE
 
     claims = {claim.id: claim for claim in record.main_claims}
     main_ids = {claim.id for claim in record.main_claims if claim.is_main}
     gaps: list[ReportingGap] = list(record.reporting_gaps)
     new_gaps: list[ReportingGap] = []
     changes: list[_Change] = []
+    basis_fallbacks: list[dict[str, str]] = []
     entries: list[ClaimVerdict] = []
 
     for entry in record.evidence_check:
         prior = entry.verdict
-        verdict, downgraded = _synthesized_verdict(prior, entry.claim_id, claims, active)
+        verdict, downgraded, inferred = _synthesized_verdict(prior, entry.claim_id, claims, active)
+        if inferred is not None:
+            basis_fallbacks.append(
+                {
+                    "claim_id": entry.claim_id,
+                    "prior_basis": prior.basis_code.value,
+                    "new_basis": inferred.value,
+                }
+            )
         confidence = _expected_confidence(verdict.evidence_refs, active)
         if confidence is not verdict.evidence_confidence:
             verdict = verdict.model_copy(
@@ -185,6 +208,10 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             )
         entries.append(ClaimVerdict(claim_id=entry.claim_id, verdict=verdict))
         if verdict == prior:
+            continue
+        if inferred is not None and _basis_only_change(prior, verdict):
+            # The inferred basis is audited under ``basis_fallback``; it does not
+            # alter the verdict, its confidence, or the summary.
             continue
         changes.append(
             _Change(
@@ -212,7 +239,9 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             gaps.append(gap)
             new_gaps.append(gap)
 
-    if not changes:
+    new_questions = _questions_from_gaps(gaps, record.questions)
+    questions = [*record.questions, *(question for _, question in new_questions)]
+    if not changes and not new_questions and not policy_fallback and not basis_fallbacks:
         return record
 
     changed_ids = {change.claim_id for change in changes}
@@ -221,7 +250,12 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
 
     recommendation = record.recommendation
     recommendation_recomputed = False
-    if recommendation is not None and (main_changed or new_gaps):
+    if policy_fallback:
+        recomputed = _fallback_recommendation(record, entries, gaps, active)
+        if recomputed is not None:
+            recommendation = recomputed
+            recommendation_recomputed = True
+    elif recommendation is not None and (main_changed or new_gaps):
         recomputed = _recompute_recommendation(
             record,
             entries,
@@ -244,6 +278,11 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
         summary = record.summary
 
     metadata: dict[str, Any] = dict(record.metadata)
+    if basis_fallbacks:
+        metadata["basis_fallback"] = {
+            "claim_ids": [item["claim_id"] for item in basis_fallbacks],
+            "changes": basis_fallbacks,
+        }
     metadata["synthesis"] = {
         "policy_version": active.POLICY_VERSION,
         "changed_claims": [
@@ -259,6 +298,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
         ],
         "summary_regenerated": main_changed,
         "recommendation_recomputed": recommendation_recomputed,
+        "questions_added": [gap_id for gap_id, _ in new_questions],
     }
 
     return record.model_copy(
@@ -266,6 +306,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             "summary": summary,
             "evidence_check": entries,
             "reporting_gaps": gaps,
+            "questions": questions,
             "recommendation": recommendation,
             "metadata": metadata,
         }
@@ -282,17 +323,18 @@ def _synthesized_verdict(
     claim_id: str,
     claims: dict[str, Claim],
     policy: SynthesisPolicy,
-) -> tuple[VerdictRecord, bool]:
-    """Downgrade a ``Verified`` verdict that the policy matrix does not allow.
+) -> tuple[VerdictRecord, bool, BasisCode | None]:
+    """Apply the matrix to a ``Verified`` verdict, inferring an omitted basis.
 
-    Returns the (possibly rewritten) verdict and whether it was downgraded.
-    A ``Contradicted`` verdict is left for the review and linter rules, and a
-    ``Cannot be assessed`` verdict is already at the policy floor.
+    Returns the (possibly rewritten) verdict, whether it was downgraded, and the
+    inferred basis when the reviewer omitted one. A ``Contradicted`` verdict is
+    left for the review and linter rules, and a ``Cannot be assessed`` verdict is
+    already at the policy floor.
     """
     if verdict.value is not VerdictValue.VERIFIED:
-        return verdict, False
+        return verdict, False, None
     if not verdict.evidence_refs:
-        return _downgraded(verdict, VerdictReason.NO_EVIDENCE, keep_refs=False), True
+        return _downgraded(verdict, VerdictReason.NO_EVIDENCE, keep_refs=False), True, None
     if all(
         reference.source_kind is SourceKind.VISION_TRANSCRIPTION
         for reference in verdict.evidence_refs
@@ -304,14 +346,18 @@ def _synthesized_verdict(
                 keep_refs=True,
             ),
             True,
+            None,
         )
     claim = claims.get(claim_id)
     if claim is None or claim.claim_type is None:
         # Without a final claim type the linter has no matrix row to compare.
-        return verdict, False
+        return verdict, False, None
+    inferred = _inferred_basis(claim, verdict, policy)
+    if inferred is not None:
+        return verdict.model_copy(update={"basis_code": inferred}), False, inferred
     tier = _strongest_tier(verdict.evidence_refs)
     if tier is None or policy.verified_allowed(claim.claim_type, tier, verdict.basis_code):
-        return verdict, False
+        return verdict, False, None
     return (
         _downgraded(
             verdict,
@@ -319,7 +365,55 @@ def _synthesized_verdict(
             keep_refs=True,
         ),
         True,
+        None,
     )
+
+
+def _inferred_basis(
+    claim: Claim,
+    verdict: VerdictRecord,
+    policy: SynthesisPolicy,
+) -> BasisCode | None:
+    """Return a conservative matrix-valid basis for a ``Verified`` claim.
+
+    Only a descriptive claim supported by the paper's own table or by a
+    transcription has a single safe basis (``internal_consistency``). Other claim
+    types keep the historical downgrade path because the matrix allows several
+    bases and inferring one would be a guess.
+    """
+    if verdict.basis_code is not BasisCode.NONE:
+        return None
+    if claim.claim_type is not ClaimType.DESCRIPTIVE:
+        return None
+    tier = _strongest_non_vision_tier(verdict.evidence_refs)
+    if tier is None or tier not in {EvidenceTier.PAPER_TABLE, EvidenceTier.TRANSCRIPTION}:
+        return None
+    if not any(
+        reference.matches_claim is True
+        and reference.tier is tier
+        and reference.source_kind is not SourceKind.VISION_TRANSCRIPTION
+        for reference in verdict.evidence_refs
+    ):
+        return None
+    if not policy.verified_allowed(claim.claim_type, tier, BasisCode.INTERNAL_CONSISTENCY):
+        return None
+    return BasisCode.INTERNAL_CONSISTENCY
+
+
+def _strongest_non_vision_tier(references: list[EvidenceRef]) -> EvidenceTier | None:
+    """Return the strongest tier among the non-vision references."""
+    return _strongest_tier(
+        [
+            reference
+            for reference in references
+            if reference.source_kind is not SourceKind.VISION_TRANSCRIPTION
+        ]
+    )
+
+
+def _basis_only_change(prior: VerdictRecord, current: VerdictRecord) -> bool:
+    """Whether ``current`` differs from ``prior`` only in its basis code."""
+    return prior.model_copy(update={"basis_code": current.basis_code}) == current
 
 
 def _downgraded(
@@ -395,6 +489,67 @@ def _next_gap_id(gaps: list[ReportingGap]) -> str:
     while f"GS{index}" in used:
         index += 1
     return f"GS{index}"
+
+
+def _questions_from_gaps(
+    gaps: list[ReportingGap],
+    existing: list[Question],
+) -> list[tuple[str, Question]]:
+    """Derive one author question per missing-information gap.
+
+    A question already referencing the gap id is reused. The returned pairs
+    carry the gap id for the synthesis audit. Only missing-information gaps
+    produce questions; documented problems are not questions.
+    """
+    referenced = {ref for question in existing for ref in question.basis_refs}
+    added: list[tuple[str, Question]] = []
+    for gap in gaps:
+        if gap.gap_type is not GapType.MISSING_INFORMATION:
+            continue
+        if gap.id in referenced:
+            continue
+        question = Question(
+            text=(
+                "Can the authors provide the evidence described in reporting gap "
+                f"{gap.id}? {gap.text}"
+            ),
+            basis_refs=list(dict.fromkeys([gap.id, *gap.basis_refs])),
+            inference=False,
+        )
+        added.append((gap.id, question))
+    return added
+
+
+def _fallback_recommendation(
+    record: DossierRecord,
+    entries: list[ClaimVerdict],
+    gaps: list[ReportingGap],
+    policy: SynthesisPolicy,
+) -> Recommendation | None:
+    """Recompute a policy-derived recommendation from the final record.
+
+    ``apply_checks`` runs before synthesis, so the final verdicts already carry
+    every check outcome that can change a decision. Passing the raw checks again
+    would double-count them and could disagree with the linter, which evaluates
+    the same final verdicts and gaps.
+    """
+    verdicts = {entry.claim_id: entry.verdict for entry in entries}
+    decision = policy.recommendation_for(record.main_claims, verdicts, [], gaps)
+    if decision is None:
+        return None
+    basis_refs = [claim.id for claim in record.main_claims if claim.is_main]
+    if not basis_refs:
+        basis_refs = [claim.id for claim in record.main_claims]
+    return Recommendation(
+        decision=decision,
+        confidence=policy.recommendation_confidence(
+            record.main_claims,
+            verdicts,
+            record.parse_quality,
+        ),
+        rationale=_POLICY_FALLBACK_RATIONALE,
+        basis_refs=basis_refs,
+    )
 
 
 def _recompute_recommendation(

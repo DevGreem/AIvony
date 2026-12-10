@@ -59,6 +59,7 @@ from aivony.types import (
     VerdictValue,
     VisionNeed,
 )
+from aivony.validate import lint
 
 ABSTRACT = (
     "The mean primary score was 12.4 in the intervention group.\n"
@@ -246,7 +247,7 @@ def _parsed() -> ParsedDocument:
         tables=[table],
         figures=[figure],
         spans=spans,
-        parse_quality=[PageQuality(page=1, chars=len(ABSTRACT))],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=len(ABSTRACT))],
         data_documents=[sheet],
         text_docs=[],
     )
@@ -269,6 +270,37 @@ def _manifest(
         vision_enabled=vision_enabled,
         started_at="2026-01-01T00:00:00+00:00",
     )
+
+
+class _Resolver:
+    """Minimal resolver so a reviewed record can be linted offline."""
+
+    def __init__(self, spans: list[Span]) -> None:
+        self._spans: dict[str, Span] = {span.span_id: span for span in spans}
+
+    def get_span(self, span_id: str) -> Span | None:
+        return self._spans.get(span_id)
+
+    def get_derived_value(self, derived_id: str) -> DerivedValue | None:
+        del derived_id
+        return None
+
+    def is_quarantined(
+        self,
+        span_id: str | None = None,
+        file: str | None = None,
+        page: int | None = None,
+    ) -> bool:
+        del span_id, file, page
+        return False
+
+    def get_policy_version(self, run_id: str) -> str | None:
+        del run_id
+        return policy.POLICY_VERSION
+
+    def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
+        del run_id, paper_id
+        return [PageQuality(file="paper.pdf", page=1, chars=len(ABSTRACT))]
 
 
 def _candidates() -> list[ReviewCandidate]:
@@ -348,7 +380,7 @@ def _response() -> ReviewResponse:
                 basis_refs=["C2"],
             )
         ],
-        questions=[Question(text="Which test compared the two groups?")],
+        questions=[Question(text="Which test compared the two groups?", basis_refs=["C2"])],
         recommendation=Recommendation(
             decision=RecommendationDecision.MAJOR_REVISION,
             confidence=Confidence.LOW,
@@ -436,6 +468,7 @@ def test_review_paper_builds_an_evidence_traced_dossier() -> None:
     assert conflicting.evidence_refs[0].tier is EvidenceTier.AUTHOR_DATA
 
     assert dossier.recommendation == _response().recommendation
+    assert "recommendation_source" not in dossier.metadata
     assert len(llm.requests) == 1
     assert llm.requests[0].response_schema is not None
 
@@ -621,20 +654,50 @@ def test_review_paper_emits_derived_values_and_candidates() -> None:
     )
 
 
-def test_review_paper_requires_a_recommendation() -> None:
+def test_review_paper_derives_a_missing_recommendation_from_policy() -> None:
+    response = _response().model_copy(update={"recommendation": None})
+
+    dossier = review_paper(
+        _parsed(),
+        _spans(),
+        _claims(),
+        FakeReviewLLM(response),
+        policy,
+        _manifest(),
+    )
+
+    assert dossier.status is PaperStatus.OK
+    assert dossier.metadata["recommendation_source"] == "policy_fallback"
+    recommendation = dossier.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.LOW
+    assert recommendation.basis_refs == ["C1", "C2", "C3"]
+    assert "omitted a recommendation" in recommendation.rationale
+    assert not any(character.isdigit() for character in recommendation.rationale)
+    report = lint(dossier, _Resolver(_spans()), "run-1")
+    assert report.ok
+    assert report.findings == []
+
+
+def test_review_paper_without_main_claims_still_fails_without_a_recommendation() -> None:
+    claims = [
+        claim.model_copy(update={"is_main": False, "is_central": False}) for claim in _claims()
+    ]
     response = _response().model_copy(update={"recommendation": None})
 
     with pytest.raises(ReviewError) as error:
         review_paper(
             _parsed(),
             _spans(),
-            _claims(),
+            claims,
             FakeReviewLLM(response),
             policy,
             _manifest(),
         )
 
     assert error.value.failure_class == "missing_recommendation"
+    assert "no main claim" in error.value.message
 
 
 def test_failure_dossier_is_an_empty_failed_record() -> None:
@@ -642,7 +705,7 @@ def test_failure_dossier_is_an_empty_failed_record() -> None:
         "mini_paper",
         "no_main_claims",
         policy.POLICY_VERSION,
-        parse_quality=[PageQuality(page=1, chars=10)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=10)],
         excluded_files=[
             ExcludedFile(
                 path="supplements/correction.pdf",
@@ -675,6 +738,16 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
         text="Extra",
         text_hash=_hash("Extra"),
     )
+    windows_absolute = Span(
+        span_id="S6",
+        file="C:\\Users\\private\\paper.pdf",
+        kind=LocatorKind.PAGE_SPAN,
+        page=10,
+        char_start=0,
+        char_end=5,
+        text="Extra",
+        text_hash=_hash("Extra"),
+    )
     quarantined = Span(
         span_id="S98",
         file="supplements/correction.pdf",
@@ -690,7 +763,7 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
 
     request = build_review_request(
         "mini_paper",
-        [*spans, absolute, quarantined],
+        [*spans, absolute, windows_absolute, quarantined],
         parsed.tables,
         parsed.figures,
         parsed.data_documents,
@@ -710,6 +783,8 @@ def test_review_prompt_is_bounded_to_visible_data() -> None:
     assert "not executed" in content
     assert "/srv/" not in content
     assert "private/paper.pdf" not in content
+    assert "C:\\Users" not in content
+    assert "private\\paper.pdf" not in content
     assert "CORRECTION-CANARY-BODY" not in content
     assert request.paper_id == "mini_paper"
     assert request.response_schema == review_response_schema()

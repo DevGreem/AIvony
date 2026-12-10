@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 from typing import Any, cast
 
+from aivony.inspect import NO_TEMPLATE_ID, apply_checks
 from aivony.policy import POLICY_VERSION
 from aivony.review import synthesize
 from aivony.types import (
     BasisCode,
+    CheckResult,
     CheckStatus,
     Claim,
     ClaimType,
@@ -23,6 +25,7 @@ from aivony.types import (
     GapType,
     LocatorKind,
     PageQuality,
+    Question,
     Recommendation,
     RecommendationDecision,
     ReportingGap,
@@ -66,7 +69,7 @@ class _Resolver:
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         del run_id, paper_id
-        return [PageQuality(page=1, chars=1200)]
+        return [PageQuality(file="paper.pdf", page=1, chars=1200)]
 
 
 def _hash(text: str) -> str:
@@ -181,7 +184,7 @@ def _record(
         reporting_gaps=list(gaps or []),
         recommendation=recommendation
         or _recommendation(RecommendationDecision.ACCEPT, Confidence.HIGH),
-        parse_quality=[PageQuality(page=1, chars=1200)],
+        parse_quality=[PageQuality(file="paper.pdf", page=1, chars=1200)],
     )
 
 
@@ -191,6 +194,154 @@ def _report(record: DossierRecord, resolver: _Resolver) -> list[str]:
 
 def _verdict(record: DossierRecord, claim_id: str) -> VerdictRecord:
     return next(entry.verdict for entry in record.evidence_check if entry.claim_id == claim_id)
+
+
+def _no_template_check(claim_id: str) -> CheckResult:
+    """Build a supplementary check that found no matching template."""
+    return CheckResult(
+        check_id=f"K{claim_id}",
+        claim_id=claim_id,
+        template_id=NO_TEMPLATE_ID,
+        inputs={"reason": "no_matching_data"},
+        status=CheckStatus.NO_TEMPLATE,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+
+def test_descriptive_basis_fallback_is_recorded_without_a_gap() -> None:
+    span = _span("S18", "Table 2 reports the mean score by group.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.NONE,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.MEDIUM),
+    )
+
+    synthesized = synthesize(record)
+
+    verdict = _verdict(synthesized, "C1")
+    assert verdict.value is VerdictValue.VERIFIED
+    assert verdict.basis_code is BasisCode.INTERNAL_CONSISTENCY
+    assert verdict.evidence_confidence is Confidence.MEDIUM
+    assert synthesized.reporting_gaps == []
+    assert synthesized.summary == record.summary
+    assert synthesized.recommendation == record.recommendation
+    fallback = cast(dict[str, Any], synthesized.metadata["basis_fallback"])
+    assert fallback["claim_ids"] == ["C1"]
+    assert fallback["changes"] == [
+        {
+            "claim_id": "C1",
+            "prior_basis": "none",
+            "new_basis": "internal_consistency",
+        }
+    ]
+    assert _report(synthesized, _Resolver([span])) == []
+    assert synthesize(synthesized) is synthesized
+
+
+def test_descriptive_basis_is_not_inferred_from_author_data() -> None:
+    span = _span("S19", "The workbook reports the mean score by group.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    evidence = _evidence(span, EvidenceTier.AUTHOR_DATA, source_kind=SourceKind.FILE)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [evidence],
+                basis=BasisCode.NONE,
+                confidence=Confidence.HIGH,
+            )
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.HIGH),
+    )
+
+    synthesized = synthesize(record)
+
+    verdict = _verdict(synthesized, "C1")
+    assert verdict.value is VerdictValue.VERIFIED
+    assert verdict.basis_code is BasisCode.NONE
+    assert "basis_fallback" not in synthesized.metadata
+    assert synthesize(synthesized) is synthesized
+
+
+def test_paper_01_like_evidence_survives_supplementary_no_template_checks() -> None:
+    """Six descriptive table claims stay Verified; a predictive one stays unassessed.
+
+    Reproduces the paper-01 run: the reviewer marked descriptive claims Verified
+    from a paper table with an omitted basis, and the deterministic stage found
+    no template for five of them. The existing evidence must be kept, the basis
+    inferred, and only the predictive claim without a matrix row downgraded.
+    """
+    table = _span("S16", "Table 1 reports the outcome by study arm.")
+    prediction = _span("S17", "Biomarker X predicts the primary score in the cohort.")
+    descriptive = [_claim(f"C{index}", ClaimType.DESCRIPTIVE, table) for index in range(1, 7)]
+    predictive = _claim("C7", ClaimType.PREDICTIVE, prediction)
+    claims = [*descriptive, predictive]
+    verdicts = [
+        _verified(
+            [_evidence(table, EvidenceTier.PAPER_TABLE)],
+            basis=BasisCode.NONE,
+            confidence=Confidence.MEDIUM,
+        )
+        for _ in descriptive
+    ]
+    verdicts.append(
+        _verified(
+            [_evidence(prediction, EvidenceTier.PAPER_TABLE)],
+            basis=BasisCode.NONE,
+            confidence=Confidence.MEDIUM,
+        )
+    )
+    record = _record(claims, verdicts)
+    checks = [_no_template_check(f"C{index}") for index in range(2, 7)]
+    spans = {table.span_id: table, prediction.span_id: prediction}
+
+    checked = apply_checks(record, checks, spans)
+    synthesized = synthesize(checked)
+
+    for claim in descriptive:
+        verdict = _verdict(synthesized, claim.id)
+        assert verdict.value is VerdictValue.VERIFIED
+        assert verdict.basis_code is BasisCode.INTERNAL_CONSISTENCY
+    predictive_verdict = _verdict(synthesized, "C7")
+    assert predictive_verdict.value is VerdictValue.CANNOT_ASSESS
+    assert predictive_verdict.reason_code is VerdictReason.INFERENCE_STANDARD_NOT_MET
+
+    assert [check.status for check in synthesized.data_code_check.checks] == [
+        CheckStatus.NO_TEMPLATE
+    ] * 5
+    assert [check.claim_id for check in synthesized.data_code_check.checks] == [
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6",
+    ]
+    skipped = cast(dict[str, Any], synthesized.metadata["checks"])[
+        "not_applied_due_to_existing_evidence"
+    ]
+    assert skipped["claim_ids"] == ["C2", "C3", "C4", "C5", "C6"]
+    assert skipped["check_ids"] == [f"KC{index}" for index in range(2, 7)]
+
+    fallback = cast(dict[str, Any], synthesized.metadata["basis_fallback"])
+    assert fallback["claim_ids"] == ["C1", "C2", "C3", "C4", "C5", "C6"]
+    assert {item["new_basis"] for item in cast(list[dict[str, str]], fallback["changes"])} == {
+        "internal_consistency"
+    }
+
+    # The only reporting gap is the predictive claim; no no_evidence gap was
+    # created from the supplementary checks.
+    assert [gap.basis_refs for gap in synthesized.reporting_gaps] == [["C7", "S17"]]
+    assert all(gap.gap_type is not GapType.DOCUMENTED_PROBLEM for gap in synthesized.reporting_gaps)
+    assert _report(synthesized, _Resolver([table, prediction])) == []
 
 
 def test_predictive_paper_table_is_downgraded_with_evidence_and_gap() -> None:
@@ -418,6 +569,7 @@ def test_metadata_records_the_policy_changes() -> None:
         ],
         "summary_regenerated": True,
         "recommendation_recomputed": True,
+        "questions_added": ["GS1"],
     }
 
 
@@ -553,3 +705,163 @@ def test_synthesis_keeps_other_metadata() -> None:
     assert synthesized.metadata["prompt_version"] == "1"
     assert synthesized.metadata["vision_enabled"] is False
     assert "synthesis" in synthesized.metadata
+
+
+def test_missing_information_gap_adds_an_author_question() -> None:
+    span = _span("S14", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report held-out validation of the prediction.",
+        basis_refs=["C1", "S14"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.MINOR_REVISION,
+            Confidence.MEDIUM,
+            basis_refs=["G1"],
+        ),
+        gaps=[gap],
+    )
+
+    synthesized = synthesize(record)
+
+    assert len(synthesized.questions) == 1
+    question = synthesized.questions[0]
+    assert question.basis_refs == ["G1", "C1", "S14"]
+    assert question.inference is False
+    assert "reporting gap G1" in question.text
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["questions_added"] == ["G1"]
+    assert audit["changed_claims"] == []
+    assert _report(synthesized, _Resolver([span])) == []
+    assert synthesize(synthesized) is synthesized
+
+
+def test_existing_question_for_a_gap_is_not_duplicated() -> None:
+    span = _span("S15", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span, central=True)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report held-out validation of the prediction.",
+        basis_refs=["C1", "S15"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.MINOR_REVISION,
+            Confidence.MEDIUM,
+            basis_refs=["G1"],
+        ),
+        gaps=[gap],
+    ).model_copy(
+        update={
+            "questions": [
+                Question(
+                    text="Can the authors provide held-out validation?",
+                    basis_refs=["G1", "C1"],
+                    inference=False,
+                )
+            ]
+        }
+    )
+
+    assert synthesize(record) is record
+
+
+def test_policy_fallback_is_recomputed_even_without_other_changes() -> None:
+    span = _span("S16", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    gap = ReportingGap(
+        id="G1",
+        gap_type=GapType.MISSING_INFORMATION,
+        text="The paper does not report the statistical test.",
+        basis_refs=["C1"],
+        inference=False,
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.MEDIUM),
+        gaps=[gap],
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+
+    synthesized = synthesize(record)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MINOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.basis_refs == ["C1"]
+    assert recommendation.rationale == (
+        "The reviewer response omitted a recommendation; the review policy computed this "
+        "decision from the recorded verdicts and gaps."
+    )
+    assert synthesized.metadata["recommendation_source"] == "policy_fallback"
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_recomputed"] is True
+    assert _report(synthesized, _Resolver([span])) == []
+
+
+def test_policy_fallback_recomputes_after_a_non_ok_check() -> None:
+    span = _span("S17", "The reported mean score is close to the recorded value.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    record = _record(
+        [claim],
+        [
+            # No cited evidence: the non-ok check still downgrades this verdict.
+            _verified([], basis=BasisCode.INTERNAL_CONSISTENCY, confidence=Confidence.LOW)
+        ],
+        recommendation=_recommendation(RecommendationDecision.ACCEPT, Confidence.MEDIUM),
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+    check = CheckResult(
+        check_id="K1",
+        claim_id="C1",
+        template_id=NO_TEMPLATE_ID,
+        inputs={"reason": "no matching template"},
+        status=CheckStatus.NO_TEMPLATE,
+        basis_code=BasisCode.NONE,
+        tier=EvidenceTier.NONE,
+        source_kind=SourceKind.FILE,
+    )
+
+    checked = apply_checks(record, [check], {span.span_id: span})
+    synthesized = synthesize(checked)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.basis_refs == ["C1"]
+    assert synthesized.metadata["recommendation_source"] == "policy_fallback"
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_recomputed"] is True
+    assert _report(synthesized, _Resolver([span])) == []

@@ -1,4 +1,197 @@
 {
+  "21ac9c735fc6b241be6b88ea9b36488f3d1b49d4f49b3d78c45b71ff5305cb83": {
+    "summary": "The synthetic paper supports its descriptive claims with visible spans, but its causal, predictive, and comparative sentences do not meet the policy standard and cannot be assessed.",
+    "claim_types": [],
+    "evidence_candidates": [
+      {
+        "claim_id": "C1",
+        "span_id": "S4",
+        "rank": 1,
+        "selected": true,
+        "reject_reason": null
+      },
+      {
+        "claim_id": "C1",
+        "span_id": "S15",
+        "rank": 2,
+        "selected": false,
+        "reject_reason": "The figure caption does not report the abstract mean."
+      },
+      {
+        "claim_id": "C2",
+        "span_id": "S4",
+        "rank": 1,
+        "selected": true,
+        "reject_reason": null
+      },
+      {
+        "claim_id": "C2",
+        "span_id": "S15",
+        "rank": 2,
+        "selected": false,
+        "reject_reason": "The figure caption does not test a causal effect."
+      },
+      {
+        "claim_id": "C3",
+        "span_id": "S4",
+        "rank": 1,
+        "selected": true,
+        "reject_reason": null
+      },
+      {
+        "claim_id": "C3",
+        "span_id": "S15",
+        "rank": 2,
+        "selected": false,
+        "reject_reason": "The figure caption does not validate a predictive model."
+      },
+      {
+        "claim_id": "C4",
+        "span_id": "S4",
+        "rank": 1,
+        "selected": true,
+        "reject_reason": null
+      },
+      {
+        "claim_id": "C4",
+        "span_id": "S15",
+        "rank": 2,
+        "selected": false,
+        "reject_reason": "The figure caption does not compare the group means."
+      },
+      {
+        "claim_id": "C5",
+        "span_id": "S4",
+        "rank": 1,
+        "selected": true,
+        "reject_reason": null
+      },
+      {
+        "claim_id": "C5",
+        "span_id": "S15",
+        "rank": 2,
+        "selected": false,
+        "reject_reason": "The figure caption does not report the study size."
+      }
+    ],
+    "verdicts": [
+      {
+        "claim_id": "C1",
+        "value": "Verified",
+        "reason_code": "evidence_supports",
+        "basis_code": "internal_consistency",
+        "basis_refs": [],
+        "evidence_confidence": "medium",
+        "evidence_confidence_rationale": "The abstract section states this result directly.",
+        "evidence_span_ids": [
+          "S4"
+        ],
+        "conflict_span_ids": []
+      },
+      {
+        "claim_id": "C2",
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract reports an association but no randomized comparison.",
+        "evidence_span_ids": [],
+        "conflict_span_ids": []
+      },
+      {
+        "claim_id": "C3",
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract claims prediction without an out-of-sample evaluation.",
+        "evidence_span_ids": [],
+        "conflict_span_ids": []
+      },
+      {
+        "claim_id": "C4",
+        "value": "Cannot be assessed",
+        "reason_code": "inference_standard_not_met",
+        "basis_code": "none",
+        "basis_refs": [],
+        "evidence_confidence": "low",
+        "evidence_confidence_rationale": "The abstract reports a group difference but no statistical comparison.",
+        "evidence_span_ids": [],
+        "conflict_span_ids": []
+      },
+      {
+        "claim_id": "C5",
+        "value": "Verified",
+        "reason_code": "evidence_supports",
+        "basis_code": "internal_consistency",
+        "basis_refs": [],
+        "evidence_confidence": "medium",
+        "evidence_confidence_rationale": "The abstract states the study size directly.",
+        "evidence_span_ids": [
+          "S4"
+        ],
+        "conflict_span_ids": []
+      }
+    ],
+    "data_code_plan": {
+      "files": [
+        "data/measurements.csv"
+      ],
+      "tiers": [
+        "author_data"
+      ],
+      "checks": [],
+      "execution_status": "not_run",
+      "isolation_tier": "none",
+      "outcomes": [
+        "review only"
+      ]
+    },
+    "vision_needs": [
+      {
+        "claim_id": "C2",
+        "figure_locator": {
+          "kind": "figure_caption",
+          "file": "paper.pdf",
+          "page": 2,
+          "figure_id": "F1",
+          "char_start": 355,
+          "char_end": 408,
+          "bbox": null,
+          "text_hash": null
+        },
+        "reason": "the causal comparison may be visible in the figure body"
+      },
+      {
+        "claim_id": "C4",
+        "figure_locator": {
+          "kind": "figure_caption",
+          "file": "paper.pdf",
+          "page": 2,
+          "figure_id": "F1",
+          "char_start": 355,
+          "char_end": 408,
+          "bbox": null,
+          "text_hash": null
+        },
+        "reason": "the group means may be visible in the figure body"
+      }
+    ],
+    "derived_values": [],
+    "reporting_gaps": [],
+    "questions": [],
+    "recommendation": {
+      "decision": "Major revision",
+      "confidence": "medium",
+      "rationale": "The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.",
+      "basis_refs": [
+        "C1",
+        "C4"
+      ]
+    }
+  },
   "4ff9918cb346f6e933440ff896734053f48017918ab0d08c326afe2f9c3edcaf": {
     "claims": [
       {

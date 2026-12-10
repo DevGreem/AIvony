@@ -2,7 +2,8 @@
 
 Every reader returns data descriptions instead of raising: an unreadable file
 becomes a record with ``error`` set, and an unknown file type becomes an
-``Unsupported`` reason. Previews are bounded by the default ``Caps``.
+``Unsupported`` reason. Previews are bounded by the configured ``Caps``;
+omitting the limits keeps the default five rows and 2000 characters.
 
 Readers report ``path.name`` as the file; :func:`aivony.parse.document.parse_folder`
 rewrites it to the paper-relative record path.
@@ -25,10 +26,6 @@ import xlrd  # pyright: ignore[reportMissingTypeStubs]
 
 from aivony.types import Caps
 
-_CAPS: Final[Caps] = Caps()
-PREVIEW_ROWS: Final[int] = _CAPS.preview_rows
-PREVIEW_CHARS: Final[int] = _CAPS.preview_chars
-
 _INTEGER_RE = re.compile(r"^[+-]?\d+$")
 _MISSING_VALUES: Final[frozenset[str]] = frozenset(
     {"", "na", "n/a", "nan", "null", "none", "missing"}
@@ -36,6 +33,26 @@ _MISSING_VALUES: Final[frozenset[str]] = frozenset(
 _BOOLEAN_VALUES: Final[frozenset[str]] = frozenset({"true", "false", "yes", "no"})
 _RDA_SUFFIXES: Final[frozenset[str]] = frozenset({".rda", ".rdata"})
 _TEXT_DOC_NAMES: Final[frozenset[str]] = frozenset({"DESCRIPTION", "LICENSE"})
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewLimits:
+    """Row and character bounds applied to a spreadsheet preview."""
+
+    rows: int
+    chars: int
+
+    @classmethod
+    def from_caps(cls, caps: Caps | None = None) -> PreviewLimits:
+        """Build preview bounds from the run caps, defaulting to ``Caps()``."""
+        effective = caps or Caps()
+        return cls(
+            rows=max(0, effective.preview_rows),
+            chars=max(0, effective.preview_chars),
+        )
+
+
+_DEFAULT_PREVIEW_LIMITS: Final[PreviewLimits] = PreviewLimits.from_caps()
 
 
 @dataclass(frozen=True)
@@ -177,7 +194,7 @@ class _ColumnProfile:
         return "string"
 
 
-def read_csv(path: Path) -> list[SheetData]:
+def read_csv(path: Path, *, limits: PreviewLimits | None = None) -> list[SheetData]:
     """Read a CSV as one implicit sheet."""
     text, error = _read_text(path)
     if error is not None:
@@ -187,12 +204,12 @@ def read_csv(path: Path) -> list[SheetData]:
         header = next(reader, None)
         if header is None:
             return [_empty_sheet(path.name, path.stem)]
-        return [_profile_sheet(path.name, path.stem, header, reader)]
+        return [_profile_sheet(path.name, path.stem, header, reader, _effective(limits))]
     except csv.Error as parse_error:
         return [_sheet_error(path.name, path.stem, f"csv_error:{type(parse_error).__name__}")]
 
 
-def read_xlsx(path: Path) -> list[SheetData]:
+def read_xlsx(path: Path, *, limits: PreviewLimits | None = None) -> list[SheetData]:
     """Read every sheet of an XLSX workbook without holding the whole file."""
     try:
         workbook = _OPENPYXL.load_workbook(str(path), read_only=True, data_only=True)
@@ -201,13 +218,13 @@ def read_xlsx(path: Path) -> list[SheetData]:
     sheets: list[SheetData] = []
     try:
         for worksheet in workbook.worksheets:
-            sheets.extend(_read_worksheet(path, worksheet))
+            sheets.extend(_read_worksheet(path, worksheet, _effective(limits)))
     finally:
         workbook.close()
     return sheets or [_sheet_error(path.name, path.stem, "xlsx_no_sheets")]
 
 
-def read_xls(path: Path) -> list[SheetData]:
+def read_xls(path: Path, *, limits: PreviewLimits | None = None) -> list[SheetData]:
     """Read every sheet of a legacy XLS workbook."""
     try:
         workbook = _XLRD.open_workbook(str(path))
@@ -216,13 +233,13 @@ def read_xls(path: Path) -> list[SheetData]:
     sheets: list[SheetData] = []
     try:
         for worksheet in workbook.sheets():
-            sheets.extend(_read_xls_sheet(path, worksheet))
+            sheets.extend(_read_xls_sheet(path, worksheet, _effective(limits)))
     except Exception as error:  # noqa: BLE001 - defensive parser boundary
         return [_sheet_error(path.name, path.stem, f"xls_read_failed:{type(error).__name__}")]
     return sheets or [_sheet_error(path.name, path.stem, "xls_no_sheets")]
 
 
-def read_rda(path: Path) -> list[SheetData]:
+def read_rda(path: Path, *, limits: PreviewLimits | None = None) -> list[SheetData]:
     """Describe the objects stored in an R data file."""
     try:
         tree = rdata.parser.parse_file(path)
@@ -243,7 +260,7 @@ def read_rda(path: Path) -> list[SheetData]:
     sheets: list[SheetData] = []
     for name, value in objects.items():
         try:
-            sheets.append(_rda_sheet(path.name, name, value))
+            sheets.append(_rda_sheet(path.name, name, value, _effective(limits)))
         except Exception as error:  # noqa: BLE001 - defensive parser boundary
             sheets.append(
                 _sheet_error(path.name, name, f"rda_object_failed:{type(error).__name__}")
@@ -259,38 +276,50 @@ def read_text_doc(path: Path) -> TextDoc:
     return TextDoc(file=path.name, text=text)
 
 
-def read_any(path: Path) -> list[SheetData] | TextDoc | Unsupported:
+def read_any(
+    path: Path,
+    *,
+    limits: PreviewLimits | None = None,
+) -> list[SheetData] | TextDoc | Unsupported:
     """Dispatch a file by type, returning ``Unsupported`` instead of raising."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return read_csv(path)
+        return read_csv(path, limits=limits)
     if suffix == ".xlsx":
-        return read_xlsx(path)
+        return read_xlsx(path, limits=limits)
     if suffix == ".xls":
-        return read_xls(path)
+        return read_xls(path, limits=limits)
     if suffix in _RDA_SUFFIXES:
-        return read_rda(path)
+        return read_rda(path, limits=limits)
     if suffix == ".rd" or path.name.upper() in _TEXT_DOC_NAMES:
         return read_text_doc(path)
     label = path.suffix or path.name
     return Unsupported(reason=f"unsupported file type: {label}")
 
 
-def _read_worksheet(path: Path, worksheet: _WorksheetLike) -> list[SheetData]:
+def _read_worksheet(
+    path: Path,
+    worksheet: _WorksheetLike,
+    limits: PreviewLimits,
+) -> list[SheetData]:
     """Read one openpyxl worksheet into a bounded sheet description."""
     try:
         rows = worksheet.iter_rows(values_only=True)
         header = next(iter(rows), None)
         if header is None:
             return [_empty_sheet(path.name, worksheet.title)]
-        return [_profile_sheet(path.name, worksheet.title, header, rows)]
+        return [_profile_sheet(path.name, worksheet.title, header, rows, limits)]
     except Exception as error:  # noqa: BLE001 - defensive parser boundary
         return [
             _sheet_error(path.name, worksheet.title, f"xlsx_sheet_failed:{type(error).__name__}")
         ]
 
 
-def _read_xls_sheet(path: Path, worksheet: _XlrdSheetLike) -> list[SheetData]:
+def _read_xls_sheet(
+    path: Path,
+    worksheet: _XlrdSheetLike,
+    limits: PreviewLimits,
+) -> list[SheetData]:
     """Read one xlrd worksheet into a bounded sheet description."""
     try:
         if worksheet.nrows == 0:
@@ -299,24 +328,29 @@ def _read_xls_sheet(path: Path, worksheet: _XlrdSheetLike) -> list[SheetData]:
         rows: Iterator[Sequence[object]] = (
             worksheet.row_values(index) for index in range(1, worksheet.nrows)
         )
-        return [_profile_sheet(path.name, worksheet.name, header, rows)]
+        return [_profile_sheet(path.name, worksheet.name, header, rows, limits)]
     except Exception as error:  # noqa: BLE001 - defensive parser boundary
         return [_sheet_error(path.name, worksheet.name, f"xls_sheet_failed:{type(error).__name__}")]
 
 
-def _rda_sheet(file: str, sheet: str, value: object) -> SheetData:
+def _rda_sheet(
+    file: str,
+    sheet: str,
+    value: object,
+    limits: PreviewLimits,
+) -> SheetData:
     """Describe one converted R object as a bounded sheet."""
     frame = _frame_columns(value)
     if frame is None:
         digest = _truncate(_cell_text(value), 500)
-        return _profile_sheet(file, sheet, ["value"], [(digest,)])
+        return _profile_sheet(file, sheet, ["value"], [(digest,)], limits)
     headers, columns = frame
     row_count = max((len(column) for column in columns), default=0)
     rows: Iterator[Sequence[object]] = (
         [column[index] if index < len(column) else None for column in columns]
         for index in range(row_count)
     )
-    return _profile_sheet(file, sheet, headers, rows)
+    return _profile_sheet(file, sheet, headers, rows, limits)
 
 
 def _frame_columns(value: object) -> tuple[list[str], list[list[object]]] | None:
@@ -345,6 +379,7 @@ def _profile_sheet(
     sheet: str,
     header: Sequence[object],
     rows: Iterable[Sequence[object]],
+    limits: PreviewLimits,
 ) -> SheetData:
     """Scan all rows for counts, types, and missingness while bounding the preview."""
     headers = _unique_headers([_cell_text(value) for value in header])
@@ -362,10 +397,10 @@ def _profile_sheet(
         row_count += 1
         for index, profile in enumerate(profiles):
             profile.update(cells[index])
-        if preview_closed or len(preview) >= PREVIEW_ROWS:
+        if preview_closed or len(preview) >= limits.rows:
             continue
         line_chars = sum(len(cell) for cell in cells) + max(len(cells) - 1, 0)
-        if preview_chars + line_chars > PREVIEW_CHARS:
+        if preview_chars + line_chars > limits.chars:
             preview_closed = True
             continue
         preview.append(cells)
@@ -434,6 +469,11 @@ def _sheet_error(file: str, sheet: str, error: str) -> SheetData:
     )
 
 
+def _effective(limits: PreviewLimits | None) -> PreviewLimits:
+    """Return the configured preview bounds or the default ones."""
+    return limits if limits is not None else _DEFAULT_PREVIEW_LIMITS
+
+
 def _read_text(path: Path) -> tuple[str, str | None]:
     """Read a text file or return an error label."""
     try:
@@ -442,9 +482,10 @@ def _read_text(path: Path) -> tuple[str, str | None]:
         return "", f"read_failed:{type(error).__name__}"
     for encoding in ("utf-8-sig", "cp1252"):
         try:
-            return data.decode(encoding), None
+            text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
+        return text.replace("\r\n", "\n").replace("\r", "\n"), None
     return "", "unsupported_encoding"
 
 

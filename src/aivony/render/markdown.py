@@ -9,8 +9,16 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from aivony.types import Claim, DossierRecord, EvidenceRef, locator_human
+from aivony.types import (
+    CheckStatus,
+    Claim,
+    DossierRecord,
+    EvidenceRef,
+    IsolationTier,
+    locator_human,
+)
 
+from .confidence import confidence_label
 from .escaping import escape_cell, escape_inline
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
@@ -40,6 +48,7 @@ def render_dossier(record: DossierRecord, resolver: PlaceholderResolver) -> str:
     lines.extend(_main_claims_section(record, resolver))
     lines.extend(_evidence_section(record, resolver))
     lines.extend(_data_code_section(record))
+    lines.extend(_resources_section(record))
     lines.extend(_gaps_section(record, resolver))
     lines.extend(_questions_section(record, resolver))
     lines.extend(_recommendation_section(record, resolver))
@@ -76,7 +85,7 @@ def _main_claims_section(record: DossierRecord, resolver: PlaceholderResolver) -
                 verdict.value.value,
                 verdict.reason_code.value,
                 verdict.basis_code.value,
-                verdict.evidence_confidence.value,
+                confidence_label(verdict.evidence_confidence),
             )
         cells = [
             claim.id,
@@ -110,7 +119,7 @@ def _evidence_section(record: DossierRecord, resolver: PlaceholderResolver) -> l
                 f"- **Basis:** {escape_inline(entry.verdict.basis_code.value)}",
                 (
                     "- **Evidence confidence:** "
-                    f"{escape_inline(entry.verdict.evidence_confidence.value)} — "
+                    f"{escape_inline(confidence_label(entry.verdict.evidence_confidence))} — "
                     f"{_inline(entry.verdict.evidence_confidence_rationale, record, resolver)}"
                 ),
             ]
@@ -152,6 +161,11 @@ def _data_code_section(record: DossierRecord) -> list[str]:
         f"- **Execution status:** {escape_inline(section.execution_status.value)}",
         f"- **Isolation tier:** {escape_inline(section.isolation_tier.value)}",
     ]
+    if section.isolation_tier is IsolationTier.PROCESS:
+        lines.append(
+            "- **Isolation disclosure:** the process tier is not a security boundary; "
+            "network access is best-effort off."
+        )
     files = ", ".join(_literal(file) for file in section.files) if section.files else "-"
     tiers = ", ".join(escape_inline(tier.value) for tier in section.tiers) if section.tiers else "-"
     lines.extend([f"- **Files:** {files}", f"- **Evidence tiers:** {tiers}"])
@@ -159,26 +173,154 @@ def _data_code_section(record: DossierRecord) -> list[str]:
         lines.append("- **Outcomes:**")
         lines.extend(f"  - {escape_inline(outcome)}" for outcome in section.outcomes)
     if section.checks:
+        with_command = any(isinstance(check.inputs.get("command"), str) for check in section.checks)
+        headers = ["ID", "Claim", "Template", "Status", "Reported", "Output", "Reason"]
+        if with_command:
+            headers.append("Command")
+        headers.append("Locator")
         lines.extend(
             [
                 "",
-                "| ID | Claim | Template | Status | Output | Locator |",
-                "| --- | --- | --- | --- | --- | --- |",
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join("---" for _ in headers) + " |",
             ]
         )
         for check in section.checks:
             locator = locator_human(check.locator) if check.locator is not None else "-"
+            reason = "-"
+            if check.status is not CheckStatus.OK:
+                value = check.inputs.get("reason")
+                if isinstance(value, str) and value.strip():
+                    reason = value
             cells = [
                 check.check_id,
                 check.claim_id,
                 check.template_id,
                 check.status.value,
+                check.reported_value or "-",
                 check.output or "-",
-                locator,
+                reason,
             ]
+            if with_command:
+                command = check.inputs.get("command")
+                cells.append(command if isinstance(command, str) and command else "-")
+            cells.append(locator)
             lines.append("| " + " | ".join(_table_cell(cell) for cell in cells) + " |")
     lines.append("")
     return lines
+
+
+def _resources_section(record: DossierRecord) -> list[str]:
+    """Render the resolver status and catalog cards, never a resource body."""
+    summary = record.metadata.get("resource_resolution")
+    catalog = record.metadata.get("resource_catalog")
+    if not isinstance(summary, dict) and not isinstance(catalog, list):
+        return []
+    lines = ["## Resources", ""]
+    if isinstance(summary, dict):
+        summary_fields = cast(dict[str, Any], summary)
+        enabled = bool(summary_fields.get("enabled"))
+        lines.append(f"- **Resolution:** {'enabled' if enabled else 'disabled'}")
+        identifiers = summary_fields.get("identifiers")
+        if isinstance(identifiers, list):
+            values = [str(item) for item in cast(list[object], identifiers)]
+            lines.append(f"- **Identifiers found:** {_join_literals(values)}")
+        for key, label in (
+            ("attempted", "Fetch attempts"),
+            ("catalog_size", "Catalog cards"),
+            ("evidence_cards", "Evidence-eligible cards"),
+        ):
+            value = summary_fields.get(key)
+            if isinstance(value, int):
+                lines.append(f"- **{label}:** {value}")
+        failures = summary_fields.get("failure_classes")
+        if isinstance(failures, list):
+            values = [str(item) for item in cast(list[object], failures)]
+            if values:
+                lines.append(f"- **Failure classes:** {_join_literals(values)}")
+        note = summary_fields.get("note")
+        if isinstance(note, str) and note.strip():
+            lines.append(f"- **Note:** {escape_inline(note)}")
+    cards = _catalog_cards(cast(object, catalog))
+    if cards:
+        lines.extend(
+            [
+                "",
+                "| ID | Name | Type | Access | Independence | License | Hash | Evidence |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for card in cards:
+            lines.append("| " + " | ".join(card) + " |")
+    lines.append("")
+    return lines
+
+
+def _catalog_cards(raw: object) -> list[list[str]]:
+    """Render catalog card dicts as escaped table rows without trusting their shape."""
+    if not isinstance(raw, list):
+        return []
+    rows: list[list[str]] = []
+    for item in cast(list[object], raw):
+        if not isinstance(item, dict):
+            continue
+        card = cast(dict[str, object], item)
+        resource_id = _text_field(card, "evidence_id") or _text_field(card, "resource_id")
+        name = _text_field(card, "name") or "-"
+        resource_type = _text_field(card, "resource_type") or "unknown"
+        access = _text_field(card, "access_status") or "unknown"
+        independence = _text_field(card, "independence") or "unknown"
+        license_value = _text_field(card, "license") or "unknown"
+        sha = _text_field(card, "sha256")
+        hash_cell = "-" if sha is None else sha[:12]
+        failure = _text_field(card, "failure_class")
+        if failure is not None:
+            evidence = f"unavailable ({failure})"
+            evidence_cell = _table_cell(evidence)
+        elif (
+            access == "open"
+            and independence == "independent"
+            and sha is not None
+            and resource_id is not None
+        ):
+            evidence_cell = _literal_cell(resource_id)
+        elif access != "open":
+            evidence = f"unavailable ({access})"
+            evidence_cell = _table_cell(evidence)
+        elif independence != "independent":
+            evidence = f"unavailable ({independence})"
+            evidence_cell = _table_cell(evidence)
+        elif sha is None:
+            evidence_cell = _table_cell("unavailable (no_evidence)")
+        else:
+            evidence_cell = _table_cell("unavailable")
+        rows.append(
+            [
+                _table_cell(resource_id) if resource_id is not None else "-",
+                _table_cell(name),
+                _table_cell(resource_type),
+                _table_cell(access),
+                _table_cell(independence),
+                _table_cell(license_value),
+                _table_cell(hash_cell),
+                evidence_cell,
+            ]
+        )
+    return rows
+
+
+def _text_field(card: dict[str, object], key: str) -> str | None:
+    """Read a non-empty string field from a catalog card mapping."""
+    value = card.get(key)
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    return text or None
+
+
+def _join_literals(values: list[str]) -> str:
+    """Join free values as inert code spans, or mark the list empty."""
+    return ", ".join(_literal(value) for value in values) if values else "-"
 
 
 def _gaps_section(record: DossierRecord, resolver: PlaceholderResolver) -> list[str]:
@@ -224,7 +366,7 @@ def _recommendation_section(record: DossierRecord, resolver: PlaceholderResolver
     lines.extend(
         [
             f"- **Decision:** {escape_inline(recommendation.decision.value)}",
-            f"- **Confidence:** {escape_inline(recommendation.confidence.value)}",
+            f"- **Confidence:** {escape_inline(confidence_label(recommendation.confidence))}",
             f"- **Rationale:** {_inline(recommendation.rationale, record, resolver)}",
         ]
     )
@@ -292,14 +434,20 @@ def _parse_quality_section(record: DossierRecord) -> list[str]:
     lines = ["## Parse quality", ""]
     if not record.parse_quality:
         return [*lines, "_None recorded._", ""]
-    lines.extend(
-        [
-            "| Page | Chars | Tables | Figures | Figures with caption | Skipped |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-    )
-    for page in record.parse_quality:
-        cells = [
+    pages = sorted(record.parse_quality, key=lambda page: (page.file, page.page))
+    multi_file = len({page.file for page in pages}) > 1
+    headers = (["File"] if multi_file else []) + [
+        "Page",
+        "Chars",
+        "Tables",
+        "Figures",
+        "Figures with caption",
+        "Skipped",
+    ]
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join("---" for _ in headers) + " |")
+    for page in pages:
+        cells = ([page.file] if multi_file else []) + [
             str(page.page),
             str(page.chars),
             str(page.tables),

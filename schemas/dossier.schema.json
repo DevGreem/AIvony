@@ -902,8 +902,12 @@
     },
     "PageQuality": {
       "additionalProperties": false,
-      "description": "Parse quality summary for a single page.",
+      "description": "Parse quality summary for a single page of one PDF file.",
       "properties": {
+        "file": {
+          "title": "File",
+          "type": "string"
+        },
         "page": {
           "title": "Page",
           "type": "integer"
@@ -942,6 +946,7 @@
         }
       },
       "required": [
+        "file",
         "page"
       ],
       "title": "PageQuality",

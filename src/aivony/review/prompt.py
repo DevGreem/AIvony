@@ -9,11 +9,12 @@ provider through this module.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Final, Protocol
 
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
-from aivony.types import Claim, LLMMessage, LLMRequest, Span
+from aivony.resolve.catalog import render_card_line
+from aivony.types import Claim, LLMMessage, LLMRequest, ResourceCard, Span
 
 PROMPT_VERSION: Final[str] = "1"
 
@@ -32,9 +33,21 @@ _VISION_DISABLED_NOTICE: Final[str] = (
     "checked from a figure image, return `Cannot be assessed` with reason code "
     "`vision_disabled`; a caption is not a transcription of the figure body."
 )
+_VISION_ENABLED_NOTICE: Final[str] = (
+    "Vision is enabled for this run, but you cannot see a figure body yet. When a claim "
+    "can only be checked from a figure image, give your provisional verdict from the "
+    "visible text and list the figure in `vision_needs`; never guess the figure body. "
+    "A caption is not a transcription, and a vision transcription can corroborate but "
+    "cannot be the sole support for `Verified`."
+)
 _CHECKS_NOT_RUN_NOTICE: Final[str] = (
     "Data and code checks are not executed in this slice. Record the plan as "
     "`not_run` or `execution_disabled` and never present an unrun check as evidence."
+)
+_RESOURCE_CATALOG_NOTICE: Final[str] = (
+    "The RESOURCE CATALOG lists external, in-scope resources as data. Cite a card "
+    "by its evidence ID only when the resource itself supports the claim; a card "
+    "whose evidence is marked unavailable cannot support `independent_data`."
 )
 
 
@@ -162,8 +175,18 @@ def build_review_request(
     claims: list[Claim],
     policy: PolicyModule,
     output_schema: dict[str, Any],
+    *,
+    vision_enabled: bool = False,
+    resource_catalog: list[ResourceCard] | None = None,
 ) -> LLMRequest:
-    """Build the bounded review request over visible evidence only."""
+    """Build the bounded review request over visible evidence only.
+
+    ``vision_enabled`` only swaps the vision notice; the default prompt is kept
+    byte for byte so text-only requests and recorded mock responses still match.
+    ``resource_catalog`` is added only when the resolver produced cards, so the
+    resolver-off prompt is unchanged.
+    """
+    catalog = resource_catalog or []
     spans = [span for span in visible_spans if span.visible]
     data_lines: list[str] = [
         f"Paper ID: {_neutralize(paper_id)}",
@@ -191,6 +214,11 @@ def build_review_request(
         data_lines.extend(_render_sheet(sheet) for sheet in data_previews)
     else:
         data_lines.append("(none)")
+
+    if catalog:
+        data_lines.append("")
+        data_lines.append("RESOURCE CATALOG")
+        data_lines.extend(_neutralize(render_card_line(card)) for card in catalog)
 
     data_lines.append("")
     data_lines.append("CLAIMS")
@@ -222,12 +250,22 @@ def build_review_request(
     ]
     return LLMRequest(
         messages=[
-            LLMMessage(role="system", content=_REVIEW_SYSTEM),
+            LLMMessage(role="system", content=_review_system(vision_enabled, bool(catalog))),
             LLMMessage(role="user", content="\n".join(lines)),
         ],
         response_schema=output_schema,
         paper_id=paper_id,
     )
+
+
+def _review_system(vision_enabled: bool, resource_catalog: bool = False) -> str:
+    """Return the review system prompt with the effective notices."""
+    text = _REVIEW_SYSTEM
+    if vision_enabled:
+        text = text.replace(_VISION_DISABLED_NOTICE, _VISION_ENABLED_NOTICE)
+    if resource_catalog:
+        text = f"{text}- {_RESOURCE_CATALOG_NOTICE}\n"
+    return text
 
 
 def _render_span(span: Span) -> str:
@@ -325,8 +363,13 @@ def _bounded(text: str, limit: int) -> str:
 
 
 def _safe_file(value: str) -> str:
-    """Return a paper-relative path, reducing any absolute path to its name."""
-    path = Path(value)
-    if path.is_absolute():
-        return path.name
+    """Return a paper-relative path, reducing any absolute path to its name.
+
+    Both POSIX and Windows absolute paths are detected regardless of the host
+    OS, so a dossier produced on one platform cannot leak host paths on another.
+    """
+    posix = PurePosixPath(value)
+    windows = PureWindowsPath(value)
+    if posix.is_absolute() or windows.drive or windows.root:
+        return windows.name
     return value

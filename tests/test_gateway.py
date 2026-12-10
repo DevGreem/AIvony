@@ -14,6 +14,8 @@ from aivony.types import (
     LLMCall,
     LLMMessage,
     LLMRequest,
+    LLMToolCall,
+    LLMToolSpec,
     ProviderConfig,
     Role,
     RoleConfig,
@@ -32,7 +34,10 @@ def _config() -> AppConfig:
                 api_key_env="TEST_GATEWAY_KEY",
             )
         ],
-        roles={Role.REVIEWER: RoleConfig(provider_id="stub", model="stub-model")},
+        roles={
+            Role.REVIEWER: RoleConfig(provider_id="stub", model="stub-model"),
+            Role.INSPECTOR: RoleConfig(provider_id="stub", model="stub-model"),
+        },
     )
 
 
@@ -107,6 +112,21 @@ def _error_response(status: int) -> httpx.Response:
                 "code": "invalid_api_key",
             }
         },
+    )
+
+
+def test_prompt_hash_default_mode_matches_the_recorded_fixtures() -> None:
+    request = _request(response_schema={"type": "object"})
+
+    # Locked value: the committed tests/fixtures/mock_responses.json keys were
+    # recorded with this payload. Changing the default hash shape invalidates
+    # every recorded response.
+    assert (
+        prompt_hash(request, "stub-model")
+        == "5f0dce20c4029b931e54be4e257c298c988e993e3127b5fd1115fa0fc42323aa"
+    )
+    assert prompt_hash(request, "stub-model", strict_schema=True) != prompt_hash(
+        request, "stub-model"
     )
 
 
@@ -320,3 +340,136 @@ def test_text_completion_omits_json_mode(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "response_format" not in captured
     assert response.text == "plain answer"
     assert response.data is None
+
+
+def _tool_completion_payload() -> dict[str, object]:
+    payload = _completion_payload("")
+    payload["choices"] = [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_data_slice",
+                            "arguments": '{"file":"data.csv"}',
+                        },
+                    }
+                ],
+            },
+            "finish_reason": "tool_calls",
+        }
+    ]
+    return payload
+
+
+def test_tool_request_sends_tools_and_normalizes_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_GATEWAY_KEY", TEST_KEY)
+    captured: dict[str, object] = {}
+    calls: list[LLMCall] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(_request_body(request))
+        return httpx.Response(200, json=_tool_completion_payload())
+
+    request = LLMRequest(
+        messages=[LLMMessage(role="user", content="inspect")],
+        max_output_tokens=128,
+        tools=[
+            LLMToolSpec(
+                name="read_data_slice",
+                description="Read a visible slice.",
+                parameters={"type": "object", "properties": {}},
+            )
+        ],
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(_config(), http_client=http_client, call_sink=calls.append)
+        response = client.complete(Role.INSPECTOR, request)
+
+    assert "tools" in captured
+    assert captured["tool_choice"] == "auto"
+    assert "response_format" not in captured
+    assert response.tool_calls[0].id == "call_1"
+    assert response.tool_calls[0].name == "read_data_slice"
+    assert response.tool_calls[0].arguments == '{"file":"data.csv"}'
+    assert len(calls) == 1
+
+
+def test_tool_result_message_shape_is_sent_to_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_GATEWAY_KEY", TEST_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(_request_body(request))
+        return httpx.Response(200, json=_completion_payload("done"))
+
+    request = LLMRequest(
+        messages=[
+            LLMMessage(role="user", content="inspect"),
+            LLMMessage(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="call_1",
+                        name="read_data_slice",
+                        arguments='{"file":"data.csv"}',
+                    )
+                ],
+            ),
+            LLMMessage(role="tool", content='{"rows":[]}', tool_call_id="call_1"),
+        ],
+        tools=[
+            LLMToolSpec(
+                name="read_data_slice",
+                parameters={"type": "object", "properties": {}},
+            )
+        ],
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(_config(), http_client=http_client)
+        _ = client.complete(Role.INSPECTOR, request)
+
+    messages = cast(list[dict[str, object]], captured["messages"])
+    assert messages[1]["role"] == "assistant"
+    assert messages[2]["role"] == "tool"
+    assert messages[2]["tool_call_id"] == "call_1"
+
+
+def test_prompt_hash_keeps_default_messages_unchanged() -> None:
+    message = LLMMessage(role="user", content="hello")
+
+    assert message.model_dump(mode="json", exclude_defaults=True) == {
+        "role": "user",
+        "content": "hello",
+    }
+
+    base = LLMRequest(messages=[message])
+    with_tools = base.model_copy(
+        update={"tools": [LLMToolSpec(name="t", parameters={"type": "object", "properties": {}})]}
+    )
+    assert prompt_hash(base, "model") != prompt_hash(with_tools, "model")
+
+    with_tool_call = base.model_copy(
+        update={
+            "messages": [
+                LLMMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=[LLMToolCall(id="c", name="t", arguments="{}")],
+                )
+            ]
+        }
+    )
+    assert prompt_hash(base, "model") != prompt_hash(with_tool_call, "model")

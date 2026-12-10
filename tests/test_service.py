@@ -15,21 +15,30 @@ import pytest
 
 import aivony.service.review_service as review_service_module
 from aivony.classify import PageManifests
+from aivony.inspect import InspectorOutcome
 from aivony.llm import LLMClient, LLMError
 from aivony.parse import ParsedDocument, parse_folder
+from aivony.policy import POLICY_VERSION
+from aivony.review import PolicyModule, failure_dossier
 from aivony.service import (
     PreflightError,
     ReviewService,
     format_error,
 )
 from aivony.service.review_service import (
+    CallRecorder,
+    _publish,  # pyright: ignore[reportPrivateUsage]
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
-from aivony.store import Database, Repository
+from aivony.store import Database, Repository, RunPaths
 from aivony.types import (
     AppConfig,
+    Caps,
+    CheckStatus,
     DerivedValue,
+    ExecutionRecord,
     FileRecord,
+    IsolationTier,
     LLMCall,
     LLMRequest,
     LLMResponse,
@@ -39,6 +48,7 @@ from aivony.types import (
     QuarantineRecord,
     Role,
     RoleConfig,
+    RunManifest,
     Span,
 )
 
@@ -81,6 +91,26 @@ class _InvalidRecommendationLLM:
             recommendation = payload.get("recommendation")
             if isinstance(recommendation, dict):
                 recommendation["decision"] = "Minor revision"
+        return response.model_copy(
+            update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
+        )
+
+
+class _MissingRecommendationLLM:
+    """Delegate to the fixture client but omit the reviewer recommendation."""
+
+    def __init__(self, delegate: LLMClient) -> None:
+        self._delegate: LLMClient = delegate
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Drop the recommendation key from the reviewer payload."""
+        response = self._delegate.complete(role, request)
+        if role is not Role.REVIEWER:
+            return response
+        payload: dict[str, Any] | None = copy.deepcopy(response.data)
+        if payload is None:
+            return response
+        payload.pop("recommendation", None)
         return response.model_copy(
             update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
         )
@@ -154,9 +184,37 @@ class _OverclaimLLM:
         )
 
 
+class _NullResolver:
+    """A resolver with no stored spans or derived values."""
+
+    def get_span(self, span_id: str) -> Span | None:
+        del span_id
+        return None
+
+    def get_derived_value(self, derived_id: str) -> DerivedValue | None:
+        del derived_id
+        return None
+
+
 def _config(tmp_path: Path) -> AppConfig:
     """A configuration with a temporary data root and no providers needed."""
     return AppConfig(data_root=str(tmp_path / "data"))
+
+
+def _inspector_config(tmp_path: Path) -> AppConfig:
+    """A configuration whose inspector role can run tool calls."""
+    return AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=True,
+            )
+        ],
+        roles={Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model")},
+    )
 
 
 def _collection(tmp_path: Path, *names: str) -> Path:
@@ -191,8 +249,10 @@ def _patch_span_texts(monkeypatch: pytest.MonkeyPatch, texts: dict[str, str]) ->
         files: list[FileRecord],
         paper_id: str,
         folder: Path | str | None = None,
+        *,
+        caps: Caps | None = None,
     ) -> ParsedDocument:
-        parsed = parse_folder(files, paper_id, folder)
+        parsed = parse_folder(files, paper_id, folder, caps=caps)
         spans = [
             span if span.span_id not in texts else _with_span_text(span, texts[span.span_id])
             for span in parsed.spans
@@ -218,8 +278,20 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert Path(paper.dossier_paths["json"]).is_file()
     assert Path(paper.dossier_paths["markdown"]).is_file()
     assert not (out / "mini_paper" / "validation.json").exists()
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    for artifact_path in result.artifacts.values():
+        assert Path(artifact_path).is_file()
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "not_assessed" in summary
+    assert "fewer_than_two_dossiers" in summary
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["versions"]["policy_version"] == "1"
+    assert run_log["totals"]["papers"] == 1
+    assert run_log["totals"]["published"] == 1
 
-    dossier: dict[str, Any] = json.loads(Path(paper.dossier_paths["json"]).read_text())
+    dossier: dict[str, Any] = json.loads(
+        Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert dossier["paper_id"] == "mini_paper"
     assert dossier["policy_version"] == "1"
     assert len(dossier["main_claims"]) == 5
@@ -230,7 +302,7 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert dossier["metadata"]["warnings"] == sorted(set(dossier["metadata"]["warnings"]))
     assert "synthesis" not in dossier["metadata"]
 
-    markdown = Path(paper.dossier_paths["markdown"]).read_text()
+    markdown = Path(paper.dossier_paths["markdown"]).read_text(encoding="utf-8")
     assert "## Summary" in markdown
     assert "## Recommendation" in markdown
     assert "paper.pdf" in markdown
@@ -262,6 +334,321 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
         db.close()
 
 
+def test_service_records_disabled_execution_consent(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(_config(tmp_path), out=out, llm=fixture_llm).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "disabled"
+    assert result.isolation_tier.value == "none"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        manifest = Repository(db).get_run("run")
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "disabled"
+
+
+def test_service_allow_exec_without_inspector_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "allowed"
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        repository = Repository(db)
+        manifest = repository.get_run("run")
+        executions = repository.get_executions("run", "mini_paper")
+        rows = (
+            db.connect()
+            .execute(
+                "SELECT record_json FROM events WHERE run_id = ? AND kind = ?",
+                ("run", "execution_fallback"),
+            )
+            .fetchall()
+        )
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.execution_consent == "allowed"
+    assert executions == []
+    assert len(rows) == 1
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "allowed"
+    assert dossier["data_code_check"]["execution_status"] == "not_run"
+    assert any("no_inspector_role" in outcome for outcome in dossier["data_code_check"]["outcomes"])
+    assert "executions" not in result.papers[0].dossier_paths
+    assert not (out / "mini_paper" / "executions.json").exists()
+
+
+def test_service_publishes_the_execution_artifact(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paper = tmp_path / "paper"
+    _ = shutil.copytree(_FIXTURE, paper)
+    _ = (paper / "analysis.py").write_text("print(6 * 7)\n", encoding="utf-8")
+    execution = ExecutionRecord(
+        execution_id="X0123456789abcdef",
+        run_id="run",
+        paper_id="paper",
+        command="python analysis.py",
+        isolation_tier=IsolationTier.PROCESS,
+        exit_code=0,
+        duration_ms=12,
+        input_hash="input-hash",
+        output_hash="output-hash",
+        output_summary="42\n",
+    )
+    outcome = InspectorOutcome(
+        executions=[execution],
+        audit=[
+            {
+                "index": 1,
+                "name": "run_code",
+                "status": "ok",
+                "arguments": {"file": "analysis.py"},
+                "execution_id": execution.execution_id,
+            }
+        ],
+        status=CheckStatus.OK,
+        isolation_tier=IsolationTier.PROCESS,
+        reason="completed",
+    )
+
+    def fake_run_inspector(*_args: Any, **_kwargs: Any) -> InspectorOutcome:
+        return outcome
+
+    monkeypatch.setattr(
+        review_service_module,
+        "run_inspector",
+        fake_run_inspector,
+    )
+
+    result = ReviewService(
+        _inspector_config(tmp_path),
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(paper)
+
+    assert result.exit_code == 0
+    artifact_path = Path(result.papers[0].dossier_paths["executions"])
+    assert artifact_path == tmp_path / "run" / "paper" / "executions.json"
+    payload: dict[str, Any] = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "execution-artifact-v1"
+    assert payload["run_id"] == "run"
+    assert payload["paper_id"] == "paper"
+    assert payload["truncated"] is False
+    entry = cast(dict[str, Any], payload["executions"][0])
+    assert entry["execution_id"] == execution.execution_id
+    assert entry["file"] == "analysis.py"
+    assert entry["command"] == "python analysis.py"
+    assert entry["isolation_tier"] == "process"
+    assert entry["exit_code"] == 0
+    assert entry["failure_class"] is None
+    assert entry["outcome"] == "succeeded"
+    assert entry["output"] == "42\n"
+    assert entry["output_truncated"] is False
+    assert entry["code"] == "print(6 * 7)\n"
+    assert entry["code_truncated"] is False
+
+
+def test_republish_without_executions_drops_the_previous_artifact(tmp_path: Path) -> None:
+    paths = RunPaths(
+        run_id="run",
+        data_dir=tmp_path / "data",
+        run_db=tmp_path / "data" / "run.sqlite",
+        out_dir=tmp_path / "out",
+        staging_dir=tmp_path / "out" / ".staging",
+        lock_path=tmp_path / "run.lock",
+    )
+    paper_dir = paths.out_dir / "paper"
+    paper_dir.mkdir(parents=True)
+    _ = (paper_dir / "dossier.json").write_text("{}\n", encoding="utf-8")
+    _ = (paper_dir / "dossier.md").write_text("# Previous\n", encoding="utf-8")
+    artifact = paper_dir / "executions.json"
+    _ = artifact.write_text(
+        '{"schema_version": "execution-artifact-v1"}\n',
+        encoding="utf-8",
+    )
+    paths.staging_dir.mkdir(parents=True)
+
+    published = _publish(
+        paths,
+        "paper",
+        failure_dossier("paper", "model_unavailable", POLICY_VERSION),
+        _NullResolver(),
+        replace_existing=True,
+    )
+
+    assert "executions" not in published
+    assert not artifact.exists()
+    assert Path(published["json"]).is_file()
+    assert Path(published["markdown"]).is_file()
+
+
+def test_service_passes_the_configured_caps_to_parse_and_extract(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caps = Caps(claims_per_paper=6, preview_rows=4, preview_chars=1500)
+    seen_parse: list[Caps | None] = []
+    seen_extract: list[Caps | None] = []
+
+    def patched_parse(
+        files: list[FileRecord],
+        paper_id: str,
+        folder: Path | str | None = None,
+        *,
+        caps: Caps | None = None,
+    ) -> ParsedDocument:
+        seen_parse.append(caps)
+        return parse_folder(files, paper_id, folder, caps=caps)
+
+    original_extract = review_service_module.extract_claims
+
+    def patched_extract(
+        parsed: ParsedDocument,
+        visible_spans: list[Span],
+        llm: LLMClient,
+        policy: PolicyModule,
+        extract_caps: Caps | None = None,
+    ):
+        seen_extract.append(extract_caps)
+        return original_extract(parsed, visible_spans, llm, policy, extract_caps)
+
+    monkeypatch.setattr(review_service_module, "parse_folder", patched_parse)
+    monkeypatch.setattr(review_service_module, "extract_claims", patched_extract)
+    config = _config(tmp_path).model_copy(update={"caps": caps})
+
+    result = ReviewService(config, out=tmp_path / "run", llm=fixture_llm).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert seen_parse == [caps]
+    assert seen_extract == [caps]
+
+
+def test_service_uses_the_reviewer_as_the_tool_model(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=True,
+            )
+        ],
+        roles={
+            Role.REVIEWER: RoleConfig(provider_id="local", model="test-model"),
+        },
+        caps=Caps(reviewer_tool_calls=3),
+    )
+    captured: dict[str, object] = {}
+
+    def fake_inspector(*_args: object, **kwargs: object) -> InspectorOutcome:
+        captured.update(kwargs)
+        return InspectorOutcome(reason="completed")
+
+    monkeypatch.setattr(review_service_module, "run_inspector", fake_inspector)
+
+    result = ReviewService(
+        config,
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert captured["role"] is Role.REVIEWER
+    assert captured["max_calls"] == 3
+
+
+def test_service_no_exec_records_refusal(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    result = ReviewService(
+        _config(tmp_path),
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="refused",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.execution_consent == "refused"
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["execution_consent"] == "refused"
+    assert dossier["data_code_check"]["execution_status"] == "execution_disabled"
+    assert any(
+        "Execution consent: refused." in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
+def test_service_inspector_without_tools_falls_back(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    config = AppConfig(
+        data_root=str(tmp_path / "data"),
+        providers=[
+            ProviderConfig(
+                id="local",
+                base_url="http://127.0.0.1:9/v1",
+                api_key_env=_KEY_VAR,
+                supports_tools=False,
+            )
+        ],
+        roles={
+            Role.INSPECTOR: RoleConfig(provider_id="local", model="test-model"),
+        },
+    )
+
+    result = ReviewService(
+        config,
+        out=tmp_path / "run",
+        llm=fixture_llm,
+        execution_consent="allowed",
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    dossier: dict[str, Any] = json.loads(
+        Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["metadata"]["inspection"]["reason"] == "provider_lacks_supports_tools"
+    assert any(
+        "provider_lacks_supports_tools" in outcome
+        for outcome in dossier["data_code_check"]["outcomes"]
+    )
+
+
 def test_service_isolates_a_failed_paper(tmp_path: Path, fixture_llm: LLMClient) -> None:
     collection = _collection(tmp_path, "good", "bad")
     service = ReviewService(
@@ -286,7 +673,9 @@ def test_service_isolates_a_failed_paper(tmp_path: Path, fixture_llm: LLMClient)
     assert Path(bad.dossier_paths["json"]).is_file()
     assert not (tmp_path / "run" / "bad" / "validation.json").exists()
 
-    failed_dossier: dict[str, Any] = json.loads(Path(bad.dossier_paths["json"]).read_text())
+    failed_dossier: dict[str, Any] = json.loads(
+        Path(bad.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert failed_dossier["status"] == "failed"
     assert failed_dossier["failure_reason"] == "model_unavailable"
     assert failed_dossier["main_claims"] == []
@@ -316,11 +705,13 @@ def test_service_lint_failure_writes_validation_and_exits_four(
     assert bad.status == PaperStatus.FAILED.value
     validation_path = Path(bad.dossier_paths["validation"])
     assert validation_path.is_file()
-    report: dict[str, Any] = json.loads(validation_path.read_text())
+    report: dict[str, Any] = json.loads(validation_path.read_text(encoding="utf-8"))
     assert report["paper_id"] == "bad"
     assert any(finding["rule"] == "recommendation" for finding in report["findings"])
 
-    failed_dossier: dict[str, Any] = json.loads(Path(bad.dossier_paths["json"]).read_text())
+    failed_dossier: dict[str, Any] = json.loads(
+        Path(bad.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
     assert failed_dossier["status"] == "failed"
     assert failed_dossier["failure_reason"] == "validation_failed"
     assert failed_dossier["main_claims"] == []
@@ -334,6 +725,34 @@ def test_service_lint_failure_writes_validation_and_exits_four(
         assert repository.get_verdicts("run", "good")
     finally:
         db.close()
+
+
+def test_service_derives_a_missing_reviewer_recommendation(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+    service = ReviewService(
+        _config(tmp_path),
+        out=out,
+        debug=True,
+        llm=_MissingRecommendationLLM(fixture_llm),
+    )
+
+    result = service.start(_FIXTURE)
+
+    assert result.exit_code == 0
+    paper = result.papers[0]
+    assert paper.validation_status == "ok"
+    dossier: dict[str, Any] = json.loads(
+        Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
+    )
+    assert dossier["status"] == PaperStatus.OK.value
+    assert dossier["metadata"]["recommendation_source"] == "policy_fallback"
+    assert dossier["recommendation"]["decision"] == "Major revision"
+    events = _read_debug_events(out / "debug.jsonl")
+    validation = next(event for event in events if event["event"] == "validation")
+    assert validation["data"]["findings"] == []
 
 
 def test_service_defaults_out_under_the_configured_out_root(
@@ -352,7 +771,7 @@ def test_service_defaults_out_under_the_configured_out_root(
     assert out_dir.name.startswith("mini_paper-")
     assert _REPO_ROOT not in out_dir.parents
     assert (out_dir / "debug.jsonl").is_file()
-    dossier = json.loads(Path(result.papers[0].dossier_paths["json"]).read_text())
+    dossier = json.loads(Path(result.papers[0].dossier_paths["json"]).read_text(encoding="utf-8"))
     assert dossier["paper_id"] == "mini_paper"
 
 
@@ -659,10 +1078,12 @@ def test_service_mock_uses_make_client_without_a_key(
         mock: bool,
         responses_path: Path | None = None,
         call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
     ) -> LLMClient:
         captured["mock"] = mock
         captured["responses_path"] = responses_path
         captured["call_sink"] = call_sink
+        captured["use_cache"] = use_cache
         return fixture_llm
 
     monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
@@ -674,6 +1095,47 @@ def test_service_mock_uses_make_client_without_a_key(
     assert captured["mock"] is True
     assert captured["responses_path"] == responses
     assert captured["call_sink"] is not None
+    assert captured["use_cache"] is True
+
+
+@pytest.mark.parametrize(
+    ("no_cache", "expected"),
+    [(False, True), (True, False)],
+)
+def test_service_forwards_the_cache_bypass_to_make_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_llm: LLMClient,
+    no_cache: bool,
+    expected: bool,
+) -> None:
+    captured: dict[str, object] = {}
+    responses = tmp_path / "mock.json"
+    _ = responses.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AIVONY_MOCK_RESPONSES", str(responses))
+
+    def fake_make_client(
+        config: AppConfig,
+        *,
+        mock: bool,
+        responses_path: Path | None = None,
+        call_sink: Callable[[LLMCall], None] | None = None,
+        use_cache: bool = True,
+    ) -> LLMClient:
+        captured["use_cache"] = use_cache
+        return fixture_llm
+
+    monkeypatch.setattr(review_service_module, "make_client", fake_make_client)
+
+    result = ReviewService(
+        _config(tmp_path),
+        mock=True,
+        out=tmp_path / "run",
+        no_cache=no_cache,
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert captured["use_cache"] is expected
 
 
 def test_service_mock_missing_responses_fails_preflight(
@@ -843,3 +1305,74 @@ def test_run_resolver_scopes_span_and_derived_ids_by_paper(tmp_path: Path) -> No
         assert resolver_b.is_quarantined(file="paper.pdf", page=3) is True
     finally:
         fixture.close()
+
+
+def test_service_publishes_collection_artifacts_on_a_partial_run(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    collection = _collection(tmp_path, "good", "bad")
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        out=out,
+        llm=_FailingLLM(fixture_llm, frozenset({"bad"})),
+    ).start(collection)
+
+    assert result.exit_code == 3
+    assert set(result.artifacts) == {"index", "collection_summary", "run_log"}
+    index = (out / "index.md").read_text(encoding="utf-8")
+    assert "good" in index
+    assert "bad" in index
+    assert "model_unavailable" in index
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["totals"]["papers"] == 2
+    assert run_log["totals"]["published"] == 1
+    assert run_log["totals"]["failed"] == 1
+    by_id = {paper["paper_id"]: paper for paper in run_log["papers"]}
+    assert by_id["good"]["status"] == "ok"
+    assert by_id["bad"]["status"] == "failed"
+    assert by_id["bad"]["validation_status"] == "not_run"
+    summary = (out / "collection_summary.md").read_text(encoding="utf-8")
+    assert "**Status:** not_assessed" in summary
+
+
+def test_call_recorder_clears_paper_scope_for_run_level_calls(tmp_path: Path) -> None:
+    db = Database(tmp_path / "run.sqlite")
+    db.migrate()
+    try:
+        repository = Repository(db)
+        repository.insert_run(
+            RunManifest(
+                run_id="run",
+                schema_version="1",
+                pipeline_version="test",
+                policy_version="1",
+                prompt_version="1",
+                git_commit="unknown",
+                config_hash="0" * 64,
+                started_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        recorder = CallRecorder(repository, "run")
+        recorder.begin_paper("mini_paper")
+        recorder.begin_run_scope()
+        recorder(
+            LLMCall(
+                call_id="summary-call",
+                role=Role.SUMMARIZER,
+                provider_id="mock",
+                prompt_hash="hash",
+                created_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        row = (
+            db.connect()
+            .execute("SELECT paper_id FROM model_calls WHERE call_id = ?", ("summary-call",))
+            .fetchone()
+        )
+        assert row is not None
+        assert row["paper_id"] is None
+    finally:
+        db.close()
