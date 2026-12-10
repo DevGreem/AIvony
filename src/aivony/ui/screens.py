@@ -58,8 +58,24 @@ _SELECTABLE_CSS = """
   max-width: 100%;
 }
 .aivony-scroll table {
-  width: max-content;
-  min-width: 100%;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.aivony-scroll h1,
+.aivony-scroll h2,
+.aivony-scroll h3,
+.aivony-scroll h4,
+.aivony-scroll h5,
+.aivony-scroll h6,
+.aivony-scroll p,
+.aivony-scroll li {
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 """
 
