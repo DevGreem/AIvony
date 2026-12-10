@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from aivony.types import Claim, DossierRecord, EvidenceRef, locator_human
 
+from .escaping import escape_cell, escape_inline
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
 _MAX_QUOTE_WORDS = 25
@@ -20,18 +21,18 @@ def render_dossier(record: DossierRecord, resolver: PlaceholderResolver) -> str:
     """Render the full dossier as Markdown with the seven required sections."""
     lines: list[str] = [f"# Dossier: {_literal(record.paper_id)}", ""]
     if record.title:
-        lines.extend([f"**Title:** {_cell(record.title)}", ""])
+        lines.extend([f"**Title:** {escape_inline(record.title)}", ""])
     lines.extend(
         [
-            f"- **Status:** {record.status.value}",
-            f"- **Schema version:** {record.schema_version}",
-            f"- **Policy version:** {record.policy_version}",
+            f"- **Status:** {escape_inline(record.status.value)}",
+            f"- **Schema version:** {escape_inline(record.schema_version)}",
+            f"- **Policy version:** {escape_inline(record.policy_version)}",
         ]
     )
     if record.failure_reason:
         lines.append(f"- **Failure reason:** {_literal(record.failure_reason)}")
     if record.sections_not_assessed:
-        joined = ", ".join(_literal(section) for section in record.sections_not_assessed)
+        joined = ", ".join(escape_inline(section) for section in record.sections_not_assessed)
         lines.append(f"- **Sections not assessed:** {joined}")
     lines.append("")
 
@@ -84,7 +85,7 @@ def _main_claims_section(record: DossierRecord, resolver: PlaceholderResolver) -
             role,
             *verdict_cells,
         ]
-        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+        lines.append("| " + " | ".join(_table_cell(cell) for cell in cells) + " |")
     lines.append("")
     return lines
 
@@ -98,17 +99,18 @@ def _evidence_section(record: DossierRecord, resolver: PlaceholderResolver) -> l
         claim = claims.get(entry.claim_id)
         title = _literal(entry.claim_id)
         if claim is not None:
-            title = f"{_literal(entry.claim_id)} — {_quote_text(claim.text, record, resolver)}"
+            quoted = escape_inline(_quote_text(claim.text, record, resolver))
+            title = f"{_literal(entry.claim_id)} — {quoted}"
         lines.extend(
             [
                 f"### {title}",
                 "",
-                f"- **Verdict:** {entry.verdict.value.value}",
-                f"- **Reason:** {entry.verdict.reason_code.value}",
-                f"- **Basis:** {entry.verdict.basis_code.value}",
+                f"- **Verdict:** {escape_inline(entry.verdict.value.value)}",
+                f"- **Reason:** {escape_inline(entry.verdict.reason_code.value)}",
+                f"- **Basis:** {escape_inline(entry.verdict.basis_code.value)}",
                 (
                     "- **Evidence confidence:** "
-                    f"{entry.verdict.evidence_confidence.value} — "
+                    f"{escape_inline(entry.verdict.evidence_confidence.value)} — "
                     f"{_inline(entry.verdict.evidence_confidence_rationale, record, resolver)}"
                 ),
             ]
@@ -130,13 +132,16 @@ def _evidence_line(
     resolver: PlaceholderResolver,
 ) -> str:
     citation = _literal(locator_human(reference.locator))
-    quote = _quote_text(reference.text, record, resolver)
+    quote = escape_inline(_quote_text(reference.text, record, resolver))
     match = "-"
     if reference.matches_claim is True:
         match = "supports"
     elif reference.matches_claim is False:
         match = "conflicts"
-    return f"{citation} ({reference.tier.value}, {reference.source_kind.value}, {match}): “{quote}”"
+    return (
+        f"{citation} ({escape_inline(reference.tier.value)}, "
+        f"{escape_inline(reference.source_kind.value)}, {match}): “{quote}”"
+    )
 
 
 def _data_code_section(record: DossierRecord) -> list[str]:
@@ -144,15 +149,15 @@ def _data_code_section(record: DossierRecord) -> list[str]:
     lines = [
         "## Data and code check",
         "",
-        f"- **Execution status:** {section.execution_status.value}",
-        f"- **Isolation tier:** {section.isolation_tier.value}",
+        f"- **Execution status:** {escape_inline(section.execution_status.value)}",
+        f"- **Isolation tier:** {escape_inline(section.isolation_tier.value)}",
     ]
     files = ", ".join(_literal(file) for file in section.files) if section.files else "-"
-    tiers = ", ".join(tier.value for tier in section.tiers) if section.tiers else "-"
+    tiers = ", ".join(escape_inline(tier.value) for tier in section.tiers) if section.tiers else "-"
     lines.extend([f"- **Files:** {files}", f"- **Evidence tiers:** {tiers}"])
     if section.outcomes:
         lines.append("- **Outcomes:**")
-        lines.extend(f"  - {_literal(outcome)}" for outcome in section.outcomes)
+        lines.extend(f"  - {escape_inline(outcome)}" for outcome in section.outcomes)
     if section.checks:
         lines.extend(
             [
@@ -171,7 +176,7 @@ def _data_code_section(record: DossierRecord) -> list[str]:
                 check.output or "-",
                 locator,
             ]
-            lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+            lines.append("| " + " | ".join(_table_cell(cell) for cell in cells) + " |")
     lines.append("")
     return lines
 
@@ -182,7 +187,7 @@ def _gaps_section(record: DossierRecord, resolver: PlaceholderResolver) -> list[
         return [*lines, "_None reported._", ""]
     for gap in record.reporting_gaps:
         lines.append(
-            f"- **{_literal(gap.id)}** ({gap.gap_type.value}): "
+            f"- **{_literal(gap.id)}** ({escape_inline(gap.gap_type.value)}): "
             f"{_inline(gap.text, record, resolver)}"
         )
         if gap.basis_refs:
@@ -190,7 +195,7 @@ def _gaps_section(record: DossierRecord, resolver: PlaceholderResolver) -> list[
             lines.append(f"  - Basis: {refs}")
         if gap.inference:
             reason = gap.inference_reason or "no reason recorded"
-            lines.append(f"  - Inference: {_literal(reason)}")
+            lines.append(f"  - Inference: {escape_inline(reason)}")
     lines.append("")
     return lines
 
@@ -206,7 +211,7 @@ def _questions_section(record: DossierRecord, resolver: PlaceholderResolver) -> 
             lines.append(f"   - Basis: {refs}")
         if question.inference:
             reason = question.inference_reason or "no reason recorded"
-            lines.append(f"   - Inference: {_literal(reason)}")
+            lines.append(f"   - Inference: {escape_inline(reason)}")
     lines.append("")
     return lines
 
@@ -218,8 +223,8 @@ def _recommendation_section(record: DossierRecord, resolver: PlaceholderResolver
         return [*lines, "_No recommendation._", ""]
     lines.extend(
         [
-            f"- **Decision:** {recommendation.decision.value}",
-            f"- **Confidence:** {recommendation.confidence.value}",
+            f"- **Decision:** {escape_inline(recommendation.decision.value)}",
+            f"- **Confidence:** {escape_inline(recommendation.confidence.value)}",
             f"- **Rationale:** {_inline(recommendation.rationale, record, resolver)}",
         ]
     )
@@ -242,9 +247,10 @@ def _excluded_files_section(record: DossierRecord) -> list[str]:
     )
     for excluded in record.excluded_files:
         page = str(excluded.page) if excluded.page is not None else "-"
-        span = excluded.span_id or "-"
-        cells = [excluded.path, excluded.reason, excluded.label, excluded.kind, page, span]
-        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+        span = _literal_cell(excluded.span_id) if excluded.span_id else "-"
+        cells = [excluded.path, excluded.reason, excluded.label, excluded.kind, page]
+        escaped = " | ".join(_table_cell(cell) for cell in cells)
+        lines.append(f"| {escaped} | {span} |")
     lines.append("")
     return lines
 
@@ -261,7 +267,7 @@ def _safety_flags_section(record: DossierRecord) -> list[str]:
         lines.append(f"- **Instruction-like spans:** {refs}")
     if warnings:
         lines.append("- **Warnings:**")
-        lines.extend(f"  - {_literal(warning)}" for warning in warnings)
+        lines.extend(f"  - {escape_inline(warning)}" for warning in warnings)
     lines.append("")
     return lines
 
@@ -301,27 +307,33 @@ def _parse_quality_section(record: DossierRecord) -> list[str]:
             str(page.figures_with_caption),
             page.skipped_reason or "-",
         ]
-        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+        lines.append("| " + " | ".join(_table_cell(cell) for cell in cells) + " |")
     lines.append("")
     return lines
 
 
 def _block(text: str, record: DossierRecord, resolver: PlaceholderResolver) -> str:
+    """Expand a free-text block, flatten it to one paragraph, and escape it."""
     expanded = _expand(text, record, resolver)
-    return expanded.strip() if expanded.strip() else "_None recorded._"
+    return escape_inline(expanded) if expanded.strip() else "_None recorded._"
 
 
 def _inline(text: str, record: DossierRecord, resolver: PlaceholderResolver) -> str:
-    expanded = _expand(text, record, resolver)
-    return _cell(" ".join(expanded.split()))
+    """Expand and escape a record value inserted into an inline text context."""
+    return escape_inline(_expand(text, record, resolver))
 
 
 def _quote_text(text: str, record: DossierRecord, resolver: PlaceholderResolver) -> str:
+    """Return plain text truncated to the quote word cap.
+
+    The caller applies the escape that matches its context: ``escape_cell`` in a
+    table or ``escape_inline`` in prose, so the quote is escaped exactly once.
+    """
     expanded = _expand(text, record, resolver)
     words = expanded.split()
     if len(words) > _MAX_QUOTE_WORDS:
-        return _cell(" ".join(words[:_MAX_QUOTE_WORDS]) + " …")
-    return _cell(" ".join(words))
+        return " ".join(words[:_MAX_QUOTE_WORDS]) + " …"
+    return " ".join(words)
 
 
 def _expand(text: str, record: DossierRecord, resolver: PlaceholderResolver) -> str:
@@ -336,7 +348,7 @@ def _literal(text: str) -> str:
     """Render a free value as an inert inline code span.
 
     Newlines and Markdown control characters stay literal inside the code span,
-    so identifiers, file names, and warnings cannot inject links or headings.
+    so identifiers and file names cannot inject links or headings.
     """
     flat = " ".join(text.split())
     if not flat:
@@ -354,8 +366,14 @@ def _literal(text: str) -> str:
     return f"{fence}{padding}{flat}{padding}{fence}"
 
 
-def _cell(text: str) -> str:
-    return " ".join(text.split()).replace("|", "\\|")
+def _literal_cell(text: str) -> str:
+    """Render an inert code span that cannot split a table cell on ``|``."""
+    return _literal(text).replace("|", "\\|")
+
+
+def _table_cell(text: str) -> str:
+    """Escape a table cell, keeping the renderer's missing-value marker raw."""
+    return text if text == "-" else escape_cell(text)
 
 
 def _role(claim: Claim) -> str:

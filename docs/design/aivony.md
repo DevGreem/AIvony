@@ -1150,7 +1150,7 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 
 * **Type / Scope**: Dossier Markdown renderer.
 * **Milestone**: M1.
-* **Proposed Changes**: Render the seven sections, the claim table, the evidence details, the data and code status, the reporting gaps, the questions, the recommendation, and the excluded files. Use human-readable citations; keep bounding boxes in JSON only.
+* **Proposed Changes**: Render the seven sections, the claim table, the evidence details, the data and code status, the reporting gaps, the questions, the recommendation, and the excluded files. Use human-readable citations; keep bounding boxes in JSON only. Escape every record-derived value (`summary`, titles, claims, quotes, gaps, questions, rationale, enums, paths, locators, and warnings) or wrap identifiers and machine values in inert code spans, so none of them can be read as emphasis, links, headings, lists, or table columns; only the renderer's own headings, lists, tables, labels, and inert code spans stay active Markdown. `<`, `>`, `&`, `~`, and `$` are deliberately left unescaped because the UI runs `html.escape` before Markdown and no portable escape survives it; HTML sanitization belongs to the UI.
 
 #### 62. `src/aivony/render/json.py` (Create)
 

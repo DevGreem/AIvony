@@ -42,6 +42,8 @@ dev = [
   "pyright",
   "reportlab",
   "xlwt",
+  "markdown2",
+  "markdown-it-py",
 ]
 
 [project.scripts]

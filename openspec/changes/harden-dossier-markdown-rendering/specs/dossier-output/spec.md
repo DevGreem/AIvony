@@ -6,9 +6,10 @@
 
 Markdown rendering SHALL preserve every record-derived value as literal text.
 Model prose, paper quotes, titles, identifiers, file paths, warnings, and enum
-values MUST NOT be interpreted as emphasis, strong text, links, images,
-headings, or lists, and MUST NOT alter table columns; only the renderer's own
-headings, lists, tables, labels, and inert code spans SHALL be active Markdown.
+values MUST NOT be interpreted as emphasis, strong text, Markdown links or
+images, headings, or lists, and MUST NOT alter table columns; only the
+renderer's own headings, lists, tables, labels, and inert code spans SHALL be
+active Markdown.
 
 #### Scenario: Underscored identifier
 

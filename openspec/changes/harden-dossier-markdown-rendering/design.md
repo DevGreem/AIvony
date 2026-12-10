@@ -212,6 +212,9 @@ treat it as a rendered view.
   format in GitHub. Portably escaping them requires the UI change above.
 - **A leading `>` can still create a blockquote on GitHub** → The UI pre-escape
   neutralizes it, but GitHub does not. Same follow-up as raw HTML.
+- **Bare URLs can still autolink in GFM** → `https://...` in a quote or prose
+  remains an autolink on GitHub; there is no portable escape that also survives
+  the UI pre-escape. Same follow-up as raw HTML.
 - **One escape too many or too few** → Insertion helpers distinguish plain text,
   table cells, and code spans, and the renderer-level tests cover each section.
   Any new section must add a test for its insertion context.

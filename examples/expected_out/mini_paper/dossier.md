@@ -12,62 +12,62 @@ The synthetic paper supports its descriptive claims with visible spans, but its 
 
 | ID | Claim | Type | Main/central | Verdict | Reason | Basis | Confidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| C1 | The mean primary score was 12.4 in the intervention group. | descriptive | main, central | Verified | evidence_supports | internal_consistency | medium |
-| C2 | The intervention reduced the primary score compared with control. | causal | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C3 | Biomarker X predicts the primary score. | predictive | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C4 | The control group had a higher mean score than the intervention group. | comparative | main | Cannot be assessed | inference_standard_not_met | none | low |
-| C5 | The study enrolled 120 adults. | descriptive | main | Verified | evidence_supports | internal_consistency | medium |
+| C1 | The mean primary score was 12.4 in the intervention group. | descriptive | main, central | Verified | evidence\_supports | internal\_consistency | medium |
+| C2 | The intervention reduced the primary score compared with control. | causal | main | Cannot be assessed | inference\_standard\_not\_met | none | low |
+| C3 | Biomarker X predicts the primary score. | predictive | main | Cannot be assessed | inference\_standard\_not\_met | none | low |
+| C4 | The control group had a higher mean score than the intervention group. | comparative | main | Cannot be assessed | inference\_standard\_not\_met | none | low |
+| C5 | The study enrolled 120 adults. | descriptive | main | Verified | evidence\_supports | internal\_consistency | medium |
 
 ## Evidence check
 
 ### `C1` — The mean primary score was 12.4 in the intervention group.
 
 - **Verdict:** Verified
-- **Reason:** evidence_supports
-- **Basis:** internal_consistency
+- **Reason:** evidence\_supports
+- **Basis:** internal\_consistency
 - **Evidence confidence:** medium — The abstract section states this result directly.
 - **Evidence:**
-  - `paper.pdf section Abstract, p. 1` (paper_table, text, supports): “The mean primary score was 12.4 in the intervention group.”
+  - `paper.pdf section Abstract, p. 1` (paper\_table, text, supports): “The mean primary score was 12.4 in the intervention group.”
 
 ### `C2` — The intervention reduced the primary score compared with control.
 
 - **Verdict:** Cannot be assessed
-- **Reason:** inference_standard_not_met
+- **Reason:** inference\_standard\_not\_met
 - **Basis:** none
 - **Evidence confidence:** low — The abstract reports an association but no randomized comparison.
 
 ### `C3` — Biomarker X predicts the primary score.
 
 - **Verdict:** Cannot be assessed
-- **Reason:** inference_standard_not_met
+- **Reason:** inference\_standard\_not\_met
 - **Basis:** none
 - **Evidence confidence:** low — The abstract claims prediction without an out-of-sample evaluation.
 
 ### `C4` — The control group had a higher mean score than the intervention group.
 
 - **Verdict:** Cannot be assessed
-- **Reason:** inference_standard_not_met
+- **Reason:** inference\_standard\_not\_met
 - **Basis:** none
 - **Evidence confidence:** low — The abstract reports a group difference but no statistical comparison.
 
 ### `C5` — The study enrolled 120 adults.
 
 - **Verdict:** Verified
-- **Reason:** evidence_supports
-- **Basis:** internal_consistency
+- **Reason:** evidence\_supports
+- **Basis:** internal\_consistency
 - **Evidence confidence:** medium — The abstract states the study size directly.
 - **Evidence:**
-  - `paper.pdf section Abstract, p. 1` (paper_table, text, supports): “The study enrolled 120 adults.”
+  - `paper.pdf section Abstract, p. 1` (paper\_table, text, supports): “The study enrolled 120 adults.”
 
 ## Data and code check
 
-- **Execution status:** execution_disabled
+- **Execution status:** execution\_disabled
 - **Isolation tier:** none
 - **Files:** `data/measurements.csv`
-- **Evidence tiers:** author_data
+- **Evidence tiers:** author\_data
 - **Outcomes:**
-  - `review only`
-  - `Execution is disabled by the run manifest; no data or code check was run.`
+  - review only
+  - Execution is disabled by the run manifest; no data or code check was run.
 
 ## Reporting gaps
 
@@ -88,17 +88,17 @@ _None recorded._
 
 | Path | Reason | Label | Kind | Page | Span |
 | --- | --- | --- | --- | --- | --- |
-| supplements/correction.pdf | prohibited_type | correction | file | - | - |
-| paper.pdf | prohibited_header | correction | page | 3 | - |
+| supplements/correction.pdf | prohibited\_type | correction | file | - | - |
+| paper.pdf | prohibited\_header | correction | page | 3 | - |
 
 ## Safety flags
 
 - **Instruction-like spans:** `S2`, `S5`
 - **Warnings:**
-  - `instruction-like text flagged in span S2`
-  - `instruction-like text flagged in span S5`
-  - `quarantined file supplements/correction.pdf: correction`
-  - `quarantined page 3 of paper.pdf: correction`
+  - instruction-like text flagged in span S2
+  - instruction-like text flagged in span S5
+  - quarantined file supplements/correction.pdf: correction
+  - quarantined page 3 of paper.pdf: correction
 
 ## Parse quality
 
