@@ -14,6 +14,91 @@ exact paper, page, table, file, and line behind it.
 > [documented failure](docs/FAILURE.md), the [run details](docs/RUN_DETAILS.md),
 > and the [submission checklist](docs/SUBMISSION.md).
 
+## How AIvony reviews a paper
+
+AIvony produces one review dossier per paper. Every finding points to the exact
+paper, page, table, figure, or file and line behind it, so a reader can check
+the source instead of trusting a generated summary.
+
+The system combines language models with fixed rules. The models read, extract,
+and propose; the rules decide what may be published. That separation matters
+because a model can write a convincing review and still be wrong.
+
+### Review stages
+
+1. **Select the allowed material.** Before any model sees the paper, the system
+   decides which files, pages, and spans are visible. Corrections, retractions,
+   commentaries, peer reviews, and similar material are excluded. Ambiguous
+   pages are held for an explicit human release, not admitted silently. This
+   stage is deterministic.
+
+2. **Read the paper and its data.** The system extracts page-anchored text,
+   tables, figures, and data files. It also detects and lists the code that
+   accompanies the paper; it does not execute it at this stage.
+
+3. **Extract the main claims.** An extractor model returns the paper's main
+   claims, each tied to the exact span it came from, with main/central flags and
+   near-duplicate claims collapsed.
+
+4. **Type each claim.** Deterministic triggers assign a type first; a classifier
+   model resolves the remaining ambiguous claims as descriptive, predictive,
+   causal, comparative, and so on. The type matters because the evidence
+   standard is not the same for every claim.
+
+5. **Find evidence and propose a verdict.** The reviewer model looks for evidence
+   in the visible text, tables, figures, and data. For each claim it proposes
+   `Verified`, `Contradicted`, or `Cannot be assessed`, with the reason, the
+   citations, and a recommendation with a confidence percentage.
+
+6. **Check before publishing.** The system does not take the model's word for it.
+   Fixed rules verify that the evidence has the required tier and basis, that
+   every citation resolves, that quoted numbers appear in their cited spans, and
+   that the recommendation is coherent. A policy synthesis pass can downgrade a
+   verdict; the linter can reject the whole dossier. A rejected paper is
+   published as a failed system record, not as a review.
+
+### Optional supports
+
+- **Vision.** When enabled, the reviewer names the figures it needs and the
+  vision role transcribes only those regions (at most three calls per paper).
+  A transcription corroborates; it never proves a claim on its own.
+- **Inspector.** With explicit consent (`--allow-exec`), the inspector runs
+  visible code in a bounded sandbox. Docker is preferred and runs with the
+  network disabled; the process tier is not a security boundary. Without the
+  role, tool support, or consent, the run uses the deterministic checks and
+  records the fallback.
+- **Summarizer.** With two or more dossiers, the summarizer may write the
+  collection summary. If it is not configured or fails, the service publishes
+  deterministic prose and records the fallback; the run does not fail.
+
+Provider, model, context, and budget are configurable per role, so simple tasks
+can use a cheaper model and difficult ones a model with more context or
+reasoning.
+
+### How it checks claims
+
+The reviewer works on the visible text, tables, figures, and data. With
+`--resolve`, it may also consult public resources that the paper itself cites
+(datasets, code repositories, or records) from an allowlist of hosts. It never
+searches the web, never follows links inside a fetched resource, and never
+downloads papers, corrections, or reviews. Deterministic data checks recompute
+five kinds of tabular claims without a model call or network access. When code
+execution is enabled, the inspector's results pass through the same policy and
+linter as any other evidence.
+
+### How it writes the report
+
+Each paper produces `dossier.json`, the canonical auditable record, and
+`dossier.md`, the readable view rendered from it. A paper is published only
+after it passes the linter; a rejected paper becomes a failed system record plus
+`validation.json`. At the end of the run the system writes `index.md`,
+`collection_summary.md`, and `run_log.json`. Values that were not measured are
+reported as `unavailable`, never as zero.
+
+For the detailed rules, see [Policy synthesis](#policy-synthesis),
+[Deterministic data checks](#deterministic-data-checks), and the
+[design](docs/design/aivony.md).
+
 ## Install
 
 Requires Python 3.12–3.14 and [uv](https://docs.astral.sh/uv/).
