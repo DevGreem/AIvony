@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 # A dossier with a very large citation table is still readable; the cap only
 # stops one pathological artifact from freezing the browser.
 _MAX_ARTIFACT_CHARS = 2_000_000
+# The service's stable stop reason for a user-requested stop. The UI boundary
+# keeps its own copy instead of importing the service package.
+STOPPED_BY_USER: Final[str] = "stopped_by_user"
 # Mirrors ``aivony.service.preflight.VISION_MIN_CONTEXT``. The UI boundary
 # stays dependency-free, so the bound is duplicated instead of imported.
 VISION_MIN_CONTEXT: Final[int] = 4096
@@ -348,6 +351,7 @@ class RunView:
     run_id: str
     out_dir: str
     exit_code: int
+    stop_reason: str | None
     status: str
     errors: tuple[str, ...]
     papers: tuple[PaperView, ...]
@@ -767,6 +771,7 @@ def build_run_view(result: RunResult) -> RunView:
         run_id=result.run_id,
         out_dir=str(base),
         exit_code=result.exit_code,
+        stop_reason=result.stop_reason,
         status=_run_status(result),
         errors=tuple(result.errors),
         papers=papers,
@@ -1244,7 +1249,9 @@ def _debug_paths(base: Path) -> tuple[str, ...]:
 
 
 def _run_status(result: RunResult) -> str:
-    """Map papers and the exit code to complete, partial, or failed."""
+    """Map a user stop, the papers, and the exit code to the run status."""
+    if result.stop_reason == STOPPED_BY_USER:
+        return "stopped"
     failed = [paper for paper in result.papers if paper.status != "ok"]
     if not failed and result.exit_code == 0:
         return "complete"
@@ -1265,6 +1272,7 @@ def _text_attribute(error: BaseException, name: str) -> str:
 
 __all__ = [
     "LIVE_EVENT_CAP",
+    "STOPPED_BY_USER",
     "Artifact",
     "ChecksView",
     "ConfigField",

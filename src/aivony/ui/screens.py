@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .state import (
+    STOPPED_BY_USER,
     Artifact,
     ConfigStore,
     ErrorView,
@@ -107,6 +108,7 @@ _STATUS_COLORS: dict[str, str] = {
     "complete": "green",
     "ok": "green",
     "partial": "orange",
+    "stopped": "orange",
     "too_long": "orange",
     "failed": "red",
     "error": "red",
@@ -1788,6 +1790,8 @@ def _render_view(session: RunSession, view: RunView) -> None:
             _status_badge(view.status)
             ui.label(f"exit code {view.exit_code}")
             ui.label(f"{len(view.papers)} paper(s)")
+        if view.stop_reason == STOPPED_BY_USER:
+            ui.label("Stopped by the user.").classes("text-orange-8").mark("ui-run-stopped")
         _render_cache_hits(session, view)
     if view.errors:
         with ui.card().classes("w-full border-l-4 border-red"):

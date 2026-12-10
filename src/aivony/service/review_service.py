@@ -578,8 +578,9 @@ class ReviewService:
         constructor toggle for this call; ``None`` keeps it. ``progress``, when
         set, receives one event per recorded reasoning call as it happens; it
         runs on the run's thread and must return quickly. ``cancel``, when set,
-        is polled before each paper and before each model call; a cancelled run
-        stops cleanly, publishes the partial results, and returns exit code 3.
+        is polled before each paper, before each model call, and once after the
+        last paper; a cancelled run stops cleanly, publishes the partial
+        results, and returns exit code 3 even when every paper was reviewed.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -830,11 +831,24 @@ class ReviewService:
                         dossier_paths={},
                     )
                 )
-            if stop_reason is not None and stop_detail is not None:
+            # A stop requested while the last paper's final call was in flight
+            # must still mark the run stopped: every paper can be published and
+            # the loop still ends with an active token and no recorded reason.
+            if cancel is not None and cancel.is_set() and stop_reason is None:
+                stop_reason = _STOPPED_BY_USER
+                stop_detail = "the user stopped the run"
+                errors.append(f"run stopped: {_STOPPED_BY_USER}: {stop_detail}")
+            elif stop_reason is not None and stop_detail is not None:
                 errors.append(f"run stopped: {stop_reason}: {stop_detail}")
 
             exit_code = _exit_code(results)
+            if stop_reason == _STOPPED_BY_USER:
+                exit_code = 3
             status = _run_status(results)
+            # A user stop is never a complete run, even when every paper was
+            # already published before the token was observed.
+            if stop_reason == _STOPPED_BY_USER and status == RunStatus.COMPLETE:
+                status = RunStatus.PARTIAL
             repository.set_run_status(paths.run_id, status, _now())
             repository.insert_event(
                 paths.run_id,
