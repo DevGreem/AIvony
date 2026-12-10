@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 REQUIRED_DOCS: tuple[str, ...] = (
     "README.md",
     "CREDITS.md",
-    "docs/FAILURE.md",
-    "docs/RUN_DETAILS.md",
+    "FAILURE.md",
+    "RUN_DETAILS.md",
     "docs/QUALITY_RUBRIC.md",
     "docs/QUALITY_SCORE.md",
     "docs/WRITEUP.md",

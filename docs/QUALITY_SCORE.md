@@ -51,7 +51,7 @@ The threshold is 4.0. The pre-change dossier does not meet it.
   prose because it recomputed confidence. The question is generated from `G1`.
   Both are deterministic, auditable behaviors, and both are quality losses.
 - `C1`'s type dispute is policy-allowed but debatable. It avoids the matrix
-  failure documented in [`FAILURE.md`](FAILURE.md), but it may weaken the
+  failure documented in [`FAILURE_TECHNICAL.md`](FAILURE_TECHNICAL.md), but it may weaken the
   standard for a predictive claim. This is a residual risk, not a hidden fix.
 
 ## Prompt and policy iterations
@@ -135,4 +135,4 @@ For the review summary and the synthesis replacement, read the
 data/code status, read `data_code_check`. The local paths are evidence for the
 author; they are not shipped with the repository.
 
-See [`RUN_DETAILS.md`](RUN_DETAILS.md) for time, tokens, and the cost caveat.
+See [`RUN_DETAILS.md`](../RUN_DETAILS.md) for time, tokens, and the cost caveat.

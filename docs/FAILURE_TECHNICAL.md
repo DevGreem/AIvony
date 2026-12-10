@@ -174,5 +174,5 @@ shows the limit of that guarantee: the linter rejects a matrix row, but it
 cannot decide whether the reviewer chose the right claim type. That choice is
 where the residual risk lives, and it is disclosed rather than hidden.
 
-See [`RUN_DETAILS.md`](RUN_DETAILS.md) for the measured run numbers and
+See [`RUN_DETAILS.md`](../RUN_DETAILS.md) for the measured run numbers and
 [`QUALITY_SCORE.md`](QUALITY_SCORE.md) for the pre-change quality score.

@@ -11,8 +11,8 @@
 | --- | --- |
 | Public repository | <https://github.com/DevGreem/AIvony> |
 | Video | `TODO` — record, upload, then replace this cell and the README link |
-| Documented failure | [`docs/FAILURE.md`](FAILURE.md) |
-| Run details | [`docs/RUN_DETAILS.md`](RUN_DETAILS.md) |
+| Documented failure | [`FAILURE.md`](../FAILURE.md) |
+| Run details | [`RUN_DETAILS.md`](../RUN_DETAILS.md) |
 | Quality rubric | [`docs/QUALITY_RUBRIC.md`](QUALITY_RUBRIC.md) |
 | Quality score | [`docs/QUALITY_SCORE.md`](QUALITY_SCORE.md) |
 | Submission checklist | [`docs/SUBMISSION.md`](SUBMISSION.md) |
@@ -137,7 +137,7 @@ but it is not the final collection run.
 | Cost | **unavailable in the archived run** (no `opencode` row when it ran; rows added 2026-12-09) |
 
 The full breakdown, including per-role tokens and latency, is in
-[`RUN_DETAILS.md`](RUN_DETAILS.md). The five-paper estimate is a plan, not a
+[`RUN_DETAILS.md`](../RUN_DETAILS.md). The five-paper estimate is a plan, not a
 run: 5 papers, 15 calls, 89,331 input tokens, cost unavailable. The plan
 underestimates paper-01 input tokens by 3.09× and total tokens by 4.61×; the
 final run must replace the estimate.
@@ -162,7 +162,7 @@ paper-01 run that avoided the matrix failure by lowering `C1` from `predictive`
 to `descriptive` through a type dispute; that is policy-allowed but debatable and
 must be measured in a prompt iteration. The full report, with claim IDs,
 locators (`S16`, `S18`, `S4`), and linter line references, is
-[`FAILURE.md`](FAILURE.md).
+[`FAILURE_TECHNICAL.md`](FAILURE_TECHNICAL.md).
 
 ## Quality
 
@@ -204,7 +204,7 @@ both `cost_free_usd` and `cost_paid_usd` are `NULL`, and `pricing.json` had no
 entry for the three `opencode` models when the run was made. The code never
 invents a fallback price. OpenCode Console rows were added on 2026-12-09, so a
 new run is priced; the archived run keeps its honest `unavailable` value. See
-[`RUN_DETAILS.md`](RUN_DETAILS.md#7-cost-why-the-archived-run-is-unavailable).
+[`RUN_DETAILS.md`](../RUN_DETAILS.md).
 
 ## Data use
 

@@ -4,10 +4,8 @@
 exact paper, page, table, file, and line behind it.
 
 > Status: core review pipeline and optional browser UI. The offline mock path
-> needs no provider key. A full six-paper collection run has been measured; see
-> [Measured collection run](#measured-collection-run). Start with the
-> [documented failure](docs/FAILURE.md) and the
-> [run details](docs/RUN_DETAILS.md).
+> needs no provider key. Start with the [documented failure](FAILURE.md) and the
+> [run details](RUN_DETAILS.md).
 
 ## How AIvony reviews a paper
 
@@ -113,78 +111,59 @@ uv run python -m aivony --help
 The optional browser UI needs the `ui` extra; see
 [Browser UI](#browser-ui-optional).
 
-## Quickstart (offline, no key)
+## Quickstart (browser UI)
 
-The mock path needs no configuration file. To exercise the same configuration
-used for real providers, copy the example first; its three required roles all
-use the `openrouter` provider, so a real run needs `AIVONY_OPENROUTER_KEY`:
+Install the optional UI extra:
 
 ```bash
-mkdir -p ~/.aivony
-cp config.example.toml ~/.aivony/config.toml
-uv run aivony doctor --mock
-uv run aivony plan examples/mini_paper
-uv run aivony review examples/mini_paper --mock
+uv sync --extra ui
 ```
 
-- `doctor --mock` checks the interpreter, runtime packages, output writability,
-  and the recorded responses. It requires no provider key and makes no network
-  call.
-- `plan` inventories the folder, counts pages per PDF, and estimates calls and
-  tokens without calling a model. Cost is estimated from
-  [`pricing.json`](pricing.json) when every required role resolves to a priced
-  model; otherwise the report names the unpriced roles and marks cost
-  unavailable.
-- `review` publishes one dossier pair per paper under `<out_root>/<paper_id>/`.
-  After the paper loop it also writes `index.md`, `collection_summary.md`, and
-  `run_log.json` at the run root, including for partial runs.
-  `--out` is optional: without it the run directory is
-  `<out_root>/<folder>-<YYYYmmdd-HHMMSS>-<hex>` (for example
-  `~/.aivony/out/mini_paper-20261208-153012-a1b2/`). `out_root` comes from the
-  configuration, then `AIVONY_OUT`, then `~/.aivony/out`.
+If you will use a real provider, export its key before starting the app:
 
-> A **new** run needs an output directory that is new or empty. To continue an
-> interrupted, partial, or budget-stopped run, pass `--resume <run-dir>`; the
-> service reopens the existing database, takes the lock, skips papers already
-> published lint-clean, retries failed papers, and continues missing ones.
-> A path inside the git root is refused unless `--allow-in-repo` is passed,
-> including the default when `out_root` points inside the repo: pass an `--out`
-> outside it or use `--allow-in-repo`. Without `--resume`, the service also
-> refuses to reuse a run ID whose database already exists under the data root.
+```bash
+export AIVONY_OPENROUTER_KEY=...
+```
 
-The committed result of the mock run is
-[`examples/expected_out/mini_paper/dossier.md`](examples/expected_out/mini_paper/dossier.md)
-and its canonical
-[`dossier.json`](examples/expected_out/mini_paper/dossier.json), together with
-the run-level
-[`index.md`](examples/expected_out/index.md),
-[`collection_summary.md`](examples/expected_out/collection_summary.md), and
-[`run_log.json`](examples/expected_out/run_log.json). The mock
-responses live in `tests/fixtures/mock_responses.json`; `AIVONY_MOCK_RESPONSES`
-can point `--mock` at another recording.
+The UI never stores or displays the key; it reads the variable named in the
+provider's `api_key_env`.
 
-## Measured collection run
+Start the app:
 
-The full six-paper collection was measured with the local `opencode` provider
-and the run name `Final Execution`. Five papers published a validation-clean
-dossier; one paper exceeded the model context and published an honest
-`too_long` record. No paper was silently dropped.
+```bash
+uv run aivony ui --port 0
+```
 
-| Field | Value |
-| --- | --- |
-| Run | `data-20261210-024243-e5b9` (`Final Execution`) |
-| Papers | 6 input: 5 published, 1 `too_long`, 0 not reviewed |
-| Wall time | **27m 51s** (1,670.7 s) |
-| Model calls | **19** |
-| Tokens | **305,808 prompt** (35,456 cached) + **111,167 output**; 95,402 reasoning |
-| Cost | **unavailable in `run_log.json`**; author-reported under **$2** |
-| Provider | `opencode` (`opencode-vision` and `opencode-blind`, paid) |
-| Models | `deepseek-v4.1-flash` for classifier, extractor, inspector, and vision; `deepseek-v4-pro` for reviewer and summarizer |
-| Validation | 5/5 published dossiers `ok`; the `too_long` paper kept `validation_status=ok` |
-| Recommendations | 5 × **Major revision** (confidence 39–69%), 1 × `too_long` |
+The command opens the default browser and prints a one-time URL. If the browser
+does not open, click the printed link.
 
-The archived pre-change paper-01 measurement and the per-role breakdown are in
-[`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md).
+### Configure the app from the UI
+
+1. Open **Settings**.
+2. Press **Load example** to start from `config.example.toml`, or use **Add
+   provider** to create one.
+3. Fill the provider fields: id, base URL, `api_key_env`, API format, tier,
+   context, and capabilities.
+4. The key is not typed in the UI; it reads the environment variable named in
+   `api_key_env` that was exported before startup.
+5. Assign the required roles (`classifier`, `extractor`, `reviewer`) and any
+   optional role (`summarizer`, `inspector`, `vision`) to providers.
+6. Press **Validate**, then **Save**.
+
+### Run a review from the UI
+
+1. Open **New run**.
+2. Choose the collection folder.
+3. Optionally set a run name.
+4. Leave **Mock** off to use the configured provider; turn it on to replay the
+   offline recording.
+5. Keep the default output directory or choose another one.
+6. Enable only the optional capabilities you need (code execution, vision,
+   resource resolver).
+7. Press **Start run**.
+8. Open the run to see per-paper status and **Open Dossier**. The dossier,
+   index, collection summary, and run log are written under the output
+   directory.
 
 ## Browser UI (optional)
 
@@ -208,8 +187,8 @@ click that URL.
 
 | Document | Contents |
 | --- | --- |
-| [`docs/FAILURE.md`](docs/FAILURE.md) | The documented failure and its root cause |
-| [`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md) | Models, provider, time, cost, and run details |
+| [`FAILURE.md`](FAILURE.md) | The documented failure and its root cause |
+| [`RUN_DETAILS.md`](RUN_DETAILS.md) | Models, provider, time, cost, and run details |
 
 ## License
 

@@ -139,7 +139,7 @@ the five templates and at the `execution_disabled` line in the mock dossier.
 
 **On screen:** show the evidence matrix heading in
 `docs/design/aivony.md`, then the linter findings quoted in
-`docs/FAILURE.md` (the `Verified claim C1 ... no matrix row` message).
+`docs/FAILURE_TECHNICAL.md` (the `Verified claim C1 ... no matrix row` message).
 
 **Narration:**
 
@@ -169,7 +169,7 @@ mock dossier, then the "Quarantine and held releases" section of the README.
 ### 3:20–3:50 — Collection artifacts and run details
 
 **On screen:** show `index.md`, `collection_summary.md`, and a collapsed
-`run_log.json` (or `jq` keys). Then open `docs/RUN_DETAILS.md` and point at the
+`run_log.json` (or `jq` keys). Then open `RUN_DETAILS.md` and point at the
 paper-01 table.
 
 ```bash
@@ -192,7 +192,7 @@ python -m json.tool "$OUT/run_log.json" | head -60
 
 ### 3:50–4:20 — Failure and limitations
 
-**On screen:** open `docs/FAILURE.md` and `docs/QUALITY_SCORE.md`. Point at the
+**On screen:** open `docs/FAILURE_TECHNICAL.md` and `docs/QUALITY_SCORE.md`. Point at the
 claim IDs, locators, linter lines, and the pre-change `2.57 / 5.0` score.
 
 **Narration:**

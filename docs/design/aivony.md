@@ -1361,13 +1361,13 @@ Start from the review verdicts. Apply checks by `(claim_id, template_id)`; a `co
 * **Milestone**: M2 (refresh at M5).
 * **Proposed Changes**: `index.md`, `collection_summary.md`, `run_log.json`, and one dossier in Markdown and JSON, produced by the mock run. The README links to the dossier.
 
-#### 95. `docs/FAILURE.md` (Create)
+#### 95. `FAILURE.md` (Create)
 
 * **Type / Scope**: Documented failure deliverable.
 * **Milestone**: M5.
 * **Proposed Changes**: One real failure from a run, the claim and locator, what the system did, the decision-path evidence, the root cause, and the fix or workaround. Short quotes only; no full paper text.
 
-#### 96. `docs/RUN_DETAILS.md` (Create)
+#### 96. `RUN_DETAILS.md` (Create)
 
 * **Type / Scope**: Run details deliverable.
 * **Milestone**: M5.

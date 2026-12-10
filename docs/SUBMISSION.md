@@ -14,8 +14,8 @@ real-provider step is being checked.
 | 5 | Offline quickstart works without a key | **PASS** | `uv run aivony doctor --mock`; `uv run aivony review examples/mini_paper --mock --out "$OUT"` | Fix the mock fixture, config, or CLI |
 | 6 | Real-provider quickstart is documented | **PASS** | [`README.md`](../README.md) names `AIVONY_<PROVIDER>_KEY`, `doctor`, `plan`, `review`, and the OpenAI-compatible endpoint shape | Add the missing variable or command |
 | 7 | Real collection run completed | **BLOCKED** | `AIVONY_API_KEY` absent during packaging; no final five-paper run exists | Restore the key and run the pending command below |
-| 8 | Documented failure is real and traceable | **PASS** | [`FAILURE.md`](FAILURE.md): run `df06`, claims `C1`/`C6`, locators `S16`/`S18`/`S4`, `validation.json` lines 6/14, `debug.jsonl` line 11 | Recheck the cited artifacts; do not invent a new failure |
-| 9 | Run details report models, time, and cost | **PASS** | [`RUN_DETAILS.md`](RUN_DETAILS.md): provider, models, roles, per-role tokens, paper-01 metrics, collection plan, cost unavailable | Replace the pre-change numbers with the final run when it exists |
+| 8 | Documented failure is real and traceable | **PASS** | [`FAILURE_TECHNICAL.md`](FAILURE_TECHNICAL.md): run `df06`, claims `C1`/`C6`, locators `S16`/`S18`/`S4`, `validation.json` lines 6/14, `debug.jsonl` line 11 | Recheck the cited artifacts; do not invent a new failure |
+| 9 | Run details report models, time, and cost | **PASS** | [`RUN_DETAILS.md`](../RUN_DETAILS.md): models, provider, time, and cost | Replace with the final run if needed |
 | 10 | Quality rubric is explicit | **PASS** | [`QUALITY_RUBRIC.md`](QUALITY_RUBRIC.md): seven criteria, 1–5 descriptors, 4.0 threshold, scoring method | Add the missing descriptor or criterion |
 | 11 | Quality score is recorded and labelled | **PASS** | [`QUALITY_SCORE.md`](QUALITY_SCORE.md): 2.57 pre-change, per-criterion table, no prompt iterations | Re-score after the final run; keep the pre-change baseline |
 | 12 | Writeup covers the required disclosures | **PASS** | [`WRITEUP.md`](WRITEUP.md): problem, approach, models, providers, time/cost, failure, data use, limitations, repo link | Add the missing disclosure |
@@ -70,7 +70,7 @@ Then:
 3. Score every dossier with [`QUALITY_RUBRIC.md`](QUALITY_RUBRIC.md); replace the
    pre-change score and keep it as the baseline.
 4. Run the two prompt iterations, bump the version, and re-score.
-5. Update [`RUN_DETAILS.md`](RUN_DETAILS.md), [`QUALITY_SCORE.md`](QUALITY_SCORE.md),
+5. Update [`RUN_DETAILS.md`](../RUN_DETAILS.md), [`QUALITY_SCORE.md`](QUALITY_SCORE.md),
    [`WRITEUP.md`](WRITEUP.md), and this checklist.
 6. Record the final commit hash and video link.
 
@@ -86,5 +86,5 @@ Then:
 - Code execution, vision, and the resolver/inspector are not in this slice.
 
 These are limitations, not hidden failures. See
-[`RUN_DETAILS.md`](RUN_DETAILS.md), [`QUALITY_SCORE.md`](QUALITY_SCORE.md), and
+[`RUN_DETAILS.md`](../RUN_DETAILS.md), [`QUALITY_SCORE.md`](QUALITY_SCORE.md), and
 [`WRITEUP.md`](WRITEUP.md#limitations).

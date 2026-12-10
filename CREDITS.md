@@ -128,7 +128,7 @@ The **measured** paper-01 run did not use the example configuration. It used
 | `reviewer` | `deepseek-v4-pro` |
 
 The key is read from `AIVONY_API_KEY`. The measured profile is recorded in
-[`docs/RUN_DETAILS.md`](docs/RUN_DETAILS.md); the example file stays OpenRouter
+[`RUN_DETAILS.md`](RUN_DETAILS.md); the example file stays OpenRouter
 because it is a portable, no-cost starting point. No key is stored in this
 repository.
 

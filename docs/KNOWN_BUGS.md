@@ -162,7 +162,7 @@ These were observed in the same review but are separate scopes:
   predate those prices; a new run is priced.
 - **Plan underestimates tokens.** `plan` estimates paper-01 input tokens at
   14,005 against 43,207 measured (3.09x). Treat the plan as a lower bound for
-  budgeting, not a guarantee. This is documented in `RUN_DETAILS.md`; it is a
+  budgeting, not a guarantee. This is documented in `../RUN_DETAILS.md`; it is a
   reporting limitation, not a correctness bug.
 
 ## Constraints for the fix
