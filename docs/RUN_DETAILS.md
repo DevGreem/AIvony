@@ -1,10 +1,28 @@
 # Run details
 
-> **Status:** measured **pre-change** run of paper 01, plus an offline plan for
-> the five-paper collection. The final collection run is **pending** and was
-> **blocked** during packaging because `AIVONY_API_KEY` was absent. The numbers
-> below come from archived run artifacts, not from a new run made while writing
-> this document. Cost is **unavailable**, not zero.
+## Author-reported collection run
+
+### Models
+
+The test runs used two DeepSeek models:
+
+- `classifier`, `extractor`, `vision`, and `summarizer`: DeepSeek 4.1 Flash 1017.
+- `reviewer` and `inspector`: DeepSeek 4 Pro.
+
+### External provider
+
+The test runs used OpenCode as the external provider.
+
+### Estimated time and cost for a collection
+
+For the five-paper example collection, a review took about five minutes per
+paper, roughly 25 minutes in total. The cost was no more than $2 because
+DeepSeek is inexpensive.
+
+> The summary above is the author-reported five-paper test run. The detailed
+> sections below describe the archived **pre-change** paper-01 measurement and
+> the offline plan; they are kept as the historical baseline. Cost in that
+> archived run is **unavailable**, not zero.
 
 ## 1. Provider and models
 
