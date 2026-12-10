@@ -112,15 +112,6 @@ Model-authored prose SHALL express quotes with `{{span:ID}}` and computed values
 - **WHEN** prose contains `{{derived:D1}}`
 - **THEN** the renderer recomputes the value from its operation and input spans and the linter verifies the arithmetic
 
-### Requirement: Data and code checks are explicitly not run
-
-The review SHALL include a data and code plan for claims that depend on data or code. In this slice checks are not executed, so the dossier MUST record `not_run` or `execution_disabled` and MUST NOT present an unrun check as evidence.
-
-#### Scenario: A paper ships a CSV
-
-- **WHEN** a data-dependent claim is reviewed
-- **THEN** the data and code section records that the check was not run and no verdict is upgraded
-
 ### Requirement: Unavailable vision is reported honestly
 
 When vision is unavailable, a claim that needs a figure transcription SHALL be `Cannot be assessed` with reason `vision_disabled`. A figure caption alone MUST NOT be treated as a transcription of the figure body.
@@ -143,3 +134,81 @@ A failure of the extraction or review call SHALL mark the paper `failed`. A fail
 
 - **WHEN** a claim-scoped call fails
 - **THEN** only that claim is marked `model_unavailable` and the other claims are unchanged
+
+### Requirement: A missing reviewer recommendation is recomputed from the policy
+
+If the reviewer response omits the recommendation, the system SHALL compute the
+decision and confidence deterministically with the Review Policy from the final
+claims, verdicts, reporting gaps, and data/code checks, and SHALL publish the
+dossier instead of failing the paper. The dossier metadata MUST record that the
+recommendation came from the policy fallback. A review with no main claim MUST
+remain a failed system record; the fallback MUST NOT invent a decision for an
+empty review.
+
+#### Scenario: Omitted recommendation
+
+- **WHEN** the reviewer returns a valid response without a recommendation
+- **THEN** the dossier is published with the policy decision and confidence, and
+  its metadata names the policy fallback
+
+#### Scenario: Omitted recommendation with a failed check
+
+- **WHEN** the reviewer omits the recommendation and a data/code check is not
+  `ok`
+- **THEN** the final recommendation is the policy's major revision and the
+  dossier passes the linter
+
+#### Scenario: Normal recommendation
+
+- **WHEN** the reviewer returns a recommendation
+- **THEN** the existing path is unchanged and the committed mock dossier is
+  byte-identical
+
+#### Scenario: No main claim
+
+- **WHEN** the review has no main claim
+- **THEN** the paper remains a failed system record with `no_main_claims` and no
+  fabricated recommendation
+
+### Requirement: Missing sections are not sent to the reviewer
+
+For a `too_long` paper, the review call MUST receive only the deterministic extract (abstract, headings, tables/captions) and MUST NOT receive the sections recorded as not assessed. The resulting dossier MUST state what was not reviewed and MUST NOT claim a verdict for those sections.
+
+#### Scenario: Stop policy
+
+- **WHEN** a paper is stopped for length
+- **THEN** the review call is not made for the missing sections and the dossier lists them
+
+#### Scenario: Summarize policy
+
+- **WHEN** a paper is summarized for length
+- **THEN** only the deterministic extract is sent and the confidence is capped
+
+#### Scenario: No fabricated coverage
+
+- **WHEN** the too-long dossier is read
+- **THEN** no verdict claims to have assessed a missing section
+
+### Requirement: Data and code checks run when a template applies
+
+The review SHALL include a data and code plan for claims that depend on data or code. Deterministic checks SHALL run on visible data after the review and before synthesis. Code execution SHALL remain disabled in this capability, so a claim that depends on running a script MUST record `execution_disabled`. Every check MUST record its status and MUST NOT be presented as evidence unless it ran and carries a resolvable locator.
+
+#### Scenario: A paper ships a CSV
+
+- **WHEN** a data-dependent claim is reviewed
+- **THEN** the applicable deterministic check runs and its result is recorded in the data and code section
+
+#### Scenario: A claim needs code execution
+
+- **WHEN** a claim can only be checked by running a script
+- **THEN** the claim is `Cannot be assessed` with `execution_disabled` and no run is claimed
+
+#### Scenario: No template applies
+
+- **WHEN** no deterministic template can answer a data claim
+- **THEN** the check records `no_template` and the claim is not upgraded
+
+#### Scenario: Checks are disabled
+
+- **WHEN** the user passes `--no-checks`
+- **THEN** every check is `not_run` with the user's reason and no verdict is upgraded

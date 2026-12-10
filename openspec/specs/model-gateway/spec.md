@@ -102,3 +102,98 @@ The gateway SHALL reject a request that contains text from a quarantined span an
 
 - **WHEN** a request is recorded or logged
 - **THEN** only the prompt hash appears, not the prompt text
+
+### Requirement: Structured requests use strict schema when available
+
+When a request carries a `response_schema` and the resolved provider declares `supports_json_schema`, the gateway SHALL send the strict `json_schema` response format with the generated schema, a stable name, and `strict = true`. Otherwise it SHALL keep the existing `json_object` format. A provider rejection of the strict format SHALL trigger exactly one `json_object` retry and a recorded fallback.
+
+#### Scenario: Strict-capable provider
+
+- **WHEN** a structured request resolves to a provider with `supports_json_schema = true`
+- **THEN** the request body contains the strict schema form
+
+#### Scenario: JSON-object provider
+
+- **WHEN** a structured request resolves to a provider without strict support
+- **THEN** the request body contains `json_object` and no `json_schema` field
+
+#### Scenario: Rejected strict format
+
+- **WHEN** the provider rejects the strict format
+- **THEN** exactly one fallback request is made and the call record marks it
+
+### Requirement: Vision requests carry image provenance
+
+A vision request SHALL include the rendered image, its hash, the figure locator, and the model version in the response record. The gateway MUST reject a vision request when the role's provider does not declare `supports_vision`, and MUST NOT log or persist the image outside the local run directory.
+
+#### Scenario: Vision request succeeds
+
+- **WHEN** a vision call returns a transcription
+- **THEN** the response records the image hash, locator, and provider-returned model version
+
+#### Scenario: Provider lacks vision
+
+- **WHEN** a vision role resolves to a provider without `supports_vision`
+- **THEN** the call is refused before any image is sent
+
+#### Scenario: Image logging
+
+- **WHEN** a vision call is recorded
+- **THEN** only the hash and locator appear in the call record, not the image bytes
+
+### Requirement: Cache hits are recorded without a provider request
+
+A cache hit SHALL return the recorded normalized response and SHALL be recorded in the call record with zero provider cost, a hit flag, and the original model version. The gateway MUST NOT send a request for a hit. A cache miss SHALL write the response atomically after success.
+
+#### Scenario: Hit
+
+- **WHEN** a prompt hash is already cached
+- **THEN** the response is returned and the call record marks a hit
+
+#### Scenario: Miss
+
+- **WHEN** a prompt hash is new
+- **THEN** the provider is called and the response is cached
+
+#### Scenario: Corrupt cache entry
+
+- **WHEN** a cache entry cannot be decoded
+- **THEN** it is treated as a miss and the bad entry is replaced
+
+### Requirement: Tool capability is checked before an agentic call
+
+A role that needs tool calling SHALL require `supports_tools` on its provider. The check MUST happen at preflight, before the first inspector call. A provider without tool support MUST either use the deterministic fallback or stop with an actionable message.
+
+#### Scenario: Tool-capable provider
+
+- **WHEN** the inspector role resolves to a provider with `supports_tools = true`
+- **THEN** the inspector loop is allowed
+
+#### Scenario: Tool-incapable provider
+
+- **WHEN** the inspector role resolves to a provider without tool support
+- **THEN** preflight reports the limitation and no inspector token is spent
+
+#### Scenario: Deterministic fallback
+
+- **WHEN** the provider lacks tool support but a deterministic check applies
+- **THEN** the deterministic check runs and the dossier does not claim an agentic check
+
+### Requirement: The quarantine guard is armed with run hashes
+
+The gateway SHALL accept a set of quarantine hashes and redacted texts for the active run. It MUST reject a request that contains a registered quarantine body before any network call, and MUST record only a hash or generic reason for the refusal. When no set is registered, the guard MUST fail closed for any request that carries an explicit quarantine marker.
+
+#### Scenario: Registered body
+
+- **WHEN** the pipeline registers a quarantined body and a request contains it
+- **THEN** the gateway refuses the request and makes no network call
+
+#### Scenario: Visible text only
+
+- **WHEN** a request contains no registered body
+- **THEN** the gateway allows it
+
+#### Scenario: No body in the record
+
+- **WHEN** the refusal is recorded
+- **THEN** the record contains no quarantine body text
