@@ -155,11 +155,11 @@ These were observed in the same review but are separate scopes:
   now run after the review. Align the notice with the pipeline stage, or make
   it conditional. This affects how the reviewer describes the data/code
   section, not the checks themselves.
-- **Missing prices.** `pricing.json` has no rows for
-  `opencode/deepseek-v4.1-flash` or `opencode/deepseek-v4-pro`, so the
-  measured run reports cost as unavailable. Add public prices with a source
-  URL and retrieval date, or document a subscription or paid-equivalent
-  estimate in the run details.
+- **Missing prices (fixed 2026-12-09).** `pricing.json` now has OpenCode
+  Console rows for `opencode/deepseek-v4.1-flash` and
+  `opencode/deepseek-v4-pro`, with source URL and retrieval date. The archived
+  measured run still reports cost as unavailable because its stored call rows
+  predate those prices; a new run is priced.
 - **Plan underestimates tokens.** `plan` estimates paper-01 input tokens at
   14,005 against 43,207 measured (3.09x). Treat the plan as a lower bound for
   budgeting, not a guarantee. This is documented in `RUN_DETAILS.md`; it is a

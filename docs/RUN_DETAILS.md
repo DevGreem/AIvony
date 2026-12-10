@@ -145,8 +145,9 @@ plan. This is an **estimate**, not a measured collection run.
 | **Total** | | | | | **15** | **89,331** |
 
 - No missing files and no held pages were reported.
-- Cost: **unavailable**. Three roles resolve to `opencode` models with no
-  `pricing.json` entry.
+- Cost: **unavailable in the archived plan**. Three roles resolve to `opencode`
+  models; OpenCode Console rows were added on 2026-12-09, so a new plan is
+  priced.
 - The estimate is input-only: it uses
   `(page_chars + preview_chars) // 4 + 2000` and adds 800 output tokens per
   call. It is not a measured run.
@@ -168,28 +169,26 @@ planning, not as a budget guarantee. The plan implementation is
 `src/aivony/service/preflight.py`; this document does not change it. The final
 collection run must replace this comparison with measured numbers.
 
-## 7. Cost: why it is unavailable
+## 7. Cost: why the archived run is unavailable
 
 The configured provider tier is `paid`. The run recorded `NULL` in both
 `model_calls.cost_free_usd` and `model_calls.cost_paid_usd`, and
 `papers.cost_usd` is `NULL`. The reason is data, not a code failure:
 
-- [`pricing.json`](../pricing.json) contains rows for `openrouter` models only.
-- It has no row for `opencode/deepseek-v4.1-flash` or
-  `opencode/deepseek-v4-pro`.
+- When the run was made, [`pricing.json`](../pricing.json) contained rows for
+  `openrouter` models only and had no row for `opencode/deepseek-v4.1-flash`
+  or `opencode/deepseek-v4-pro`.
 - The code has no fallback price. A missing row means `null`, never `0`.
-- The plan therefore also reports cost as unavailable and names the unpriced
+- The plan therefore also reported cost as unavailable and named the unpriced
   roles.
 
-No dollar figure is invented in this document, the writeup, or the README. The
-free-tier and paid-equivalent columns are separate fields by design; both are
-`unavailable` here. A measured `0.0` would mean a genuinely free request (free
-tier, cache hit, or zero billable tokens), which is not the case.
-
-To make a final collection cost visible, add public per-million prices for the
-three `opencode` models to `pricing.json` with a source URL and retrieval date,
-or keep the honest `unavailable` value. Do not estimate from unrelated
-OpenRouter rows.
+OpenCode Console prices for the three roles were added to `pricing.json` on
+2026-12-09 (source: `https://opencode.ai/console/models`), so a new run is
+priced. The archived run is not repriced retroactively: its stored call rows
+keep the honest `unavailable` value. The free-tier and paid-equivalent columns
+are separate fields by design. A measured `0.0` would mean a genuinely free
+request (free tier, cache hit, or zero billable tokens), which is not the case.
+Do not estimate from unrelated OpenRouter rows.
 
 ## 8. What is still missing for the final run
 
