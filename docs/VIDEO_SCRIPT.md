@@ -180,8 +180,10 @@ python -m json.tool "$OUT/run_log.json" | head -60
 > input hashes; with one mock paper it honestly says `not_assessed`. The run log
 > is a projection of SQLite: role, provider, model, tokens, latency, retries, and
 > free or paid cost. This is the same surface used for the measured paper-01 run:
-> 247 seconds, two calls, about 64,600 tokens, and cost unavailable because the
-> provider has no price row. The final five-paper run is still pending.
+> 247 seconds, two calls, about 64,600 tokens, and cost unavailable in the
+> archived run because the provider had no price row when it ran. The table now
+> has OpenCode Console prices, so a new run is priced. The final five-paper run
+> is still pending.
 
 ### 3:50–4:20 — Failure and limitations
 
