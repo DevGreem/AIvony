@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Committed model prices for AIvony. Values are USD per million tokens, read from the official provider pricing pages on 2026-12-09: DeepSeek (https://api-docs.deepseek.com/quick_start/pricing), Gemini (https://ai.google.dev/gemini-api/docs/pricing), Anthropic (https://platform.claude.com/docs/en/about-claude/pricing), and OpenAI (https://platform.openai.com/docs/pricing). The OpenRouter rows come from its public model list (https://openrouter.ai/api/v1/models), last checked on 2026-12-09. Routers with a dynamic price, such as openrouter/auto, are intentionally absent: their price is unknown before the call and the attempt is recorded as unavailable. Cached, reasoning, and image prices mirror input or output when the provider does not publish a separate price for that category (see each note). Peak/off-peak, long-context, and over-100K-token tiers that the flat schema cannot represent are documented in the note. Add new rows by hand; code never embeds a price.",
+  "description": "Committed model prices for AIvony. Values are USD per million tokens, read from the official provider pricing pages on 2026-12-09: DeepSeek (https://api-docs.deepseek.com/quick_start/pricing), Gemini (https://ai.google.dev/gemini-api/docs/pricing), Anthropic (https://platform.claude.com/docs/en/about-claude/pricing), OpenAI (https://platform.openai.com/docs/pricing), and OpenCode Console (https://opencode.ai/console/models). The `opencode` rows are OpenCode Console (Zen) prices for the DeepSeek models used by the measured run. The OpenRouter rows come from its public model list (https://openrouter.ai/api/v1/models), last checked on 2026-12-09. Routers with a dynamic price, such as openrouter/auto, are intentionally absent: their price is unknown before the call and the attempt is recorded as unavailable. Cached, reasoning, and image prices mirror input or output when the provider does not publish a separate price for that category (see each note). Peak/off-peak, long-context, and over-100K-token tiers that the flat schema cannot represent are documented in the note. Add new rows by hand; code never embeds a price.",
   "currency": "USD",
   "unit": "per_million_tokens",
   "freshness_days": 180,
@@ -454,6 +454,62 @@
       "note": "Official OpenAI standard pricing for the ChatGPT model available through the API. Cached input applies to cached prompt tokens; reasoning tokens are billed as output and image input at the input token rate."
     },
     {
+      "provider_id": "opencode",
+      "model": "deepseek-v4.1-flash",
+      "tier": "paid",
+      "effective_from": "2026-12-09",
+      "input_usd_per_mtok": 0.12,
+      "cached_usd_per_mtok": 0.0024,
+      "output_usd_per_mtok": 0.48,
+      "reasoning_usd_per_mtok": 0.48,
+      "image_usd_per_mtok": 0.12,
+      "source_url": "https://opencode.ai/console/models",
+      "retrieved_at": "2026-12-09",
+      "note": "OpenCode Console pricing on 2026-12-09: DeepSeek V4.1 Flash is 60% off the list price, so input is $0.12, cached read $0.0024, and output $0.48 per MTok (list: $0.30 / $0.006 / $1.20). The discount is temporary; a new row is needed when it ends. No cache-write price is listed. Thinking tokens are billed as output and image input is assumed at the input token rate."
+    },
+    {
+      "provider_id": "opencode",
+      "model": "deepseek-v4-pro",
+      "tier": "paid",
+      "effective_from": "2026-12-09",
+      "input_usd_per_mtok": 1.74,
+      "cached_usd_per_mtok": 0.145,
+      "output_usd_per_mtok": 3.48,
+      "reasoning_usd_per_mtok": 3.48,
+      "image_usd_per_mtok": 0.0,
+      "source_url": "https://opencode.ai/console/models",
+      "retrieved_at": "2026-12-09",
+      "note": "OpenCode Console pricing: input $1.74, cached read $0.145, output $3.48 per MTok. No cache-write price is listed. DeepSeek V4 Pro does not support vision, so no image price is published. Thinking tokens are billed as output."
+    },
+    {
+      "provider_id": "opencode",
+      "model": "deepseek-v4.1-flash-ultra-fast",
+      "tier": "paid",
+      "effective_from": "2026-12-09",
+      "input_usd_per_mtok": 1.2,
+      "cached_usd_per_mtok": 0.024,
+      "output_usd_per_mtok": 4.8,
+      "reasoning_usd_per_mtok": 4.8,
+      "image_usd_per_mtok": 1.2,
+      "source_url": "https://opencode.ai/console/models",
+      "retrieved_at": "2026-12-09",
+      "note": "OpenCode Console pricing for the temporary ultra-fast DeepSeek V4.1 Flash variant: input $1.20, cached read $0.024, output $4.80 per MTok. No cache-write price is listed. Thinking tokens are billed as output and image input is assumed at the input token rate. The model is only available for a limited time."
+    },
+    {
+      "provider_id": "opencode",
+      "model": "deepseek-v4.1-flash-free",
+      "tier": "free",
+      "effective_from": "2026-12-09",
+      "input_usd_per_mtok": 0.0,
+      "cached_usd_per_mtok": 0.0,
+      "output_usd_per_mtok": 0.0,
+      "reasoning_usd_per_mtok": 0.0,
+      "image_usd_per_mtok": 0.0,
+      "source_url": "https://opencode.ai/console/models",
+      "retrieved_at": "2026-12-09",
+      "note": "Limited-time free DeepSeek V4.1 Flash model on OpenCode Console; the provider follows a zero-retention policy and does not use the data for training. A measured zero, not an unknown."
+    },
+    {
       "provider_id": "openrouter",
       "model": "qwen/qwen4-35b-a3b",
       "tier": "paid",
@@ -547,6 +603,16 @@
     },
     {
       "provider_id": "deepseek",
+      "model": "DeepSeek-V4-Pro-0813",
+      "alias_of": "deepseek-v4-pro"
+    },
+    {
+      "provider_id": "opencode",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "alias_of": "deepseek-v4.1-flash"
+    },
+    {
+      "provider_id": "opencode",
       "model": "DeepSeek-V4-Pro-0813",
       "alias_of": "deepseek-v4-pro"
     },
