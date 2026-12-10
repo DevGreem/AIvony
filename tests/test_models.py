@@ -178,6 +178,7 @@ def _dossier() -> DossierRecord:
         recommendation=Recommendation(
             decision=RecommendationDecision.MINOR_REVISION,
             confidence=Confidence.MEDIUM,
+            confidence_percent=55,
             rationale="Only reporting gaps remain.",
             basis_refs=["G1"],
         ),
@@ -243,8 +244,49 @@ def test_dossier_round_trip() -> None:
     dossier = _dossier()
     restored = _round_trip(dossier)
     assert restored == dossier
-    assert dossier.schema_version == SCHEMA_VERSION == "1"
+    assert dossier.schema_version == SCHEMA_VERSION == "2"
     assert restored.summary == dossier.summary
+
+
+def test_recommendation_round_trip_with_confidence_percent() -> None:
+    recommendation = Recommendation(
+        decision=RecommendationDecision.MINOR_REVISION,
+        confidence=Confidence.HIGH,
+        confidence_percent=72,
+        rationale="Only reporting gaps remain.",
+        basis_refs=["G1"],
+    )
+    restored = _round_trip(recommendation)
+    assert restored == recommendation
+    assert restored.confidence_percent == 72
+    assert list(Recommendation.model_fields) == [
+        "decision",
+        "confidence",
+        "confidence_percent",
+        "rationale",
+        "basis_refs",
+    ]
+
+
+def test_recommendation_confidence_percent_is_optional() -> None:
+    recommendation = Recommendation(
+        decision=RecommendationDecision.ACCEPT,
+        confidence=Confidence.HIGH,
+        rationale="Every main claim is Verified.",
+    )
+    assert recommendation.confidence_percent is None
+    assert _round_trip(recommendation) == recommendation
+
+
+@pytest.mark.parametrize("percent", [-1, 101])
+def test_recommendation_rejects_out_of_range_confidence_percent(percent: int) -> None:
+    with pytest.raises(ValidationError):
+        Recommendation(
+            decision=RecommendationDecision.ACCEPT,
+            confidence=Confidence.HIGH,
+            confidence_percent=percent,
+            rationale="Every main claim is Verified.",
+        )
 
 
 def test_quarantine_record_round_trip() -> None:

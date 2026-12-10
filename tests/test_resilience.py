@@ -102,7 +102,7 @@ class _HighConfidenceLLM:
             return response
         recommendation = payload.get("recommendation")
         if isinstance(recommendation, dict):
-            cast(dict[str, Any], recommendation)["confidence"] = "high"
+            cast(dict[str, Any], recommendation)["confidence_percent"] = 85
         return response.model_copy(
             update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
         )
@@ -216,6 +216,7 @@ def test_too_long_summarize_caps_confidence_and_omits_missing_sections(
     recommendation = dossier["recommendation"]
     assert recommendation is not None
     assert recommendation["confidence"] == "medium"
+    assert recommendation["confidence_percent"] == 69
     assert "deterministic extract" in recommendation["rationale"]
     assert "deterministic extract" in dossier["summary"]
     assert dossier["metadata"]["too_long"]["policy"] == "summarize"

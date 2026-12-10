@@ -274,6 +274,7 @@ def _dossier(
         recommendation=Recommendation(
             decision=RecommendationDecision.ACCEPT,
             confidence=Confidence.HIGH,
+            confidence_percent=85,
             rationale="The claim is supported by an independent public resource.",
             basis_refs=["C1"],
         ),
@@ -1322,7 +1323,7 @@ class _PipelineLLM:
                 "questions": [],
                 "recommendation": {
                     "decision": "Major revision",
-                    "confidence": "medium",
+                    "confidence_percent": 55,
                     "rationale": (
                         "One claim is verified; the remaining claims cannot be assessed."
                     ),

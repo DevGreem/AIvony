@@ -304,6 +304,7 @@ class Recommendation(BaseModel):
 
     decision: RecommendationDecision
     confidence: Confidence
+    confidence_percent: int | None = Field(default=None, ge=0, le=100)
     rationale: str
     basis_refs: list[str] = []
 

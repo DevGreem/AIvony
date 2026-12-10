@@ -1,5 +1,5 @@
 {
-  "21ac9c735fc6b241be6b88ea9b36488f3d1b49d4f49b3d78c45b71ff5305cb83": {
+  "1b8351a46f166cc69e343665cfefd9919d1cc9cb7ef2352bc316de063787beb4": {
     "summary": "The synthetic paper supports its descriptive claims with visible spans, but its causal, predictive, and comparative sentences do not meet the policy standard and cannot be assessed.",
     "claim_types": [],
     "evidence_candidates": [
@@ -184,7 +184,7 @@
     "questions": [],
     "recommendation": {
       "decision": "Major revision",
-      "confidence": "medium",
+      "confidence_percent": 55,
       "rationale": "The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.",
       "basis_refs": [
         "C1",
@@ -201,7 +201,7 @@
       }
     ]
   },
-  "a13b66201d9ecfca3c24bf986ddbc4047381c0c7dbb516f7c0b50e0704307176": {
+  "8865e6ed37d2af05152fc17ec6620896042f907341dd73e5a7a32c9bee2d65d8": {
     "summary": "The synthetic paper supports its descriptive claims with visible spans, but its causal, predictive, and comparative sentences do not meet the policy standard and cannot be assessed.",
     "claim_types": [],
     "evidence_candidates": [
@@ -357,7 +357,7 @@
     "questions": [],
     "recommendation": {
       "decision": "Major revision",
-      "confidence": "medium",
+      "confidence_percent": 55,
       "rationale": "The descriptive claims cite visible spans; the causal, predictive, and comparative claims cannot be assessed under the policy matrix.",
       "basis_refs": [
         "C1",

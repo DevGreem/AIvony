@@ -254,7 +254,7 @@ class _Resolver:
 
     def get_policy_version(self, run_id: str) -> str:
         del run_id
-        return "1"
+        return policy_module.POLICY_VERSION
 
     def get_parse_quality(self, run_id: str, paper_id: str) -> list[PageQuality]:
         del run_id, paper_id
@@ -293,11 +293,12 @@ def _dossier(
     recommendation = Recommendation(
         decision=RecommendationDecision.MAJOR_REVISION,
         confidence=_MEDIUM,
+        confidence_percent=55,
         rationale="One main claim cannot be assessed.",
         basis_refs=["C1"],
     )
     return DossierRecord(
-        policy_version="1",
+        policy_version=policy_module.POLICY_VERSION,
         paper_id="mini_paper",
         summary="The report supports one descriptive claim with visible evidence.",
         main_claims=[claim],

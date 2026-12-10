@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from aivony.inspect import EXECUTION_TEMPLATE_ID
-from aivony.policy import POLICY_VERSION, evidence_confidence
+from aivony.policy import CONFIDENCE_FALLBACK_PERCENT, POLICY_VERSION, evidence_confidence
 from aivony.types import (
     BasisCode,
     CheckResult,
@@ -205,10 +205,15 @@ def _contradicted(
 def _recommendation(
     decision: RecommendationDecision,
     confidence: Confidence,
+    *,
+    percent: int | None = None,
 ) -> Recommendation:
     return Recommendation(
         decision=decision,
         confidence=confidence,
+        confidence_percent=(
+            CONFIDENCE_FALLBACK_PERCENT[confidence] if percent is None else percent
+        ),
         rationale="The recommendation follows the policy.",
         basis_refs=["C1", "G1"],
     )
@@ -237,7 +242,7 @@ def _clean_record() -> DossierRecord:
         span=s2,
     )
     return DossierRecord(
-        policy_version="1",
+        policy_version=POLICY_VERSION,
         paper_id="mini_paper",
         title="A synthetic trial",
         summary="The paper reports {{span:S2}} and evaluates the intervention.",
@@ -355,7 +360,7 @@ def test_clean_dossier_passes() -> None:
 
 
 def test_schema_version_mismatch_fails() -> None:
-    record = _clean_record().model_copy(update={"schema_version": "2"})
+    record = _clean_record().model_copy(update={"schema_version": "1"})
     _assert_rule(lint(record, _clean_resolver(), RUN_ID), "schema")
 
 
@@ -943,7 +948,63 @@ def test_type_dispute_record_is_accepted() -> None:
     assert "type_disputes" not in _rule_names(report)
 
 
-def test_high_confidence_for_contradicted_main_fails() -> None:
+def test_recommendation_percent_and_level_mismatch_fails() -> None:
+    record = _clean_record().model_copy(
+        update={
+            "recommendation": _recommendation(
+                RecommendationDecision.MINOR_REVISION,
+                Confidence.MEDIUM,
+                percent=85,
+            )
+        }
+    )
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        "does not match the percentage 85 (high)" in finding.message
+        for finding in report.findings
+        if finding.rule == "confidence"
+    )
+
+
+def test_recommendation_without_a_percent_fails() -> None:
+    recommendation = Recommendation(
+        decision=RecommendationDecision.MINOR_REVISION,
+        confidence=Confidence.HIGH,
+        rationale="Only reporting gaps remain.",
+        basis_refs=["C1", "G1"],
+    )
+    record = _clean_record().model_copy(update={"recommendation": recommendation})
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        finding.rule == "confidence"
+        and finding.message == "recommendation confidence_percent is missing"
+        for finding in report.findings
+    )
+
+
+def test_recommendation_with_an_empty_rationale_fails() -> None:
+    recommendation = _recommendation(
+        RecommendationDecision.MINOR_REVISION,
+        Confidence.HIGH,
+    ).model_copy(update={"rationale": ""})
+    record = _clean_record().model_copy(update={"recommendation": recommendation})
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    _assert_rule(report, "confidence")
+    assert any(
+        finding.rule == "confidence" and finding.message == "recommendation rationale is empty"
+        for finding in report.findings
+    )
+
+
+def test_contradicted_main_with_a_high_percent_passes_the_confidence_rule() -> None:
     _, s2 = _base_spans()
     verdict = _contradicted(
         s2,
@@ -954,11 +1015,17 @@ def test_high_confidence_for_contradicted_main_fails() -> None:
     record = _replace_verdict(_clean_record(), "C2", verdict).model_copy(
         update={
             "recommendation": _recommendation(
-                RecommendationDecision.MAJOR_REVISION, Confidence.HIGH
+                RecommendationDecision.MAJOR_REVISION,
+                Confidence.HIGH,
+                percent=85,
             )
         }
     )
-    _assert_rule(lint(record, _clean_resolver(), RUN_ID), "confidence")
+
+    report = lint(record, _clean_resolver(), RUN_ID)
+
+    assert "confidence" not in _rule_names(report)
+    assert report.ok
 
 
 def test_wrong_recommendation_fails() -> None:
@@ -991,6 +1058,7 @@ def test_unresolved_basis_ref_fails() -> None:
     recommendation = Recommendation(
         decision=RecommendationDecision.MINOR_REVISION,
         confidence=Confidence.HIGH,
+        confidence_percent=85,
         rationale="Only reporting gaps remain.",
         basis_refs=["C404"],
     )
@@ -1026,7 +1094,7 @@ def test_citation_to_quarantine_fails() -> None:
 def test_policy_version_drift_fails() -> None:
     resolver = FakeResolver(
         spans=list(_base_spans()),
-        policy_version="2",
+        policy_version="1",
         parse_quality=[
             PageQuality(file="paper.pdf", page=1, chars=1200),
             PageQuality(file="paper.pdf", page=2, chars=800),
@@ -1149,6 +1217,7 @@ def test_lint_accepts_a_summarized_too_long_record() -> None:
         recommendation=Recommendation(
             decision=RecommendationDecision.MAJOR_REVISION,
             confidence=Confidence.MEDIUM,
+            confidence_percent=55,
             rationale="The review covers only the deterministic extract.",
             basis_refs=[],
         ),
@@ -1185,6 +1254,7 @@ def test_lint_rejects_high_confidence_on_a_too_long_record() -> None:
         recommendation=Recommendation(
             decision=RecommendationDecision.MAJOR_REVISION,
             confidence=Confidence.HIGH,
+            confidence_percent=85,
             rationale="The extract supports the decision.",
             basis_refs=[],
         ),

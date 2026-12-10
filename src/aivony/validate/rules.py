@@ -355,8 +355,8 @@ def check_too_long(context: RuleContext) -> list[ValidationFinding]:
             )
         )
     missing = {section.strip().lower() for section in record.sections_not_assessed}
-    policy = _too_long_policy(record)
-    if policy == "stop":
+    too_long_policy = _too_long_policy(record)
+    if too_long_policy == "stop":
         if record.main_claims or record.evidence_check:
             findings.append(
                 _finding(
@@ -389,14 +389,19 @@ def check_too_long(context: RuleContext) -> list[ValidationFinding]:
                 )
             )
     recommendation = record.recommendation
-    if recommendation is not None and recommendation.confidence is Confidence.HIGH:
-        findings.append(
-            _finding(
-                "too_long",
-                "a too-long recommendation confidence is capped at medium",
-                context,
-            )
+    if recommendation is not None:
+        exceeds_cap = recommendation.confidence is Confidence.HIGH or (
+            recommendation.confidence_percent is not None
+            and recommendation.confidence_percent > policy.confidence_percent_cap(Confidence.MEDIUM)
         )
+        if exceeds_cap:
+            findings.append(
+                _finding(
+                    "too_long",
+                    "a too-long recommendation confidence is capped at medium",
+                    context,
+                )
+            )
     return findings
 
 
@@ -894,12 +899,11 @@ def check_type_disputes(context: RuleContext) -> list[ValidationFinding]:
 
 
 def check_confidence(context: RuleContext) -> list[ValidationFinding]:
-    """Enforce the recommendation and per-claim evidence confidence rubrics."""
+    """Enforce the per-claim evidence confidence and the recommendation percentage."""
     record = context.record
     if _is_system_record(record):
         return []
     findings: list[ValidationFinding] = []
-    verdicts = {entry.claim_id: entry.verdict for entry in record.evidence_check}
     for entry in record.evidence_check:
         verdict = entry.verdict
         expected = _expected_evidence_confidence(verdict)
@@ -927,19 +931,33 @@ def check_confidence(context: RuleContext) -> list[ValidationFinding]:
 
     recommendation = record.recommendation
     if recommendation is not None:
-        expected_recommendation = policy.recommendation_confidence(
-            record.main_claims,
-            verdicts,
-            record.parse_quality,
-        )
-        if recommendation.confidence is not expected_recommendation:
+        percent = recommendation.confidence_percent
+        if percent is None:
             findings.append(
                 _finding(
                     "confidence",
-                    (
-                        f"recommendation confidence {recommendation.confidence.value} does not "
-                        f"match the rubric ({expected_recommendation.value})"
-                    ),
+                    "recommendation confidence_percent is missing",
+                    context,
+                )
+            )
+        else:
+            expected_level = policy.confidence_level(percent)
+            if recommendation.confidence is not expected_level:
+                findings.append(
+                    _finding(
+                        "confidence",
+                        (
+                            f"recommendation confidence {recommendation.confidence.value} does "
+                            f"not match the percentage {percent} ({expected_level.value})"
+                        ),
+                        context,
+                    )
+                )
+        if not recommendation.rationale.strip():
+            findings.append(
+                _finding(
+                    "confidence",
+                    "recommendation rationale is empty",
                     context,
                 )
             )

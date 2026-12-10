@@ -179,7 +179,7 @@ class _OverclaimLLM:
         recommendation = payload.get("recommendation")
         if isinstance(recommendation, dict):
             recommendation["decision"] = "Accept"
-            recommendation["confidence"] = "high"
+            recommendation["confidence_percent"] = 85
         return response.model_copy(
             update={"data": payload, "text": json.dumps(payload, sort_keys=True)}
         )
@@ -286,7 +286,7 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     assert "not_assessed" in summary
     assert "fewer_than_two_dossiers" in summary
     run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
-    assert run_log["versions"]["policy_version"] == "1"
+    assert run_log["versions"]["policy_version"] == "2"
     assert run_log["totals"]["papers"] == 1
     assert run_log["totals"]["published"] == 1
 
@@ -294,9 +294,11 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
         Path(paper.dossier_paths["json"]).read_text(encoding="utf-8")
     )
     assert dossier["paper_id"] == "mini_paper"
-    assert dossier["policy_version"] == "1"
+    assert dossier["policy_version"] == "2"
     assert len(dossier["main_claims"]) == 5
     assert dossier["recommendation"]["decision"] == "Major revision"
+    assert dossier["recommendation"]["confidence"] == "medium"
+    assert dossier["recommendation"]["confidence_percent"] == 55
     assert dossier["excluded_files"]
     assert dossier["metadata"]["instruction_like_count"] == 2
     assert dossier["metadata"]["warnings"]
@@ -306,7 +308,11 @@ def test_service_publishes_dossier_pair(tmp_path: Path, fixture_llm: LLMClient) 
     markdown = Path(paper.dossier_paths["markdown"]).read_text(encoding="utf-8")
     assert "## Summary" in markdown
     assert "## Recommendation" in markdown
+    assert "- **Confidence:** 55% \\(medium\\)" in markdown
     assert "paper.pdf" in markdown
+    index = (out / "index.md").read_text(encoding="utf-8")
+    assert "55% (medium)" in index
+    assert "not a calibrated probability" in index
 
     db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
     try:
@@ -982,13 +988,14 @@ def test_service_synthesizes_an_overclaiming_review(
     recommendation = dossier["recommendation"]
     assert recommendation["decision"] == "Major revision"
     assert recommendation["confidence"] == "medium"
+    assert recommendation["confidence_percent"] == 69
     assert dossier["summary"].startswith("Under the review policy")
     assert "supports its descriptive claims" not in dossier["summary"]
     assert "cannot be assessed" in dossier["summary"]
     assert dossier["excluded_files"]
 
     synthesis = dossier["metadata"]["synthesis"]
-    assert synthesis["policy_version"] == "1"
+    assert synthesis["policy_version"] == "2"
     assert synthesis["summary_regenerated"] is True
     assert synthesis["recommendation_recomputed"] is True
     changed = synthesis["changed_claims"]
@@ -1401,8 +1408,8 @@ def test_service_stores_and_projects_a_trimmed_run_name(
     assert paper.elapsed_ms >= 0
     run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
     assert run_log["name"] == "baseline"
-    assert (out / "index.md").read_text(encoding="utf-8").startswith(
-        "# Paper index: baseline (run)\n"
+    assert (
+        (out / "index.md").read_text(encoding="utf-8").startswith("# Paper index: baseline (run)\n")
     )
     db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
     try:

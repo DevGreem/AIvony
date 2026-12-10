@@ -1,44 +1,31 @@
 """Confidence presentation for the Markdown and UI views.
 
-The dossier JSON keeps the discrete ``low``/``medium``/``high`` enum because the
-policy, the linter, and the schema operate on levels. Rendered views add the
-percentage band of the policy rubric so a reader can see the width of the scale:
+The dossier JSON keeps both the reviewer's integer percentage and the discrete
+``low``/``medium``/``high`` level derived from it. Rendered views show the two
+together so a reader can compare recommendations while the level keeps the
+percentage from being read as a calibrated probability:
 
-- ``low``: 0–40%
-- ``medium``: 40–70%
-- ``high``: 70–100%
-
-These bands are the rubric ranges the policy defines; they are not calibrated
-probabilities and MUST NOT be read as one.
+- ``low``: 0–39
+- ``medium``: 40–69
+- ``high``: 70–100
 """
 
 from __future__ import annotations
 
-from typing import Final
-
 from aivony.types import Confidence
 
-_BANDS: Final[dict[str, str]] = {
-    Confidence.LOW.value: "0–40%",
-    Confidence.MEDIUM.value: "40–70%",
-    Confidence.HIGH.value: "70–100%",
-}
 
+def confidence_display(percent: int | None, level: Confidence | str | None) -> str:
+    """Render ``<percent>% (<level>)``; legacy records fall back to the level.
 
-def confidence_band(value: Confidence | str) -> str | None:
-    """Return the rubric band for a confidence level, or ``None`` if unknown."""
-    return _BANDS.get(str(value))
-
-
-def confidence_label(value: Confidence | str) -> str:
-    """Render a confidence level with its rubric band, e.g. ``medium (40–70%)``.
-
-    An unknown value passes through unchanged so rendering never crashes on a
-    record that validation has not seen yet.
+    A record without a level has nothing to show, and a record without a
+    percentage is a v1 dossier that only carried the level.
     """
-    level = str(value)
-    band = _BANDS.get(level)
-    return level if band is None else f"{level} ({band})"
+    if level is None:
+        return "-"
+    if percent is None:
+        return str(level)
+    return f"{percent}% ({level})"
 
 
-__all__ = ["confidence_band", "confidence_label"]
+__all__ = ["confidence_display"]

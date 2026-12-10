@@ -19,7 +19,7 @@ from aivony.types import (
     EvidenceTier,
     IsolationTier,
     Question,
-    Recommendation,
+    RecommendationDecision,
     ReportingGap,
     TypeDispute,
     VerdictReason,
@@ -67,6 +67,22 @@ class ReviewVerdict(BaseModel):
     conflict_span_ids: list[str] = []
 
 
+class ReviewRecommendation(BaseModel):
+    """A recommendation proposed by the reviewer with its exact percentage.
+
+    The confidence level is not part of the contract: the policy derives it
+    from ``confidence_percent`` so the model can never return an inconsistent
+    pair.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: RecommendationDecision
+    confidence_percent: int = Field(ge=0, le=100)
+    rationale: str
+    basis_refs: list[str] = []
+
+
 class DataCodePlan(BaseModel):
     """What the reviewer would check with the paper's data and code.
 
@@ -98,7 +114,7 @@ class ReviewResponse(BaseModel):
     derived_values: list[DerivedValue] = []
     reporting_gaps: list[ReportingGap] = []
     questions: list[Question] = []
-    recommendation: Recommendation | None = None
+    recommendation: ReviewRecommendation | None = None
 
 
 def review_response_schema() -> dict[str, Any]:

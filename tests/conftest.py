@@ -196,7 +196,7 @@ def review_payload() -> dict[str, Any]:
         "questions": [],
         "recommendation": {
             "decision": "Major revision",
-            "confidence": _MEDIUM,
+            "confidence_percent": 55,
             "rationale": (
                 "The descriptive claims cite visible spans; the causal, predictive, "
                 "and comparative claims cannot be assessed under the policy matrix."

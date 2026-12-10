@@ -17,7 +17,7 @@ from .claims import (
 from .enums import PaperStatus
 from .locators import Locator
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 
 class ClaimVerdict(BaseModel):

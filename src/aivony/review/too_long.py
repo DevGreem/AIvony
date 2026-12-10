@@ -18,10 +18,11 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
+import aivony.policy as policy_module
 from aivony.llm import LLMClient, LLMError
 from aivony.parse import Figure, ParsedDocument, SheetData, Table
 from aivony.review.prompt import PolicyModule, build_review_request
-from aivony.review.schema import ReviewResponse, review_response_schema
+from aivony.review.schema import ReviewRecommendation, ReviewResponse, review_response_schema
 from aivony.types import (
     SCHEMA_VERSION,
     Claim,
@@ -354,19 +355,19 @@ def _decode(response: LLMResponse) -> ReviewResponse:
 
 
 def _capped_recommendation(
-    recommendation: Recommendation | None,
+    recommendation: ReviewRecommendation | None,
 ) -> Recommendation | None:
     """Replace model prose and cap the confidence at ``medium``."""
     if recommendation is None:
         return None
-    confidence = (
-        Confidence.MEDIUM
-        if recommendation.confidence is Confidence.HIGH
-        else recommendation.confidence
+    percent, level = policy_module.capped_recommendation_confidence(
+        recommendation.confidence_percent,
+        Confidence.MEDIUM,
     )
     return Recommendation(
         decision=recommendation.decision,
-        confidence=confidence,
+        confidence=level,
+        confidence_percent=percent,
         rationale=_PARTIAL_RATIONALE,
         basis_refs=[],
     )

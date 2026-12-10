@@ -56,19 +56,26 @@ separates the work into stages with typed records between them:
    type dispute.
 4. **Review.** One structured reviewer call returns evidence candidates,
    provisional verdicts, a data/code plan, reporting gaps, questions, and a
-   recommendation. It does not have the last word.
+   recommendation with an integer confidence percentage (0–100). It does not
+   have the last word.
 5. **Deterministic checks.** A closed set of five templates compares a claim
    with visible tabular data: row count, column sum, rate `n/N`, group
    comparison, and reported delta. At most two checks run per paper. The stage
    makes no model call, runs no code, and uses no network. Statuses are honest:
    `ok`, `not_run`, `failed`, `no_template`, `execution_disabled`.
 6. **Policy synthesis.** A versioned policy recomputes verdict consistency,
-   evidence confidence, the recommendation, and the summary. A matrix-invalid
-   `Verified` becomes `Cannot be assessed` with the matching reason code; a
-   downgraded main claim gets a reporting gap and a question for the authors.
+   per-claim evidence confidence from the cited tiers, the recommendation
+   decision, and the summary. A matrix-invalid `Verified` becomes
+   `Cannot be assessed` with the matching reason code; a downgraded main claim
+   gets a reporting gap and a question for the authors. The reviewer's
+   recommendation percentage is preserved and capped whenever a policy pass
+   recalculates the recommendation (a main value change, a new gap, a check
+   result, or `too_long`); a confidence-only change does not touch the
+   recommendation or the summary.
 7. **Lint and publish.** The linter resolves every placeholder, checks that
-   numbers appear in their cited spans, validates the matrix and confidence
-   mapping, enforces the 150-word summary cap, and rejects citations to
+   numbers appear in their cited spans, validates the matrix and the per-claim
+   confidence mapping, checks the recommendation percentage against its derived
+   level, enforces the 150-word summary cap, and rejects citations to
    quarantined material. A rejected dossier is replaced by a `failed` system
    record plus `validation.json`; the other papers still publish.
 8. **Collection artifacts.** After the paper loop, the run writes `index.md`,
@@ -99,6 +106,10 @@ a single writer with append-only events.
 - **The model proposes; the policy disposes.** Synthesis and lint are
   deterministic and versioned, and every change is recorded in the dossier
   metadata.
+- **Confidence is readable.** The recommendation shows the reviewer's exact
+  percentage with the level derived from it, for example `55% (medium)`. The
+  per-claim evidence level is an internal tier audit and is not rendered in the
+  Markdown dossier.
 - **The artifacts are auditable.** A judge can inspect the dossier, the
   validation report, the debug events, and the run log; a failure is a record,
   not a silent retry.
@@ -144,8 +155,9 @@ paper was recorded as `failed` with `validation_status=validation_failed`; no
 clean dossier was published.
 
 The current `synthesize` pass downgrades that matrix row to `Cannot be assessed`
-with `inference_standard_not_met`, adds a missing-information gap, and recomputes
-the recommendation. The run predates the fix. The residual risk is a later
+with `inference_standard_not_met`, adds a missing-information gap, recomputes
+the recommendation decision, and caps the reviewer's confidence percentage to
+the new level. The run predates the fix. The residual risk is a later
 paper-01 run that avoided the matrix failure by lowering `C1` from `predictive`
 to `descriptive` through a type dispute; that is policy-allowed but debatable and
 must be measured in a prompt iteration. The full report, with claim IDs,
@@ -158,7 +170,9 @@ The baseline paper-01 dossier scores **2.57 / 5.0** on the seven-criterion
 rubric, below the 4.0 threshold. That score is **pre-change** and is not an
 approval. The strongest area is evidence (many resolvable locators); the weakest
 are the summary, data/code use, and questions. No prompt iteration was possible
-because no real run followed the blocked preflight; `PROMPT_VERSION` remains 1.
+because no real run followed the blocked preflight; the measured run used
+`PROMPT_VERSION` 1, while the current tree uses 2 (the reviewer now returns a
+recommendation confidence percentage).
 The candidate improvements are listed in
 [`QUALITY_SCORE.md`](QUALITY_SCORE.md#candidate-improvements). The final score
 is pending the real collection run.

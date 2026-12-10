@@ -6,7 +6,7 @@ import hashlib
 from typing import Any, cast
 
 from aivony.inspect import NO_TEMPLATE_ID, apply_checks
-from aivony.policy import POLICY_VERSION
+from aivony.policy import CONFIDENCE_FALLBACK_PERCENT, POLICY_VERSION
 from aivony.review import synthesize
 from aivony.types import (
     BasisCode,
@@ -148,10 +148,14 @@ def _recommendation(
     confidence: Confidence,
     *,
     basis_refs: list[str] | None = None,
+    percent: int | None = None,
 ) -> Recommendation:
     return Recommendation(
         decision=decision,
         confidence=confidence,
+        confidence_percent=(
+            CONFIDENCE_FALLBACK_PERCENT[confidence] if percent is None else percent
+        ),
         rationale="The model recommendation follows its review.",
         basis_refs=["C1"] if basis_refs is None else basis_refs,
     )
@@ -500,16 +504,19 @@ def test_confidence_is_mapped_and_rationale_rewritten() -> None:
         "Synthesized: the cited paper_table evidence maps to medium confidence."
     )
     assert synthesized.reporting_gaps == []
-    assert synthesized.summary != record.summary
-    assert not any(character.isdigit() for character in synthesized.summary)
-    assert synthesized.recommendation is not None
-    assert synthesized.recommendation.decision is RecommendationDecision.ACCEPT
-    assert synthesized.recommendation.confidence is Confidence.MEDIUM
+    # A confidence-only change must not touch the recommendation or the summary.
+    assert synthesized.summary == record.summary
+    assert synthesized.recommendation == record.recommendation
 
     audit = synthesized.metadata["synthesis"]
     assert isinstance(audit, dict)
+    assert audit["summary_regenerated"] is False
+    assert audit["recommendation_recomputed"] is False
+    assert "recommendation_confidence" not in audit
     changed = cast(list[dict[str, Any]], audit["changed_claims"])
     assert changed[0]["claim_id"] == "C1"
+    assert changed[0]["prior_value"] == "Verified"
+    assert changed[0]["new_value"] == "Verified"
     assert changed[0]["prior_confidence"] == "high"
     assert changed[0]["new_confidence"] == "medium"
     assert changed[0]["reason"] == "confidence_recomputed"
@@ -537,6 +544,73 @@ def test_accept_is_recomputed_to_major_revision() -> None:
     assert synthesized.recommendation is not None
     assert synthesized.recommendation.decision is RecommendationDecision.MAJOR_REVISION
     assert synthesized.recommendation.confidence is Confidence.MEDIUM
+    assert synthesized.recommendation.confidence_percent == 69
+
+
+def test_reviewer_percent_above_the_cap_is_capped_and_recorded() -> None:
+    span = _span("S20", "Biomarker X predicts response to the treatment.")
+    claim = _claim("C1", ClaimType.PREDICTIVE, span, central=True)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.OUT_OF_SAMPLE,
+                confidence=Confidence.HIGH,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.ACCEPT,
+            Confidence.HIGH,
+            percent=90,
+        ),
+    )
+
+    synthesized = synthesize(record)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 69
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_confidence"] == {
+        "prior_percent": 90,
+        "new_percent": 69,
+        "cap": 69,
+    }
+
+
+def test_reviewer_percent_below_the_cap_is_preserved() -> None:
+    span = _span("S21", "Biomarker X predicts response to the treatment.")
+    claim = _claim("C1", ClaimType.PREDICTIVE, span, central=True)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.OUT_OF_SAMPLE,
+                confidence=Confidence.HIGH,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.ACCEPT,
+            Confidence.MEDIUM,
+            percent=55,
+        ),
+    )
+
+    synthesized = synthesize(record)
+
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert "recommendation_confidence" not in audit
 
 
 def test_metadata_records_the_policy_changes() -> None:
@@ -570,7 +644,15 @@ def test_metadata_records_the_policy_changes() -> None:
         "summary_regenerated": True,
         "recommendation_recomputed": True,
         "questions_added": ["GS1"],
+        "recommendation_confidence": {
+            "prior_percent": 85,
+            "new_percent": 69,
+            "cap": 69,
+        },
     }
+    assert synthesized.recommendation is not None
+    assert synthesized.recommendation.confidence_percent == 69
+    assert synthesized.recommendation.confidence is Confidence.MEDIUM
 
 
 def test_second_pass_is_a_no_op() -> None:
@@ -818,6 +900,7 @@ def test_policy_fallback_is_recomputed_even_without_other_changes() -> None:
     assert recommendation is not None
     assert recommendation.decision is RecommendationDecision.MINOR_REVISION
     assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
     assert recommendation.basis_refs == ["C1"]
     assert recommendation.rationale == (
         "The reviewer response omitted a recommendation; the review policy computed this "
@@ -826,7 +909,8 @@ def test_policy_fallback_is_recomputed_even_without_other_changes() -> None:
     assert synthesized.metadata["recommendation_source"] == "policy_fallback"
     audit = synthesized.metadata["synthesis"]
     assert isinstance(audit, dict)
-    assert audit["recommendation_recomputed"] is True
+    assert audit["recommendation_recomputed"] is False
+    assert "recommendation_confidence" not in audit
     assert _report(synthesized, _Resolver([span])) == []
 
 
@@ -859,9 +943,77 @@ def test_policy_fallback_recomputes_after_a_non_ok_check() -> None:
     assert recommendation is not None
     assert recommendation.decision is RecommendationDecision.MAJOR_REVISION
     assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
     assert recommendation.basis_refs == ["C1"]
     assert synthesized.metadata["recommendation_source"] == "policy_fallback"
     audit = synthesized.metadata["synthesis"]
     assert isinstance(audit, dict)
-    assert audit["recommendation_recomputed"] is True
+    assert audit["recommendation_recomputed"] is False
     assert _report(synthesized, _Resolver([span])) == []
+
+
+def test_policy_fallback_second_pass_is_a_no_op_and_keeps_metadata() -> None:
+    span = _span("S22", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=_recommendation(
+            RecommendationDecision.ACCEPT,
+            Confidence.LOW,
+            percent=20,
+        ),
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+
+    first = synthesize(record)
+    second = synthesize(first)
+
+    assert second is first
+    audit = first.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert audit["recommendation_confidence"] == {
+        "prior_percent": 20,
+        "new_percent": 55,
+        "cap": 69,
+    }
+    assert second.metadata["synthesis"] == audit
+    recommendation = second.recommendation
+    assert recommendation is not None
+    assert recommendation.decision is RecommendationDecision.ACCEPT
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55
+
+
+def test_policy_fallback_without_a_prior_percent_records_no_cap() -> None:
+    span = _span("S23", "The paper reports an association between the score and diabetes.")
+    claim = _claim("C1", ClaimType.DESCRIPTIVE, span)
+    prior = _recommendation(RecommendationDecision.ACCEPT, Confidence.HIGH).model_copy(
+        update={"confidence_percent": None}
+    )
+    record = _record(
+        [claim],
+        [
+            _verified(
+                [_evidence(span, EvidenceTier.PAPER_TABLE)],
+                basis=BasisCode.INTERNAL_CONSISTENCY,
+                confidence=Confidence.MEDIUM,
+            )
+        ],
+        recommendation=prior,
+    ).model_copy(update={"metadata": {"recommendation_source": "policy_fallback"}})
+
+    synthesized = synthesize(record)
+
+    audit = synthesized.metadata["synthesis"]
+    assert isinstance(audit, dict)
+    assert "recommendation_confidence" not in audit
+    recommendation = synthesized.recommendation
+    assert recommendation is not None
+    assert recommendation.confidence is Confidence.MEDIUM
+    assert recommendation.confidence_percent == 55

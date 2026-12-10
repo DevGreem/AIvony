@@ -8,7 +8,9 @@ and never changes a verdict. A non-ok supplementary check does not downgrade a
 ``Verified`` claim whose cited evidence already satisfies the matrix; the check
 is recorded under ``metadata["checks"]["not_applied_due_to_existing_evidence"]``.
 Every main-verdict change is recorded in ``metadata["checks"]`` (including the
-prior verdict) and marks confidence stale.
+prior verdict) and marks confidence stale. A recomputed recommendation keeps the
+reviewer's confidence percentage and records any cap under
+``metadata["checks"]["recommendation_confidence"]``.
 """
 
 from __future__ import annotations
@@ -228,6 +230,7 @@ def apply_checks(
     ]
     recommendation = record.recommendation
     recommendation_recomputed = False
+    recommendation_confidence: dict[str, Any] | None = None
     if recommendation is not None and (verdict_changes or new_gaps or evidence_added):
         recomputed = _recompute_recommendation(
             record,
@@ -235,11 +238,13 @@ def apply_checks(
             gaps,
             verdict_changes,
             new_gaps,
-            main_downgraded,
         )
         if recomputed is not None:
             recommendation = recomputed
             recommendation_recomputed = True
+            recommendation_confidence = _recommendation_confidence_metadata(
+                record.recommendation, recomputed
+            )
 
     summary = record.summary
     if main_changed:
@@ -261,6 +266,8 @@ def apply_checks(
         "recommendation_recomputed": recommendation_recomputed,
         "not_applied_due_to_existing_evidence": _not_applied_meta(not_applied),
     }
+    if recommendation_confidence is not None:
+        checks_meta["recommendation_confidence"] = recommendation_confidence
     metadata: dict[str, Any] = dict(record.metadata)
     metadata["checks"] = checks_meta
     section = _merged_section(record.data_code_check, resolved_checks)
@@ -579,19 +586,20 @@ def _recompute_recommendation(
     gaps: list[ReportingGap],
     verdict_changes: list[dict[str, Any]],
     new_gaps: list[str],
-    main_downgraded: bool,
 ) -> Recommendation | None:
-    """Recompute the recommendation and confidence after a check change."""
+    """Recompute the recommendation and cap the reviewer percentage after a check."""
     decision = policy_module.recommendation_for(record.main_claims, verdicts, [], gaps)
     if decision is None:
         return None
-    confidence = policy_module.recommendation_confidence(
+    level = policy_module.recommendation_confidence(
         record.main_claims,
         verdicts,
         record.parse_quality,
     )
-    if main_downgraded and _CONFIDENCE_ORDER[confidence] > _CONFIDENCE_ORDER[Confidence.MEDIUM]:
-        confidence = Confidence.MEDIUM
+    prior_percent = (
+        None if record.recommendation is None else record.recommendation.confidence_percent
+    )
+    percent, level = policy_module.capped_recommendation_confidence(prior_percent, level)
     changed = [str(change["claim_id"]) for change in verdict_changes]
     existing = [] if record.recommendation is None else record.recommendation.basis_refs
     basis_refs: list[str] = list(
@@ -607,10 +615,28 @@ def _recompute_recommendation(
         rationale = _EVIDENCE_RATIONALE
     return Recommendation(
         decision=decision,
-        confidence=confidence,
+        confidence=level,
+        confidence_percent=percent,
         rationale=rationale,
         basis_refs=basis_refs,
     )
+
+
+def _recommendation_confidence_metadata(
+    prior: Recommendation | None,
+    current: Recommendation,
+) -> dict[str, Any] | None:
+    """Record a reviewer percentage cap when a check changes the percentage."""
+    prior_percent = None if prior is None else prior.confidence_percent
+    new_percent = current.confidence_percent
+    if new_percent is None or new_percent == prior_percent:
+        return None
+    confidence = current.confidence
+    return {
+        "prior_percent": prior_percent,
+        "new_percent": new_percent,
+        "cap": policy_module.confidence_percent_cap(confidence),
+    }
 
 
 def _merged_section(base: DataCodeCheck, checks: list[CheckResult]) -> DataCodeCheck:

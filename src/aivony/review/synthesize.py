@@ -4,10 +4,10 @@ The reviewer proposes verdicts, evidence confidence, and a recommendation. This
 pass applies the versioned Review Policy to the structured record: it downgrades
 ``Verified`` verdicts without a matrix row, infers the conservative descriptive
 basis when the reviewer omitted it, recomputes evidence confidence from the
-cited tiers, and, when a main claim changes, recomputes the recommendation and
-replaces an overtaken summary. It never calls a model, adds evidence, changes a
-claim type, or fabricates a check. Every change is recorded under
-``metadata["synthesis"]`` (and an inferred basis under
+cited tiers, and, when a main claim's verdict value changes or a new gap appears,
+recomputes the recommendation and replaces an overtaken summary. It never calls
+a model, adds evidence, changes a claim type, or fabricates a check. Every change
+is recorded under ``metadata["synthesis"]`` (and an inferred basis under
 ``metadata["basis_fallback"]``) so the transformation is auditable, and a second
 pass over the result makes no further changes.
 """
@@ -63,12 +63,6 @@ _SYNTHESIS_SUMMARY: Final[str] = (
     "stands. The structured verdicts, evidence references, and reporting gaps record "
     "which claims fell short and why."
 )
-_CONFIDENCE_SUMMARY: Final[str] = (
-    "Under the review policy, the evidence confidence for one or more main claims was "
-    "adjusted to match the cited evidence tiers. The structured verdicts and evidence "
-    "references record the basis for that adjustment, and the recommendation follows "
-    "the policy."
-)
 _RECOMMENDATION_RATIONALE: Final[str] = (
     "Synthesized: one or more main claims could not be assessed under the evidence "
     "matrix; the recommendation follows the policy."
@@ -103,6 +97,8 @@ _GAP_TEXT_BY_REASON: Final[dict[VerdictReason, str]] = {
 class SynthesisPolicy(PolicyModule, Protocol):
     """The policy API the synthesis pass needs beyond prompt rendering."""
 
+    CONFIDENCE_FALLBACK_PERCENT: dict[Confidence, int]
+
     def verified_allowed(
         self,
         claim_type: ClaimType,
@@ -135,6 +131,22 @@ class SynthesisPolicy(PolicyModule, Protocol):
         """Return the recommendation confidence for the record."""
         ...
 
+    def confidence_level(self, percent: int) -> Confidence:
+        """Return the level derived from an integer percentage."""
+        ...
+
+    def confidence_percent_cap(self, level: Confidence) -> int:
+        """Return the maximum percentage allowed for a level."""
+        ...
+
+    def capped_recommendation_confidence(
+        self,
+        percent: int | None,
+        level: Confidence,
+    ) -> tuple[int, Confidence]:
+        """Cap a reviewer percentage to a level and return the effective pair."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class _Change:
@@ -155,8 +167,10 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
     Matrix-invalid ``Verified`` verdicts become ``Cannot be assessed`` with a
     policy reason code, except that a descriptive claim whose omitted basis has
     a single safe value records ``internal_consistency`` instead. Evidence
-    confidence is mapped from the cited tiers, and a main-claim change
-    recomputes the recommendation and summary. Resolvable
+    confidence is mapped from the cited tiers; a main-claim verdict value change
+    or a new gap recomputes the recommendation and, for a value change, replaces
+    the summary. A confidence-only change is audited but touches neither the
+    recommendation nor the summary. Resolvable
     evidence references are kept so the downgrade stays auditable, and each
     downgraded claim gets a reporting gap. A recommendation the reviewer omitted
     (``metadata["recommendation_source"] == "policy_fallback"``) is always
@@ -241,21 +255,31 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
 
     new_questions = _questions_from_gaps(gaps, record.questions)
     questions = [*record.questions, *(question for _, question in new_questions)]
-    if not changes and not new_questions and not policy_fallback and not basis_fallbacks:
-        return record
+    if not changes and not new_questions and not basis_fallbacks:
+        if not policy_fallback:
+            return record
+        if _fallback_recommendation(record, entries, gaps, active) == record.recommendation:
+            # The previous pass already wrote this fallback and its audit
+            # metadata; a second pass must not replace it.
+            return record
 
-    changed_ids = {change.claim_id for change in changes}
-    main_changed = bool(changed_ids & main_ids)
+    main_value_changed = bool(
+        {change.claim_id for change in changes if change.prior_value is not change.new_value}
+        & main_ids
+    )
     main_downgraded = any(change.downgraded and change.claim_id in main_ids for change in changes)
 
     recommendation = record.recommendation
     recommendation_recomputed = False
+    recommendation_confidence: dict[str, Any] | None = None
     if policy_fallback:
         recomputed = _fallback_recommendation(record, entries, gaps, active)
         if recomputed is not None:
             recommendation = recomputed
-            recommendation_recomputed = True
-    elif recommendation is not None and (main_changed or new_gaps):
+            recommendation_confidence = _recommendation_confidence_metadata(
+                record.recommendation, recomputed, active
+            )
+    elif recommendation is not None and (main_value_changed or new_gaps):
         recomputed = _recompute_recommendation(
             record,
             entries,
@@ -269,13 +293,11 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
         if recomputed is not None:
             recommendation = recomputed
             recommendation_recomputed = True
+            recommendation_confidence = _recommendation_confidence_metadata(
+                record.recommendation, recomputed, active
+            )
 
-    if main_downgraded:
-        summary = _SYNTHESIS_SUMMARY
-    elif main_changed:
-        summary = _CONFIDENCE_SUMMARY
-    else:
-        summary = record.summary
+    summary = _SYNTHESIS_SUMMARY if main_value_changed else record.summary
 
     metadata: dict[str, Any] = dict(record.metadata)
     if basis_fallbacks:
@@ -283,7 +305,7 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             "claim_ids": [item["claim_id"] for item in basis_fallbacks],
             "changes": basis_fallbacks,
         }
-    metadata["synthesis"] = {
+    synthesis: dict[str, Any] = {
         "policy_version": active.POLICY_VERSION,
         "changed_claims": [
             {
@@ -296,10 +318,13 @@ def synthesize(record: DossierRecord, policy: PolicyModule | None = None) -> Dos
             }
             for change in changes
         ],
-        "summary_regenerated": main_changed,
+        "summary_regenerated": main_value_changed,
         "recommendation_recomputed": recommendation_recomputed,
         "questions_added": [gap_id for gap_id, _ in new_questions],
     }
+    if recommendation_confidence is not None:
+        synthesis["recommendation_confidence"] = recommendation_confidence
+    metadata["synthesis"] = synthesis
 
     return record.model_copy(
         update={
@@ -540,13 +565,16 @@ def _fallback_recommendation(
     basis_refs = [claim.id for claim in record.main_claims if claim.is_main]
     if not basis_refs:
         basis_refs = [claim.id for claim in record.main_claims]
+    level = policy.recommendation_confidence(
+        record.main_claims,
+        verdicts,
+        record.parse_quality,
+    )
+    percent = policy.CONFIDENCE_FALLBACK_PERCENT[level]
     return Recommendation(
         decision=decision,
-        confidence=policy.recommendation_confidence(
-            record.main_claims,
-            verdicts,
-            record.parse_quality,
-        ),
+        confidence=policy.confidence_level(percent),
+        confidence_percent=percent,
         rationale=_POLICY_FALLBACK_RATIONALE,
         basis_refs=basis_refs,
     )
@@ -572,19 +600,41 @@ def _recompute_recommendation(
     decision = policy.recommendation_for(record.main_claims, verdicts, [], gaps)
     if decision is None:
         return None
-    confidence = policy.recommendation_confidence(
+    level = policy.recommendation_confidence(
         record.main_claims,
         verdicts,
         record.parse_quality,
     )
+    prior_percent = (
+        None if record.recommendation is None else record.recommendation.confidence_percent
+    )
+    percent, level = policy.capped_recommendation_confidence(prior_percent, level)
     changed_main = [change.claim_id for change in changes if change.claim_id in main_ids]
     basis_refs = list(dict.fromkeys([*changed_main, *(gap.id for gap in new_gaps)]))
     return Recommendation(
         decision=decision,
-        confidence=confidence,
+        confidence=level,
+        confidence_percent=percent,
         rationale=_RECOMMENDATION_RATIONALE if main_downgraded else _GENERAL_RATIONALE,
         basis_refs=basis_refs,
     )
+
+
+def _recommendation_confidence_metadata(
+    prior: Recommendation | None,
+    current: Recommendation,
+    policy: SynthesisPolicy,
+) -> dict[str, Any] | None:
+    """Record a reviewer percentage cap when synthesis changes the percentage."""
+    prior_percent = None if prior is None else prior.confidence_percent
+    new_percent = current.confidence_percent
+    if prior_percent is None or new_percent is None or new_percent == prior_percent:
+        return None
+    return {
+        "prior_percent": prior_percent,
+        "new_percent": new_percent,
+        "cap": policy.confidence_percent_cap(current.confidence),
+    }
 
 
 __all__ = ["synthesize"]

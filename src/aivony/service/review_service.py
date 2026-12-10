@@ -2739,6 +2739,7 @@ def _index_entry(
             reason=None,
             recommendation=None,
             recommendation_confidence=None,
+            recommendation_confidence_percent=None,
             verified=None,
             contradicted=None,
             cannot_assess=None,
@@ -2759,6 +2760,9 @@ def _index_entry(
         recommendation=recommendation.decision.value if recommendation is not None else None,
         recommendation_confidence=(
             recommendation.confidence.value if recommendation is not None else None
+        ),
+        recommendation_confidence_percent=(
+            recommendation.confidence_percent if recommendation is not None else None
         ),
         verified=counts[0],
         contradicted=counts[1],

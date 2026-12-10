@@ -110,13 +110,16 @@ because the dossier is lint-clean.
 
 **Narration:**
 
-> Every claim has an ID, a type, a verdict, a reason, a basis, and a confidence.
-> The descriptive claim `C1` is verified by a visible abstract span. The causal
+> Every claim has an ID, a type, a verdict, a reason, and a basis. The
+> descriptive claim `C1` is verified by a visible abstract span. The causal
 > and predictive claims `C2` and `C3` are `Cannot be assessed`: the paper reports
 > an association, but it does not provide a randomized comparison or an
 > out-of-sample evaluation. The data section says execution is disabled instead
-> of pretending a number was checked. The excluded-files table shows the
-> correction that never reached the reviewer.
+> of pretending a number was checked. The recommendation carries the reviewer's
+> exact confidence percentage and the level derived from it, for example
+> `55% (medium)`; claim-level confidence stays in the JSON as an internal
+> evidence audit and is not shown in the table. The excluded-files table shows
+> the correction that never reached the reviewer.
 
 ### 2:20–2:35 — Deterministic data checks
 
@@ -142,11 +145,13 @@ the five templates and at the `execution_disabled` line in the mock dossier.
 
 > The reviewer proposes; the policy decides. A predictive claim cannot be
 > verified on the paper's own table; it needs independent, author, or processed
-> data with an out-of-sample basis. The linter checks that matrix, the confidence
-> mapping, the recommendation, every locator, and the summary length. In the
+> data with an out-of-sample basis. The linter checks that matrix, the per-claim
+> confidence mapping, the recommendation decision, the recommendation percentage
+> and its derived level, every locator, and the summary length. In the
 > documented failure, the reviewer recommended acceptance; the linter rejected
 > the dossier and the run published a failed record instead. The current
-> synthesis pass downgrades that row before lint.
+> synthesis pass downgrades that row before lint, preserves the reviewer's
+> percentage, and caps it whenever a policy pass recalculates the recommendation.
 
 ### 3:00–3:20 — Quarantine
 

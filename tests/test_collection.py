@@ -208,6 +208,7 @@ def _dossier(
             else Recommendation(
                 decision=recommendation,
                 confidence=Confidence.MEDIUM,
+                confidence_percent=55,
                 rationale="Structured recommendation.",
                 basis_refs=["C1"],
             )

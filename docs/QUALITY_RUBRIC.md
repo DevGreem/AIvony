@@ -96,7 +96,9 @@ Evidence to read: `main_claims` in `dossier.json`, `claims_typed` and
 
 Every verdict must cite a resolvable locator and relevant evidence. The evidence
 tier and basis must satisfy the policy matrix, and `evidence_confidence` must
-match the tier mapping.
+match the tier mapping. The per-claim level is an internal evidence audit: it
+stays in `dossier.json`, the store, and the `validation.json` findings, and it is
+not rendered in `dossier.md`. There is no per-claim percentage.
 
 | Score | Descriptor |
 | ---: | --- |
@@ -107,7 +109,9 @@ match the tier mapping.
 | 5 | Decisive evidence for the key claims: independent or author data where required, contradictions handled explicitly, and every confidence derived from the tier. |
 
 Evidence to read: `evidence_check` and each verdict's `evidence_refs`,
-`validation.json` confidence findings, and at least three source spans.
+`validation.json` confidence findings, each verdict's `evidence_confidence` in
+`dossier.json` (it is not shown in the Markdown dossier), and at least three
+source spans.
 
 ## Criterion 4 — Data and code
 
@@ -160,17 +164,22 @@ and code.
 
 ## Criterion 7 — Recommendation
 
-The recommendation must follow the policy function, the confidence must match
-the rubric, and the rationale must cite the claims and gaps that drove the
-decision.
+The decision must follow the deterministic policy function. The confidence is
+the reviewer's integer percentage (0–100) with the level derived from it by code
+(`low` 0–39, `medium` 40–69, `high` 70–100), and the rationale must cite the
+claims and gaps that drove the decision. A high percentage next to a main
+`Contradicted` claim is not forced to `low` and is not a confidence finding by
+itself: judge the **decision** against the policy. If the percentage is
+inconsistent with its derived level or the rationale is empty, that is a linter
+finding.
 
 | Score | Descriptor |
 | ---: | --- |
-| 1 | Contradicts the policy or the verdicts; confidence is invented. |
+| 1 | Contradicts the policy or the verdicts; the confidence is missing, outside 0–100, or inconsistent with its derived level; no rationale. |
 | 2 | Plausible decision but boilerplate rationale; key claims or gaps omitted. |
 | 3 | Policy-consistent decision, but the rationale is generic or the basis is incomplete. |
-| 4 | Consistent decision and confidence, with a specific rationale tied to the main claims. |
-| 5 | Fully justified: decision, confidence, and basis are correct and complete, and the reader can see exactly which claims and gaps produced it. |
+| 4 | Consistent decision and a percentage with its derived level, with a specific rationale tied to the main claims. |
+| 5 | Fully justified: decision, confidence percentage and derived level, and basis are correct and complete, and the reader can see exactly which claims and gaps produced it. |
 
 Evidence to read: `recommendation`, the main claims, the gaps, and the policy
 recommendation rule in [`docs/design/aivony.md`](design/aivony.md#recommendation-function).

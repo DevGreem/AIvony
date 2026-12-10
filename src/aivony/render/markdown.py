@@ -18,7 +18,7 @@ from aivony.types import (
     locator_human,
 )
 
-from .confidence import confidence_label
+from .confidence import confidence_display
 from .escaping import escape_cell, escape_inline
 from .placeholders import PlaceholderError, PlaceholderResolver, expand_text
 
@@ -69,8 +69,8 @@ def _main_claims_section(record: DossierRecord, resolver: PlaceholderResolver) -
     verdicts = {entry.claim_id: entry.verdict for entry in record.evidence_check}
     lines.extend(
         [
-            "| ID | Claim | Type | Main/central | Verdict | Reason | Basis | Confidence |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| ID | Claim | Type | Main/central | Verdict | Reason | Basis |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for claim in record.main_claims:
@@ -79,13 +79,12 @@ def _main_claims_section(record: DossierRecord, resolver: PlaceholderResolver) -
         role = _role(claim)
         claim_type = claim.claim_type.value if claim.claim_type is not None else "-"
         if verdict is None:
-            verdict_cells = ("not assessed", "-", "-", "-")
+            verdict_cells = ("not assessed", "-", "-")
         else:
             verdict_cells = (
                 verdict.value.value,
                 verdict.reason_code.value,
                 verdict.basis_code.value,
-                confidence_label(verdict.evidence_confidence),
             )
         cells = [
             claim.id,
@@ -117,11 +116,6 @@ def _evidence_section(record: DossierRecord, resolver: PlaceholderResolver) -> l
                 f"- **Verdict:** {escape_inline(entry.verdict.value.value)}",
                 f"- **Reason:** {escape_inline(entry.verdict.reason_code.value)}",
                 f"- **Basis:** {escape_inline(entry.verdict.basis_code.value)}",
-                (
-                    "- **Evidence confidence:** "
-                    f"{escape_inline(confidence_label(entry.verdict.evidence_confidence))} — "
-                    f"{_inline(entry.verdict.evidence_confidence_rationale, record, resolver)}"
-                ),
             ]
         )
         if entry.verdict.basis_refs:
@@ -363,10 +357,11 @@ def _recommendation_section(record: DossierRecord, resolver: PlaceholderResolver
     recommendation = record.recommendation
     if recommendation is None:
         return [*lines, "_No recommendation._", ""]
+    confidence = confidence_display(recommendation.confidence_percent, recommendation.confidence)
     lines.extend(
         [
             f"- **Decision:** {escape_inline(recommendation.decision.value)}",
-            f"- **Confidence:** {escape_inline(confidence_label(recommendation.confidence))}",
+            f"- **Confidence:** {escape_inline(confidence)}",
             f"- **Rationale:** {_inline(recommendation.rationale, record, resolver)}",
         ]
     )
