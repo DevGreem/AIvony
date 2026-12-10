@@ -21,6 +21,7 @@ from .claims import (
     VerdictRecord,
     VisionNeed,
 )
+from .control import CancelToken
 from .dossier import (
     SCHEMA_VERSION,
     ClaimVerdict,
@@ -79,6 +80,15 @@ from .locators import (
     locator_to_json,
     validate_locator,
 )
+from .reasoning import (
+    MAX_REASONING_CHARS_PER_ARTIFACT,
+    MAX_REASONING_CHARS_PER_CALL,
+    REASONING_SCHEMA_VERSION,
+    ProgressSink,
+    ReasoningArtifact,
+    ReasoningCall,
+    ReasoningProgress,
+)
 from .resources import FetchRecord, ResourceCard, ResourceIdentifier, ResourceSlice, ResourceTable
 from .run import (
     AppConfig,
@@ -117,10 +127,14 @@ __all__ = [
     "MAX_EXECUTION_ENTRIES",
     "MAX_EXECUTION_OUTPUT_CHARS",
     "MAX_EXECUTION_OUTPUT_LINES",
+    "MAX_REASONING_CHARS_PER_ARTIFACT",
+    "MAX_REASONING_CHARS_PER_CALL",
+    "REASONING_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "AppConfig",
     "BasisCode",
     "Budget",
+    "CancelToken",
     "Caps",
     "CheckResult",
     "CheckStatus",
@@ -162,10 +176,14 @@ __all__ = [
     "PageSpan",
     "PaperRecord",
     "PaperStatus",
+    "ProgressSink",
     "ProviderConfig",
     "QuantitativeClaim",
     "QuarantineRecord",
     "Question",
+    "ReasoningArtifact",
+    "ReasoningCall",
+    "ReasoningProgress",
     "Recommendation",
     "RecommendationDecision",
     "ReportingGap",

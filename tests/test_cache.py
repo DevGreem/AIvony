@@ -48,7 +48,10 @@ def _request() -> LLMRequest:
     )
 
 
-def _completion() -> dict[str, object]:
+def _completion(reasoning: str | None = None) -> dict[str, object]:
+    message: dict[str, object] = {"role": "assistant", "content": '{"summary": "cached"}'}
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
     return {
         "id": "chatcmpl-cache",
         "object": "chat.completion",
@@ -57,7 +60,7 @@ def _completion() -> dict[str, object]:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": '{"summary": "cached"}'},
+                "message": message,
                 "finish_reason": "stop",
             }
         ],
@@ -114,6 +117,103 @@ def test_cache_miss_then_hit_makes_one_provider_request(
     assert PROMPT not in raw
     assert TEST_KEY not in raw
     assert '"messages"' not in raw
+
+
+def test_cache_write_failure_does_not_fail_the_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    cache = ResponseCache(tmp_path / "cache")
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion())
+
+    def fail_put(key: str, entry: CacheEntry) -> Path:
+        # An unencodable string (for example a lone surrogate) raises a
+        # ValueError from ``json.dump``; the completion must survive it.
+        raise ValueError(f"cannot encode cache entry {key!r}")
+
+    monkeypatch.setattr(cache, "put", fail_put)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            http_client=http_client,
+            cache=cache,
+        )
+        response = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 1
+    assert response.text == '{"summary": "cached"}'
+    assert response.call.cache_hit is False
+    assert list(cache.root.glob("*.json")) == []
+
+
+def test_reasoning_round_trips_through_the_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_CACHE_KEY", TEST_KEY)
+    cache = ResponseCache(tmp_path / "cache")
+    requests = {"count": 0}
+    trace = "step-by-step reasoning"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(200, json=_completion(trace))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            http_client=http_client,
+            cache=cache,
+        )
+        first = client.complete(Role.REVIEWER, _request())
+
+    assert first.reasoning == trace
+    entries = list(cache.root.glob("*.json"))
+    assert len(entries) == 1
+    raw = entries[0].read_text(encoding="utf-8")
+    payload: object = json.loads(raw)
+    assert isinstance(payload, dict)
+    assert payload["reasoning"] == trace
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(tmp_path),
+            http_client=http_client,
+            cache=cache,
+        )
+        second = client.complete(Role.REVIEWER, _request())
+
+    assert requests["count"] == 1
+    assert second.call.cache_hit is True
+    assert second.reasoning == trace
+
+
+def test_legacy_cache_entry_without_reasoning_is_a_valid_hit(tmp_path: Path) -> None:
+    cache = ResponseCache(tmp_path / "cache")
+    key = "legacy-entry"
+    entry = CacheEntry(
+        text='{"summary": "old"}',
+        data={"summary": "old"},
+        finish_reason="stop",
+        provider_model_version="stub-model-2026-01-01",
+    )
+    path = cache.put(key, entry)
+    legacy = entry.to_json()
+    _ = legacy.pop("reasoning")
+    _ = path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    read = cache.get(key)
+
+    assert read is not None
+    assert read.reasoning == ""
+    assert read.text == entry.text
+    assert path.exists()
 
 
 def test_no_cache_client_calls_the_provider_every_time(

@@ -12,15 +12,25 @@ from __future__ import annotations
 
 import html
 import json
+import threading
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, cast
 from uuid import uuid4
 
-from aivony.types import RunHistoryEntry
+from pydantic import ValidationError
+
+from aivony.types import (
+    CancelToken,
+    ProgressSink,
+    ReasoningArtifact,
+    ReasoningProgress,
+    RunHistoryEntry,
+)
 
 if TYPE_CHECKING:
     from aivony.service import PaperResult, RunResult
@@ -28,10 +38,18 @@ if TYPE_CHECKING:
 # A dossier with a very large citation table is still readable; the cap only
 # stops one pathological artifact from freezing the browser.
 _MAX_ARTIFACT_CHARS = 2_000_000
+# The service's stable stop reason for a user-requested stop. The UI boundary
+# keeps its own copy instead of importing the service package.
+STOPPED_BY_USER: Final[str] = "stopped_by_user"
 # Mirrors ``aivony.service.preflight.VISION_MIN_CONTEXT``. The UI boundary
 # stays dependency-free, so the bound is duplicated instead of imported.
 VISION_MIN_CONTEXT: Final[int] = 4096
 _DEFAULT_PROVIDER_MAX_CONTEXT: Final[int] = 128000
+
+# The run session keeps at most this many live reasoning events so a long run
+# cannot grow the UI memory without bound. Older events are dropped in favour
+# of the newest ones.
+LIVE_EVENT_CAP = 200
 
 # The published execution artifact is frozen at this schema version. An
 # unknown version is rendered as unavailable instead of guessed.
@@ -47,7 +65,13 @@ class ReviewServiceLike(Protocol):
 
     def resolve_out(self, folder: str | Path) -> Path: ...
 
-    def start(self, folder: str | Path) -> RunResult: ...
+    def start(
+        self,
+        folder: str | Path,
+        *,
+        progress: ProgressSink | None = None,
+        cancel: CancelToken | None = None,
+    ) -> RunResult: ...
 
 
 class ServiceFactory(Protocol):
@@ -232,6 +256,37 @@ class ChecksView:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningCallView:
+    """One captured reasoning trace, rendered as plain text by the screen.
+
+    ``model`` is optional because a provider may omit it; the screen decides
+    how to display a missing model.
+    """
+
+    role: str
+    model: str | None
+    text: str
+    reasoning_tokens: int
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningView:
+    """The reasoning traces published for one paper or the whole run.
+
+    ``available`` is ``False`` when no artifact was published, the file is
+    malformed, or no call was recorded; the screen then renders ``note``
+    instead of inventing content.
+    """
+
+    available: bool
+    calls: tuple[ReasoningCallView, ...]
+    truncated: bool
+    note: str | None
+    path: str
+
+
+@dataclass(frozen=True, slots=True)
 class ExecutionEntryView:
     """One recorded paper-code execution, bounded for display.
 
@@ -284,6 +339,7 @@ class PaperView:
     json_artifact: Artifact
     validation: Artifact
     checks: ChecksView
+    reasoning: ReasoningView
     executions: ExecutionsView
     sections_not_assessed: tuple[str, ...] = ()
 
@@ -295,6 +351,7 @@ class RunView:
     run_id: str
     out_dir: str
     exit_code: int
+    stop_reason: str | None
     status: str
     errors: tuple[str, ...]
     papers: tuple[PaperView, ...]
@@ -305,6 +362,7 @@ class RunView:
     vision: str | None
     cache_hits: int
     debug_paths: tuple[str, ...]
+    collection_reasoning: ReasoningView
 
     def paper(self, paper_id: str) -> PaperView | None:
         """Return the view for ``paper_id`` or ``None`` when it is unknown."""
@@ -363,6 +421,16 @@ class RunOptions:
     too_long_policy: str = "stop"
 
 
+def _empty_progress_queue() -> SimpleQueue[ReasoningProgress]:
+    """Typed factory for the thread-safe live event queue."""
+    return SimpleQueue()
+
+
+def _empty_live_events() -> list[ReasoningProgress]:
+    """Typed factory for the UI-side live event history."""
+    return []
+
+
 @dataclass(slots=True)
 class RunSession:
     """One run known to this UI process.
@@ -371,6 +439,13 @@ class RunSession:
     history session is a published run discovered under the output root; it has
     no in-memory result until the run page loads it, so ``status_hint`` carries
     the status recorded in ``run_log.json`` (or ``published`` for older runs).
+
+    ``progress`` is the thread-safe queue the worker writes to through
+    ``push_progress``; ``live`` is the UI-side bounded history filled by
+    ``drain_progress`` on the browser thread. ``cancel_event`` is the
+    cooperative stop flag handed to the service: setting it only asks the
+    worker to stop at its next safe point, so a run that has already finished
+    is unaffected.
     """
 
     ui_id: str
@@ -382,6 +457,10 @@ class RunSession:
     error: ErrorView | None = None
     history: bool = False
     status_hint: str | None = None
+    progress: SimpleQueue[ReasoningProgress] = field(default_factory=_empty_progress_queue)
+    live: list[ReasoningProgress] = field(default_factory=_empty_live_events)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_requested: bool = False
 
     @property
     def status(self) -> str:
@@ -404,6 +483,27 @@ class RunSession:
     def fail(self, error: ErrorView) -> None:
         """Attach a start or load failure; the run never produced a view."""
         self.error = error
+
+    def push_progress(self, event: ReasoningProgress) -> None:
+        """Queue one live event from the run thread; the UI drains it later."""
+        self.progress.put(event)
+
+    def request_cancel(self) -> None:
+        """Ask the worker to stop at the next safe point."""
+        self.cancel_requested = True
+        self.cancel_event.set()
+
+    def drain_progress(self) -> None:
+        """Move queued events into ``live`` on the UI thread, keeping the newest."""
+        while True:
+            try:
+                event = self.progress.get_nowait()
+            except Empty:
+                break
+            self.live.append(event)
+        overflow = len(self.live) - LIVE_EVENT_CAP
+        if overflow > 0:
+            del self.live[:overflow]
 
 
 def _empty_runs() -> dict[str, RunSession]:
@@ -664,13 +764,14 @@ def build_run_view(result: RunResult) -> RunView:
     the UI read an arbitrary local file.
     """
     base = Path(result.out_dir).expanduser()
-    papers = tuple(_paper_view(paper, base) for paper in result.papers)
+    papers = tuple(_paper_view(paper, base, result.run_id) for paper in result.papers)
     run_log = read_artifact(base / "run_log.json", base, label="Run log")
     cost, vision = _optional_run_values(run_log)
     return RunView(
         run_id=result.run_id,
         out_dir=str(base),
         exit_code=result.exit_code,
+        stop_reason=result.stop_reason,
         status=_run_status(result),
         errors=tuple(result.errors),
         papers=papers,
@@ -685,6 +786,89 @@ def build_run_view(result: RunResult) -> RunView:
         vision=vision,
         cache_hits=result.cache_hits,
         debug_paths=_debug_paths(base),
+        collection_reasoning=build_reasoning_view(
+            base / ".reasoning" / "collection.json",
+            base,
+            label="Collection summary reasoning",
+            expected_run_id=result.run_id,
+            expected_paper_id=None,
+        ),
+    )
+
+
+def build_reasoning_view(
+    path: Path,
+    base: Path,
+    *,
+    label: str,
+    expected_run_id: str | None = None,
+    expected_paper_id: str | None = None,
+) -> ReasoningView:
+    """Read and validate one published reasoning artifact.
+
+    A missing, out-of-tree, malformed, or empty artifact degrades to an
+    unavailable view with an explicit note; this function never raises. When
+    ``expected_run_id`` is given, an artifact that belongs to another run also
+    degrades to an unavailable view, so a copied file is never shown under the
+    wrong run. ``expected_paper_id=None`` selects a collection artifact and
+    requires the artifact to carry no paper id; to read a paper artifact, pass
+    that paper's identifier, and an artifact whose paper id differs degrades to
+    an unavailable view as well.
+    """
+    artifact = read_artifact(path, base, label=label)
+    artifact_path = artifact.path or str(path)
+    if artifact.text is None:
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note=artifact.note,
+            path=artifact_path,
+        )
+    try:
+        document = ReasoningArtifact.model_validate_json(artifact.text)
+    except (ValidationError, ValueError, TypeError):
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: the reasoning artifact is malformed",
+            path=artifact_path,
+        )
+    if (expected_run_id is not None and document.run_id != expected_run_id) or (
+        # The collection artifact must carry no paper id at all.
+        expected_paper_id != document.paper_id
+    ):
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: the reasoning artifact belongs to another run or paper",
+            path=artifact_path,
+        )
+    if not document.calls:
+        return ReasoningView(
+            available=False,
+            calls=(),
+            truncated=False,
+            note="not available: no reasoning was recorded",
+            path=artifact_path,
+        )
+    return ReasoningView(
+        available=True,
+        calls=tuple(
+            ReasoningCallView(
+                role=call.role,
+                model=call.model,
+                text=call.reasoning,
+                reasoning_tokens=call.reasoning_tokens,
+                truncated=call.truncated,
+            )
+            for call in document.calls
+        ),
+        truncated=document.truncated,
+        note=None,
+        path=artifact_path,
     )
 
 
@@ -739,7 +923,7 @@ def escape_markdown(text: str) -> str:
     return html.escape(text, quote=False)
 
 
-def _paper_view(paper: PaperResult, base: Path) -> PaperView:
+def _paper_view(paper: PaperResult, base: Path, run_id: str) -> PaperView:
     """Build one paper view from the result and its published dossier files."""
     paths = dict(paper.dossier_paths)
     markdown = _dossier_artifact(paths, "markdown", base, label=f"{paper.paper_id} dossier")
@@ -766,6 +950,13 @@ def _paper_view(paper: PaperResult, base: Path) -> PaperView:
         json_artifact=json_artifact,
         validation=validation,
         checks=_checks_view(json_artifact),
+        reasoning=build_reasoning_view(
+            base / ".reasoning" / "papers" / f"{paper.paper_id}.json",
+            base,
+            label=f"{paper.paper_id} reasoning",
+            expected_run_id=run_id,
+            expected_paper_id=paper.paper_id,
+        ),
         executions=build_executions_view(executions),
         sections_not_assessed=_sections_not_assessed(json_artifact),
     )
@@ -1058,7 +1249,9 @@ def _debug_paths(base: Path) -> tuple[str, ...]:
 
 
 def _run_status(result: RunResult) -> str:
-    """Map papers and the exit code to complete, partial, or failed."""
+    """Map a user stop, the papers, and the exit code to the run status."""
+    if result.stop_reason == STOPPED_BY_USER:
+        return "stopped"
     failed = [paper for paper in result.papers if paper.status != "ok"]
     if not failed and result.exit_code == 0:
         return "complete"
@@ -1078,6 +1271,8 @@ def _text_attribute(error: BaseException, name: str) -> str:
 
 
 __all__ = [
+    "LIVE_EVENT_CAP",
+    "STOPPED_BY_USER",
     "Artifact",
     "ChecksView",
     "ConfigField",
@@ -1089,6 +1284,8 @@ __all__ = [
     "ExecutionEntryView",
     "ExecutionsView",
     "PaperView",
+    "ReasoningCallView",
+    "ReasoningView",
     "ReviewServiceLike",
     "RunHistory",
     "RunHistoryEntry",
@@ -1099,6 +1296,7 @@ __all__ = [
     "UiState",
     "build_config_summary",
     "build_executions_view",
+    "build_reasoning_view",
     "build_run_view",
     "clip_output_lines",
     "escape_markdown",

@@ -468,6 +468,9 @@ class LLMResponse(BaseModel):
     text: str
     data: dict[str, Any] | None = None
     tool_calls: list[LLMToolCall] = []
+    # Normalized reasoning trace. It is optional metadata: it is excluded from
+    # the prompt hash and never stored in ``LLMCall``, the debug log, or errors.
+    reasoning: str = ""
     prompt_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0

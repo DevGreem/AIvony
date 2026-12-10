@@ -124,6 +124,7 @@ from aivony.types import (
     SCHEMA_VERSION,
     AppConfig,
     Budget,
+    CancelToken,
     CheckResult,
     CheckStatus,
     Claim,
@@ -143,6 +144,7 @@ from aivony.types import (
     PageSpan,
     PaperRecord,
     PaperStatus,
+    ProgressSink,
     ResourceCard,
     ResourceSlice,
     Role,
@@ -160,7 +162,7 @@ from aivony.validate.rules import validate_collection_summary
 
 from .config import config_hash
 from .debug_log import DebugLog
-from .errors import PreflightError
+from .errors import PreflightError, RunCancelled
 from .executions import (
     EXECUTION_ARTIFACT_FILENAME,
     build_execution_artifact,
@@ -174,6 +176,7 @@ from .preflight import (
     tool_loop_role,
     vision_role_configured,
 )
+from .reasoning import ReasoningRecorder
 
 _EXECUTION_CONSENT_DISABLED = "disabled"
 _EXECUTION_CONSENT_ALLOWED = "allowed"
@@ -207,6 +210,7 @@ _DEFAULT_OUT_ROOT: Path = _DEFAULT_AIVONY_ROOT / "out"
 _RUN_ID_ATTEMPTS = 16
 _STOPPED_BY_BUDGET = "stopped_by_budget"
 _STOPPED_BY_DEADLINE = "stopped_by_deadline"
+_STOPPED_BY_USER = "stopped_by_user"
 # A short quarantine body (a single cell, a heading) would match ordinary prompt
 # text and make the guard reject legitimate requests, so only bodies this long
 # are registered.
@@ -274,6 +278,24 @@ class _BudgetedClient:
             raise
         self._budget.record(response.call)
         return response
+
+
+class _CancelableClient:
+    """Refuse to start a model call once the user asked to stop the run.
+
+    The token is checked before delegating, never after: a call already in
+    flight finishes and is recorded, and only the next call is refused.
+    """
+
+    def __init__(self, delegate: LLMClient, cancel: CancelToken | None) -> None:
+        self._delegate: LLMClient = delegate
+        self._cancel: CancelToken | None = cancel
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Raise ``RunCancelled`` before a new call when the token is set."""
+        if self._cancel is not None and self._cancel.is_set():
+            raise RunCancelled(_STOPPED_BY_USER)
+        return self._delegate.complete(role, request)
 
 
 class _QuarantineArmedClient:
@@ -543,6 +565,8 @@ class ReviewService:
         checks_enabled: bool = True,
         execution_consent: str | None = None,
         vision_enabled: bool | None = None,
+        progress: ProgressSink | None = None,
+        cancel: CancelToken | None = None,
     ) -> RunResult:
         """Review every paper in ``folder`` and return the run outcome.
 
@@ -551,7 +575,12 @@ class ReviewService:
         ``execution_consent`` is ``None`` when the user passed no execution
         flag; a new run then records ``disabled`` and a resumed run keeps the
         consent already stored in its manifest. ``vision_enabled`` overrides the
-        constructor toggle for this call; ``None`` keeps it.
+        constructor toggle for this call; ``None`` keeps it. ``progress``, when
+        set, receives one event per recorded reasoning call as it happens; it
+        runs on the run's thread and must return quickly. ``cancel``, when set,
+        is polled before each paper, before each model call, and once after the
+        last paper; a cancelled run stops cleanly, publishes the partial
+        results, and returns exit code 3 even when every paper was reviewed.
 
         Raises:
             PreflightError: if the configuration, keys, capabilities, input
@@ -720,7 +749,13 @@ class ReviewService:
             assert paths is not None
             budget = _RunBudget(budget_config, self._config)
             recorder = CallRecorder(repository, paths.run_id, debug_log)
-            client = _BudgetedClient(self._client(recorder), budget)
+            reasoning = ReasoningRecorder(
+                self._client(recorder),
+                paths.out_dir,
+                paths.run_id,
+                on_reasoning=progress,
+            )
+            client = _CancelableClient(_BudgetedClient(reasoning, budget), cancel)
             dossiers: list[DossierRecord] = []
             processed: set[str] = set()
             stop_detail: str | None = None
@@ -739,12 +774,17 @@ class ReviewService:
                             dossiers.append(dossier)
                             processed.add(paper.paper_id)
                             continue
+                if cancel is not None and cancel.is_set():
+                    stop_reason = _STOPPED_BY_USER
+                    stop_detail = "the user stopped the run"
+                    break
                 reason = budget.stop_reason()
                 if reason is not None:
                     stop_reason = reason
                     stop_detail = budget.detail(reason)
                     break
                 recorder.begin_paper(paper.paper_id)
+                reasoning.begin_paper(paper.paper_id)
                 try:
                     result, error, dossier = self._review_paper(
                         repository,
@@ -756,6 +796,11 @@ class ReviewService:
                         debug_log,
                         replace_existing=resumed,
                     )
+                except RunCancelled:
+                    stop_reason = _STOPPED_BY_USER
+                    stop_detail = "the user stopped the run"
+                    errors.append(f"{paper.paper_id}: {_STOPPED_BY_USER}")
+                    break
                 except BudgetExceeded as stop:
                     stop_reason = stop.reason
                     stop_detail = stop.detail
@@ -786,11 +831,24 @@ class ReviewService:
                         dossier_paths={},
                     )
                 )
-            if stop_reason is not None and stop_detail is not None:
+            # A stop requested while the last paper's final call was in flight
+            # must still mark the run stopped: every paper can be published and
+            # the loop still ends with an active token and no recorded reason.
+            if cancel is not None and cancel.is_set() and stop_reason is None:
+                stop_reason = _STOPPED_BY_USER
+                stop_detail = "the user stopped the run"
+                errors.append(f"run stopped: {_STOPPED_BY_USER}: {stop_detail}")
+            elif stop_reason is not None and stop_detail is not None:
                 errors.append(f"run stopped: {stop_reason}: {stop_detail}")
 
             exit_code = _exit_code(results)
+            if stop_reason == _STOPPED_BY_USER:
+                exit_code = 3
             status = _run_status(results)
+            # A user stop is never a complete run, even when every paper was
+            # already published before the token was observed.
+            if stop_reason == _STOPPED_BY_USER and status == RunStatus.COMPLETE:
+                status = RunStatus.PARTIAL
             repository.set_run_status(paths.run_id, status, _now())
             repository.insert_event(
                 paths.run_id,
@@ -807,7 +865,14 @@ class ReviewService:
                     "run_stopped",
                     {"reason": stop_reason, "detail": stop_detail},
                 )
+            if stop_reason == _STOPPED_BY_USER:
+                repository.insert_event(
+                    paths.run_id,
+                    "run_cancelled",
+                    {"detail": stop_detail},
+                )
             recorder.begin_run_scope()
+            reasoning.begin_run_scope()
             artifacts = self._publish_collection_artifacts(
                 repository,
                 paths,
@@ -1403,6 +1468,8 @@ class ReviewService:
             if report.ok:
                 phase = "repair"
                 dossier = repair(dossier, resolver)
+        except RunCancelled:
+            raise
         except QuotaExceeded:
             raise
         except BudgetExceeded:
@@ -2015,6 +2082,10 @@ class ReviewService:
                 Role.SUMMARIZER,
                 build_summary_request(derivation.record, successful, run_id=paths.run_id),
             )
+        except RunCancelled:
+            # The papers are already published; a stopped run must still get
+            # its deterministic collection summary instead of losing artifacts.
+            return fallback(_STOPPED_BY_USER)
         except (LLMError, ProviderKeyError, ProviderConfigError) as error:
             return fallback(_summarizer_failure_reason(error))
         except Exception as error:  # noqa: BLE001 - the run must not fail for the summarizer

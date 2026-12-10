@@ -9,11 +9,13 @@ import httpx
 import pytest
 
 from aivony.llm.gateway import LLMError, OpenAICompatibleClient, prompt_hash
+from aivony.llm.reasoning import extract_reasoning, truncate_reasoning
 from aivony.types import (
     AppConfig,
     LLMCall,
     LLMMessage,
     LLMRequest,
+    LLMResponse,
     LLMToolCall,
     LLMToolSpec,
     ProviderConfig,
@@ -69,7 +71,11 @@ def _completion_payload(
     output_tokens: int = 7,
     reasoning_tokens: int = 3,
     image_tokens: int = 2,
+    message_extra: dict[str, object] | None = None,
 ) -> dict[str, object]:
+    message: dict[str, object] = {"role": "assistant", "content": content}
+    if message_extra is not None:
+        message.update(message_extra)
     return {
         "id": "chatcmpl-test",
         "object": "chat.completion",
@@ -78,7 +84,7 @@ def _completion_payload(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
+                "message": message,
                 "finish_reason": finish_reason,
             }
         ],
@@ -113,6 +119,28 @@ def _error_response(status: int) -> httpx.Response:
             }
         },
     )
+
+
+def _complete_with_message_extra(
+    monkeypatch: pytest.MonkeyPatch,
+    message_extra: dict[str, object],
+) -> tuple[LLMResponse, list[LLMCall]]:
+    """Complete one text request whose assistant message carries extra fields."""
+    monkeypatch.setenv("TEST_GATEWAY_KEY", TEST_KEY)
+    calls: list[LLMCall] = []
+    payload = _completion_payload("plain answer", message_extra=message_extra)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = OpenAICompatibleClient(
+            _config(),
+            call_sink=calls.append,
+            http_client=http_client,
+        )
+        response = client.complete(Role.REVIEWER, _request())
+    return response, calls
 
 
 def test_prompt_hash_default_mode_matches_the_recorded_fixtures() -> None:
@@ -189,6 +217,97 @@ def test_success_normalizes_response_and_records_one_call(
     assert call.created_at
     assert PROMPT_BODY not in repr(call)
     assert TEST_KEY not in repr(call)
+
+
+def test_reasoning_content_is_captured_and_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, calls = _complete_with_message_extra(
+        monkeypatch,
+        {"reasoning_content": "  first line\nsecond line  "},
+    )
+
+    assert response.text == "plain answer"
+    assert response.reasoning == "first line\nsecond line"
+    assert len(calls) == 1
+    assert "reasoning" not in LLMCall.model_fields
+    assert "first line" not in repr(calls[0])
+    assert "first line" not in repr(response.call)
+
+
+def test_reasoning_field_is_used_without_reasoning_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, calls = _complete_with_message_extra(
+        monkeypatch,
+        {"reasoning": "fallback trace"},
+    )
+
+    assert response.reasoning == "fallback trace"
+    assert len(calls) == 1
+    assert "fallback trace" not in repr(calls[0])
+
+
+def test_absent_reasoning_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, calls = _complete_with_message_extra(monkeypatch, {})
+
+    assert response.reasoning == ""
+    assert len(calls) == 1
+
+
+def test_reasoning_list_parts_are_joined(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, _ = _complete_with_message_extra(
+        monkeypatch,
+        {"reasoning_content": [{"text": "alpha"}, "beta", {"text": 7}, 5]},
+    )
+
+    assert response.reasoning == "alpha\nbeta"
+
+
+def test_long_reasoning_is_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    long_text = "x" * 64_001
+    response, _ = _complete_with_message_extra(
+        monkeypatch,
+        {"reasoning_content": long_text},
+    )
+
+    assert response.reasoning == long_text[:64_000] + "\n[reasoning truncated]"
+
+
+def test_reasoning_does_not_change_the_prompt_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without, calls_without = _complete_with_message_extra(monkeypatch, {})
+    with_reasoning, calls_with = _complete_with_message_extra(
+        monkeypatch,
+        {"reasoning_content": "private reasoning"},
+    )
+
+    expected = prompt_hash(_request(), "stub-model")
+    assert without.call.prompt_hash == with_reasoning.call.prompt_hash == expected
+    assert calls_without[0].prompt_hash == calls_with[0].prompt_hash == expected
+
+
+def test_extract_reasoning_ignores_unknown_shapes() -> None:
+    class Broken:
+        @property
+        def reasoning_content(self) -> object:
+            raise RuntimeError("boom")
+
+    assert extract_reasoning(object()) == ""
+    assert extract_reasoning(Broken()) == ""
+    assert extract_reasoning({"reasoning_content": "not an attribute"}) == ""
+    assert extract_reasoning(type("M", (), {"reasoning_content": 3, "reasoning": "ok"})()) == "ok"
+
+
+def test_truncate_reasoning_boundary() -> None:
+    at_limit = "y" * 64_000
+
+    assert truncate_reasoning(at_limit) == (at_limit, False)
+    assert truncate_reasoning(at_limit + "z") == (
+        at_limit + "\n[reasoning truncated]",
+        True,
+    )
 
 
 def test_auth_failure_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:

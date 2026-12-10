@@ -8,12 +8,14 @@ SQLite: the UI's service-only boundary is what is under test.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
 from aivony.service import PaperResult, RunResult
-from aivony.types import RunHistoryEntry
+from aivony.types import ReasoningCall, ReasoningProgress, RunHistoryEntry
 from aivony.ui.state import (
+    LIVE_EVENT_CAP,
     Artifact,
     ErrorView,
     RunOptions,
@@ -70,6 +72,7 @@ def _run(
     exit_code: int = 0,
     errors: list[str] | None = None,
     cache_hits: int = 0,
+    stop_reason: str | None = None,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -79,6 +82,84 @@ def _run(
         exit_code=exit_code,
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
+        stop_reason=stop_reason,
+    )
+
+
+def _reasoning_call(
+    call_id: str,
+    *,
+    role: str = "reviewer",
+    model: str | None = "model-a",
+    reasoning: str = "thought",
+    reasoning_tokens: int = 0,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one reasoning call payload."""
+    return {
+        "call_id": call_id,
+        "role": role,
+        "provider_id": "provider-a",
+        "model": model,
+        "created_at": "2026-12-09T10:00:00+00:00",
+        "reasoning": reasoning,
+        "reasoning_tokens": reasoning_tokens,
+        "truncated": truncated,
+    }
+
+
+def _reasoning_artifact(
+    calls: list[dict[str, Any]],
+    *,
+    run_id: str = "run",
+    paper_id: str | None = None,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    """Build one reasoning artifact payload."""
+    return {
+        "run_id": run_id,
+        "paper_id": paper_id,
+        "truncated": truncated,
+        "calls": calls,
+    }
+
+
+def _write_reasoning(out: Path, name: str, payload: dict[str, Any] | str) -> Path:
+    """Write a reasoning artifact under ``.reasoning/`` in the run directory."""
+    if name == "collection":
+        path = out / ".reasoning" / "collection.json"
+    else:
+        path = out / ".reasoning" / "papers" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    _ = path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _progress(
+    call_id: str,
+    *,
+    paper_id: str | None = "paper",
+    role: str = "reviewer",
+    model: str | None = "model-a",
+    reasoning: str = "thought",
+    reasoning_tokens: int = 0,
+    truncated: bool = False,
+) -> ReasoningProgress:
+    """Build one live reasoning event."""
+    return ReasoningProgress(
+        run_id="run",
+        paper_id=paper_id,
+        call=ReasoningCall(
+            call_id=call_id,
+            role=role,
+            provider_id="provider-a",
+            model=model,
+            created_at="2026-12-09T10:00:00+00:00",
+            reasoning=reasoning,
+            reasoning_tokens=reasoning_tokens,
+            truncated=truncated,
+        ),
     )
 
 
@@ -220,6 +301,30 @@ def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> No
     assert bad is not None
     assert bad.error == "model_unavailable"
     assert bad.markdown.available
+
+
+def test_stopped_run_keeps_the_published_papers_and_reports_stopped(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(
+        _run(
+            out,
+            [_paper("paper", dossier_paths=dossier)],
+            exit_code=3,
+            errors=["run stopped: stopped_by_user: the user stopped the run"],
+            stop_reason="stopped_by_user",
+        )
+    )
+
+    assert view.status == "stopped"
+    assert view.stop_reason == "stopped_by_user"
+    assert view.exit_code == 3
+    assert view.errors == ("run stopped: stopped_by_user: the user stopped the run",)
+    assert view.papers[0].status == "ok"
+    assert view.papers[0].markdown.available
 
 
 def test_all_failed_run_is_failed(tmp_path: Path) -> None:
@@ -735,6 +840,82 @@ def test_ui_state_history_does_not_duplicate_a_live_run(tmp_path: Path) -> None:
     assert len(state) == 1
 
 
+def test_run_session_drains_progress_in_order(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+    first = _progress("call-1")
+    second = _progress("call-2", paper_id=None)
+
+    assert session.live == []
+
+    session.push_progress(first)
+    session.push_progress(second)
+
+    # The worker only enqueues; nothing is visible until the UI thread drains.
+    assert session.live == []
+
+    session.drain_progress()
+
+    assert session.live == [first, second]
+
+    # An empty queue is a no-op and keeps the already drained events.
+    session.drain_progress()
+
+    assert session.live == [first, second]
+
+
+def test_run_session_keeps_only_the_newest_live_events(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+
+    for index in range(120):
+        session.push_progress(_progress(f"call-{index}"))
+    session.drain_progress()
+    total = LIVE_EVENT_CAP + 50
+    for index in range(120, total):
+        session.push_progress(_progress(f"call-{index}"))
+    session.drain_progress()
+
+    assert len(session.live) == LIVE_EVENT_CAP
+    assert session.live[0].call.call_id == f"call-{total - LIVE_EVENT_CAP}"
+    assert session.live[-1].call.call_id == f"call-{total - 1}"
+
+
+def test_run_session_request_cancel_sets_the_event(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    state = UiState()
+    session = state.create(
+        folder="/tmp/paper",
+        options=RunOptions(mock=True),
+        out_dir=str(out),
+    )
+
+    assert isinstance(session.cancel_event, threading.Event)
+    assert not session.cancel_requested
+    assert not session.cancel_event.is_set()
+
+    session.request_cancel()
+
+    assert session.cancel_requested
+    assert session.cancel_event.is_set()
+
+    # The request is idempotent: a second click changes nothing.
+    session.request_cancel()
+
+    assert session.cancel_requested
+    assert session.cancel_event.is_set()
+
+
 def test_debug_artifacts_are_named_but_not_read(tmp_path: Path) -> None:
     out = tmp_path / "run"
     out.mkdir()
@@ -830,6 +1011,202 @@ def test_config_summary_tolerates_mistyped_tables() -> None:
     assert summary.providers == ()
     assert summary.roles == ()
     assert {item.value for item in summary.caps} == {"not set"}
+
+
+def test_paper_reasoning_reads_calls_in_order(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "alpha")
+    _ = _write_reasoning(
+        out,
+        "alpha",
+        _reasoning_artifact(
+            [
+                _reasoning_call(
+                    "call-1",
+                    role="reviewer",
+                    model="model-a",
+                    reasoning="first thought",
+                    reasoning_tokens=12,
+                ),
+                _reasoning_call(
+                    "call-2",
+                    role="inspector",
+                    model=None,
+                    reasoning="second thought",
+                    truncated=True,
+                ),
+            ],
+            paper_id="alpha",
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("alpha", dossier_paths=dossier)]))
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available
+    assert reasoning.note is None
+    assert reasoning.truncated is False
+    assert reasoning.path.endswith(".reasoning/papers/alpha.json")
+    assert [call.role for call in reasoning.calls] == ["reviewer", "inspector"]
+    assert reasoning.calls[0].model == "model-a"
+    assert reasoning.calls[0].text == "first thought"
+    assert reasoning.calls[0].reasoning_tokens == 12
+    assert reasoning.calls[0].truncated is False
+    assert reasoning.calls[1].model is None
+    assert reasoning.calls[1].text == "second thought"
+    assert reasoning.calls[1].truncated is True
+
+
+def test_collection_reasoning_is_read_from_the_run_root(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    out.mkdir()
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "collection",
+        _reasoning_artifact([_reasoning_call("call-1", role="summarizer")], paper_id=None),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    assert view.collection_reasoning.available
+    assert view.collection_reasoning.note is None
+    assert view.collection_reasoning.path.endswith(".reasoning/collection.json")
+    assert [call.role for call in view.collection_reasoning.calls] == ["summarizer"]
+
+
+def test_missing_reasoning_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.truncated is False
+    assert reasoning.note is not None
+    assert "was not published" in reasoning.note
+    assert "reasoning/papers/paper.json" in reasoning.path
+
+
+def test_malformed_reasoning_degrades_without_raising(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    payloads = (
+        "{not json",
+        json.dumps({"run_id": "run", "calls": [{"call_id": "only"}]}),
+        json.dumps({"run_id": "run", "unexpected": True}),
+    )
+
+    for payload in payloads:
+        _ = _write_reasoning(out, "paper", payload)
+        view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+        reasoning = view.papers[0].reasoning
+        assert reasoning.available is False
+        assert reasoning.calls == ()
+        assert reasoning.note == "not available: the reasoning artifact is malformed"
+
+
+def test_empty_reasoning_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(out, "paper", _reasoning_artifact([], paper_id="paper"))
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == "not available: no reasoning was recorded"
+
+
+def test_truncated_reasoning_flag_is_copied(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact(
+            [_reasoning_call("call-1", truncated=True)],
+            paper_id="paper",
+            truncated=True,
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available
+    assert reasoning.truncated is True
+    assert reasoning.calls[0].truncated is True
+
+
+def test_reasoning_from_another_run_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact(
+            [_reasoning_call("call-1")],
+            run_id="another-run",
+            paper_id="paper",
+        ),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
+
+
+def test_reasoning_for_another_paper_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "paper",
+        _reasoning_artifact([_reasoning_call("call-1")], paper_id="another-paper"),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.papers[0].reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
+
+
+def test_collection_reasoning_with_a_paper_id_is_not_available(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    _ = _write_reasoning(
+        out,
+        "collection",
+        _reasoning_artifact([_reasoning_call("call-1", role="summarizer")], paper_id="paper"),
+    )
+
+    view = build_run_view(_run(out, [_paper("paper", dossier_paths=dossier)]))
+
+    reasoning = view.collection_reasoning
+
+    assert reasoning.available is False
+    assert reasoning.calls == ()
+    assert reasoning.note == (
+        "not available: the reasoning artifact belongs to another run or paper"
+    )
 
 
 def _vision_document(**provider_overrides: Any) -> dict[str, Any]:
