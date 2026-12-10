@@ -169,6 +169,7 @@ def test_factory_forwards_execution_vision_and_resolution(
             manifest=None,
             out=None,
             debug=False,
+            name="baseline",
             no_cache=True,
             execution_consent="allowed",
             vision_enabled=True,
@@ -188,6 +189,7 @@ def test_factory_forwards_execution_vision_and_resolution(
     assert captured[0]["resolve_enabled"] is True
     assert captured[0]["too_long_policy"] == "summarize"
     assert captured[0]["no_cache"] is True
+    assert captured[0]["name"] == "baseline"
 
 
 def test_factory_reloads_the_configuration_for_each_run(

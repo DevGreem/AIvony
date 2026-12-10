@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,6 +24,7 @@ from aivony.types import (
     RunLogTokens,
     RunLogTotals,
     RunLogVersions,
+    elapsed_ms,
 )
 
 
@@ -51,6 +51,7 @@ def build_run_log(
 
     return RunLog(
         run_id=str(run_row["run_id"]),
+        name=_optional_str(run_row["name"]),
         status=str(run_row["status"]),
         versions=RunLogVersions(
             schema_version=str(run_row["schema_version"]),
@@ -198,7 +199,7 @@ def _papers(connection: sqlite3.Connection, run_id: str) -> list[RunLogPaper]:
                 validation_status=_optional_str(row["validation_status"]),
                 started_at=started_at,
                 ended_at=ended_at,
-                elapsed_ms=_elapsed_ms(started_at, ended_at),
+                elapsed_ms=elapsed_ms(started_at, ended_at),
                 cost_usd=_optional_float(row["cost_usd"]),
             )
         )
@@ -225,18 +226,6 @@ def _totals(calls: list[RunLogCall], papers: list[RunLogPaper]) -> RunLogTotals:
         cost_paid_usd=_sum_optional([call.cost_paid_usd for call in calls]),
         cost_usd=_sum_optional([paper.cost_usd for paper in papers]),
     )
-
-
-def _elapsed_ms(started_at: str, ended_at: str | None) -> int | None:
-    """Return elapsed milliseconds, or ``None`` when a timestamp is unusable."""
-    if ended_at is None:
-        return None
-    try:
-        start = datetime.fromisoformat(started_at)
-        end = datetime.fromisoformat(ended_at)
-    except ValueError:
-        return None
-    return max(0, int((end - start).total_seconds() * 1000))
 
 
 def _sum_optional(values: list[float | None]) -> float | None:

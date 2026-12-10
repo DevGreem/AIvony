@@ -140,15 +140,16 @@ class Repository:
             _ = conn.execute(
                 """
                 INSERT INTO runs (
-                    run_id, schema_version, pipeline_version, policy_version,
+                    run_id, name, schema_version, pipeline_version, policy_version,
                     prompt_version, git_commit, config_hash, manifest_path,
                     execution_consent, vision_enabled, resolve_enabled,
                     allow_in_repo, too_long_policy, budget_json, providers_json,
                     roles_json, input_hashes_json, started_at, ended_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     manifest.run_id,
+                    manifest.name,
                     manifest.schema_version,
                     manifest.pipeline_version,
                     manifest.policy_version,
@@ -186,6 +187,7 @@ class Repository:
             roles[Role(key)] = RoleConfig.model_validate(payload)
         return RunManifest(
             run_id=str(row["run_id"]),
+            name=_optional_str(row["name"]),
             schema_version=str(row["schema_version"]),
             pipeline_version=str(row["pipeline_version"]),
             policy_version=str(row["policy_version"]),

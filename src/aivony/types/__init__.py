@@ -91,6 +91,7 @@ from .reasoning import (
 )
 from .resources import FetchRecord, ResourceCard, ResourceIdentifier, ResourceSlice, ResourceTable
 from .run import (
+    MAX_RUN_NAME_CHARS,
     AppConfig,
     Budget,
     Caps,
@@ -118,6 +119,8 @@ from .run import (
     RunLogTotals,
     RunLogVersions,
     RunManifest,
+    elapsed_ms,
+    normalize_run_name,
 )
 from .schema import check_schema, dossier_json_schema, write_schema
 
@@ -129,6 +132,7 @@ __all__ = [
     "MAX_EXECUTION_OUTPUT_LINES",
     "MAX_REASONING_CHARS_PER_ARTIFACT",
     "MAX_REASONING_CHARS_PER_CALL",
+    "MAX_RUN_NAME_CHARS",
     "REASONING_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "AppConfig",
@@ -223,10 +227,12 @@ __all__ = [
     "VisionNeed",
     "check_schema",
     "dossier_json_schema",
+    "elapsed_ms",
     "locator_from_json",
     "locator_human",
     "locator_stable_str",
     "locator_to_json",
+    "normalize_run_name",
     "validate_locator",
     "write_schema",
 ]

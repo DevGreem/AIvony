@@ -189,6 +189,11 @@ def _role_readiness(config: AppConfig, role: Role) -> str:
         return f"{role.value}_provider_not_configured"
     if not model.strip():
         return f"{role.value}_role_has_no_model"
+    if provider.api_format == "anthropic":
+        # The Messages transport has no v1 tool mapping. Reject the role even
+        # when supports_tools was set, so the tool loop falls back and doctor
+        # can explain the real reason.
+        return "provider_cannot_call_tools"
     if not provider.supports_tools:
         return "provider_lacks_supports_tools"
     return "ready"
@@ -805,7 +810,9 @@ def _capabilities_check(config: AppConfig, *, mock: bool) -> DoctorCheck:
             "capabilities",
             False,
             "; ".join(problems),
-            "assign each role to a JSON-capable provider with a positive max_context",
+            "assign each role to a JSON-capable provider with a positive max_context; "
+            'api_format = "anthropic" providers must set supports_json = true and leave '
+            "supports_json_schema and supports_tools false",
         )
     detail = "required roles support structured output"
     if modes:

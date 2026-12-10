@@ -85,6 +85,7 @@ class ServiceFactory(Protocol):
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        name: str | None = None,
         no_cache: bool = False,
         execution_consent: str = "disabled",
         vision_enabled: bool = False,
@@ -159,6 +160,7 @@ class ConfigProviderView:
     supports: tuple[str, ...]
     max_context: str
     max_output_tokens: str
+    api_format: str = "openai"
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +344,7 @@ class PaperView:
     reasoning: ReasoningView
     executions: ExecutionsView
     sections_not_assessed: tuple[str, ...] = ()
+    elapsed_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +366,8 @@ class RunView:
     cache_hits: int
     debug_paths: tuple[str, ...]
     collection_reasoning: ReasoningView
+    name: str | None = None
+    elapsed_ms: int | None = None
 
     def paper(self, paper_id: str) -> PaperView | None:
         """Return the view for ``paper_id`` or ``None`` when it is unknown."""
@@ -419,6 +424,9 @@ class RunOptions:
     # The browser never inherits the CLI's interactive ``ask`` policy: the
     # run would block on a stdin prompt nobody can answer.
     too_long_policy: str = "stop"
+    # Optional human label; empty means the run has no name and the UI shows
+    # its run ID instead.
+    name: str | None = None
 
 
 def _empty_progress_queue() -> SimpleQueue[ReasoningProgress]:
@@ -707,6 +715,7 @@ def _provider_view(raw: Mapping[str, object]) -> ConfigProviderView:
         supports=tuple(supports),
         max_context=_display(raw.get("max_context")),
         max_output_tokens=_display(raw.get("max_output_tokens")),
+        api_format=_text_or(raw.get("api_format"), "openai"),
     )
 
 
@@ -756,6 +765,38 @@ def _display(value: object) -> str:
     return "not set"
 
 
+def format_elapsed_ms(value: int | None) -> str:
+    """Render a measured duration as ``842 ms``, ``12.3 s``, or ``1m 02s``.
+
+    ``None`` means the duration was not measured and is shown as
+    ``unavailable``; it is never rewritten as a zero. The arithmetic is
+    integer-only, mirroring the CLI formatter without importing it.
+    """
+    if value is None or value < 0:
+        return "unavailable"
+    if value < 1000:
+        return f"{value} ms"
+    seconds, millis = divmod(value, 1000)
+    if value < 60_000:
+        tenths = millis // 100
+        return f"{seconds}.{tenths} s"
+    minutes, remainder = divmod(value, 60_000)
+    return f"{minutes}m {remainder // 1000:02d}s"
+
+
+def run_display_name(name: str | None, run_id: str) -> str:
+    """Return the human label, falling back to the run ID.
+
+    The result is never an empty string: a run without a name is always
+    identified by its run ID.
+    """
+    label = name.strip() if isinstance(name, str) else ""
+    if label:
+        return label
+    identifier = run_id.strip()
+    return identifier or "(unknown run)"
+
+
 def build_run_view(result: RunResult) -> RunView:
     """Build the read-only view for a completed run.
 
@@ -793,6 +834,8 @@ def build_run_view(result: RunResult) -> RunView:
             expected_run_id=result.run_id,
             expected_paper_id=None,
         ),
+        name=result.name,
+        elapsed_ms=result.elapsed_ms,
     )
 
 
@@ -959,6 +1002,7 @@ def _paper_view(paper: PaperResult, base: Path, run_id: str) -> PaperView:
         ),
         executions=build_executions_view(executions),
         sections_not_assessed=_sections_not_assessed(json_artifact),
+        elapsed_ms=paper.elapsed_ms,
     )
 
 
@@ -1300,6 +1344,8 @@ __all__ = [
     "build_run_view",
     "clip_output_lines",
     "escape_markdown",
+    "format_elapsed_ms",
     "read_artifact",
+    "run_display_name",
     "vision_configuration_problem",
 ]

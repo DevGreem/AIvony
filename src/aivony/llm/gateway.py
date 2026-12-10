@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -48,6 +49,14 @@ from ..types import (
     ProviderConfig,
     Role,
 )
+from .anthropic import (
+    ANTHROPIC_VERSION,
+    REQUEST_TIMEOUT_SECONDS,
+    build_messages_body,
+    classify_status,
+    messages_url,
+    parse_messages_response,
+)
 from .cache import CacheEntry, ResponseCache
 from .limiter import QuotaExceeded, RateLimiter
 from .pricing import PricingError, PricingTable, Tier, TokenUsage, attempt_cost
@@ -61,6 +70,9 @@ FAILURE_HTTP = "http_error"
 FAILURE_INVALID_RESPONSE = "invalid_response"
 FAILURE_QUARANTINED_TEXT = "quarantined_text"
 FAILURE_UNSUPPORTED_VISION = "vision_unsupported"
+# Tools have no v1 mapping in the Anthropic Messages transport. The refusal is
+# recorded like any other attempt so an operator can see why no call was made.
+FAILURE_UNSUPPORTED_TOOLS = "unsupported_tools"
 # Audit class for the rejected strict attempt that triggers the one-shot
 # ``json_object`` fallback. It only appears on the failed attempt record.
 FAILURE_STRICT_SCHEMA = "strict_schema_unsupported"
@@ -131,6 +143,48 @@ class LLMClient(Protocol):
     def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
         """Run one completion for a role and return the normalized response."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Completion:
+    """Transport-neutral completion consumed by the shared gateway path."""
+
+    text: str
+    tool_calls: list[LLMToolCall]
+    reasoning: str
+    usage: TokenUsage
+    finish_reason: str
+    model: str
+    choice_count: int = 1
+
+
+class _TransportError(Exception):
+    """A safe, transport-neutral failure ready for one call record."""
+
+    failure_class: str
+    message: str
+    http_status: int | None
+    retryable: bool
+    retry_after: float | None
+    unsupported_response_format: bool
+
+    def __init__(
+        self,
+        failure_class: str,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        unsupported_response_format: bool = False,
+    ) -> None:
+        self.failure_class = failure_class
+        self.message = message
+        self.http_status = http_status
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.unsupported_response_format = unsupported_response_format
+        super().__init__(message)
 
 
 def prompt_hash(request: LLMRequest, model: str, *, strict_schema: bool = False) -> str:
@@ -247,6 +301,26 @@ class OpenAICompatibleClient:
                 prompt_hash=hash_value,
             )
 
+        if request.tools is not None and provider.api_format == "anthropic":
+            call = self._build_call(
+                role=role,
+                request=request,
+                provider_id=provider.id,
+                tier=provider.tier,
+                model=model,
+                prompt_hash_value=hash_value,
+                latency_ms=0,
+                error_class=FAILURE_UNSUPPORTED_TOOLS,
+            )
+            self._emit(call)
+            raise LLMError(
+                FAILURE_UNSUPPORTED_TOOLS,
+                f"provider '{provider.id}' for role '{role.value}' uses "
+                "api_format = 'anthropic', which does not support tools; assign the "
+                "role to an OpenAI-compatible provider or stop offering tools",
+                prompt_hash=hash_value,
+            )
+
         if _contains_image(request) and not provider.supports_vision:
             call = self._build_call(
                 role=role,
@@ -314,14 +388,9 @@ class OpenAICompatibleClient:
                 prompt_hash_value=hash_value,
                 retry_count=retry_count,
             )
-        except openai.OpenAIError as exc:
-            if not strict_schema or not _is_unsupported_response_format(exc):
+        except _TransportError as exc:
+            if not strict_schema or not exc.unsupported_response_format:
                 latency_ms = _elapsed_ms(started)
-                failure_class, http_status, message = _classify_openai_error(
-                    role,
-                    resolved.provider.id,
-                    exc,
-                )
                 call = self._build_call(
                     role=role,
                     request=request,
@@ -330,16 +399,17 @@ class OpenAICompatibleClient:
                     model=model,
                     prompt_hash_value=hash_value,
                     latency_ms=latency_ms,
-                    error_class=failure_class,
-                    http_status=http_status,
+                    error_class=exc.failure_class,
+                    http_status=exc.http_status,
                     retry_count=retry_count,
                 )
                 self._emit(call)
-                # Suppress the SDK exception: its message may echo response content.
+                # The transport exception is dropped: it may echo response
+                # content, while this message is safe to record.
                 raise LLMError(
-                    failure_class,
-                    message,
-                    http_status=http_status,
+                    exc.failure_class,
+                    exc.message,
+                    http_status=exc.http_status,
                     prompt_hash=hash_value,
                 ) from None
 
@@ -355,7 +425,7 @@ class OpenAICompatibleClient:
                     prompt_hash_value=hash_value,
                     latency_ms=_elapsed_ms(started),
                     error_class=FAILURE_STRICT_SCHEMA,
-                    http_status=_status_code(exc),
+                    http_status=exc.http_status,
                     retry_count=retry_count,
                 )
             )
@@ -371,13 +441,8 @@ class OpenAICompatibleClient:
                     prompt_hash_value=hash_value,
                     retry_count=retry_count,
                 )
-            except openai.OpenAIError as retry_exc:
+            except _TransportError as retry_exc:
                 latency_ms = _elapsed_ms(started)
-                failure_class, http_status, message = _classify_openai_error(
-                    role,
-                    resolved.provider.id,
-                    retry_exc,
-                )
                 self._emit(
                     self._build_call(
                         role=role,
@@ -387,22 +452,22 @@ class OpenAICompatibleClient:
                         model=model,
                         prompt_hash_value=hash_value,
                         latency_ms=latency_ms,
-                        error_class=failure_class,
-                        http_status=http_status,
+                        error_class=retry_exc.failure_class,
+                        http_status=retry_exc.http_status,
                         retry_count=retry_count,
                     )
                 )
                 raise LLMError(
-                    failure_class,
-                    f"{message}; the json_object fallback after a strict-format "
+                    retry_exc.failure_class,
+                    f"{retry_exc.message}; the json_object fallback after a strict-format "
                     "rejection also failed",
-                    http_status=http_status,
+                    http_status=retry_exc.http_status,
                     prompt_hash=hash_value,
                 ) from None
 
         provider_model_version = completion.model or model
 
-        if not completion.choices:
+        if completion.choice_count == 0:
             self._fail_invalid_response(
                 role=role,
                 request=request,
@@ -416,13 +481,40 @@ class OpenAICompatibleClient:
                 retry_count=retry_count,
             )
 
-        choice = completion.choices[0]
-        content = choice.message.content
-        text = content if isinstance(content, str) else ""
-        tool_calls = _tool_calls_from_message(choice.message)
-        reasoning, _ = truncate_reasoning(extract_reasoning(choice.message))
-        usage = _usage_from_completion(completion.usage)
-        finish_reason = choice.finish_reason or "unknown"
+        if resolved.provider.api_format == "anthropic" and completion.tool_calls:
+            # A tool_use block means the endpoint ignored the unsupported-tools
+            # contract. Never return a partial response: record the attempt and
+            # fail explicitly.
+            self._emit(
+                self._build_call(
+                    role=role,
+                    request=request,
+                    provider_id=resolved.provider.id,
+                    tier=resolved.provider.tier,
+                    model=model,
+                    prompt_hash_value=hash_value,
+                    latency_ms=latency_ms,
+                    http_status=200,
+                    provider_model_version=provider_model_version,
+                    usage=completion.usage,
+                    finish_reason=completion.finish_reason,
+                    error_class=FAILURE_UNSUPPORTED_TOOLS,
+                    retry_count=retry_count,
+                )
+            )
+            raise LLMError(
+                FAILURE_UNSUPPORTED_TOOLS,
+                f"provider '{resolved.provider.id}' returned a tool_use block for role "
+                f"'{role.value}' but api_format = 'anthropic' does not support tools",
+                http_status=200,
+                prompt_hash=hash_value,
+            )
+
+        text = completion.text
+        tool_calls = completion.tool_calls
+        reasoning = completion.reasoning
+        usage = completion.usage
+        finish_reason = completion.finish_reason
 
         data: dict[str, object] | None = None
         if request.response_schema is not None:
@@ -567,23 +659,25 @@ class OpenAICompatibleClient:
         model: str,
         prompt_hash_value: str,
         retry_count: int,
-    ) -> tuple[ChatCompletion, int, int]:
+    ) -> tuple[_Completion, int, int]:
         """Call the provider, retrying a rate limit within a hard attempt cap.
 
-        Returns the completion, the number of retries used, and the latency of
-        the successful attempt. Every failed 429 attempt is emitted as its own
-        call record with ``error_class=rate_limit``.
+        Returns the normalized completion, the number of retries used, and the
+        latency of the successful attempt. Every failed 429 attempt is emitted
+        as its own call record with ``error_class=rate_limit``.
         """
         for attempt in range(_MAX_RATE_LIMIT_RETRIES + 1):
             started = time.perf_counter()
             try:
                 return (
-                    self._create_completion(resolved, request, response_format),
+                    self._create_completion(resolved, request, response_format, role=role),
                     retry_count,
                     _elapsed_ms(started),
                 )
-            except openai.RateLimitError as exc:
-                delay = _retry_after_seconds(exc)
+            except _TransportError as exc:
+                if not exc.retryable:
+                    raise
+                delay = exc.retry_after
                 wait = _DEFAULT_BACKOFF_SECONDS * (attempt + 1) if delay is None else delay
                 will_retry = attempt < _MAX_RATE_LIMIT_RETRIES and wait <= _MAX_RETRY_AFTER_SECONDS
                 if not will_retry:
@@ -599,7 +693,7 @@ class OpenAICompatibleClient:
                         prompt_hash_value=prompt_hash_value,
                         latency_ms=_elapsed_ms(started),
                         error_class=FAILURE_RATE_LIMIT,
-                        http_status=_status_code(exc),
+                        http_status=exc.http_status,
                         retry_count=retry_count,
                     )
                 )
@@ -614,7 +708,23 @@ class OpenAICompatibleClient:
         resolved: ResolvedProvider,
         request: LLMRequest,
         response_format: _ResponseFormat | None,
-    ) -> ChatCompletion:
+        *,
+        role: Role,
+    ) -> _Completion:
+        """Dispatch one transport call and return a normalized completion."""
+        if resolved.provider.api_format == "anthropic":
+            return self._create_anthropic_completion(resolved, request, role=role)
+        return self._create_openai_completion(resolved, request, response_format, role=role)
+
+    def _create_openai_completion(
+        self,
+        resolved: ResolvedProvider,
+        request: LLMRequest,
+        response_format: _ResponseFormat | None,
+        *,
+        role: Role,
+    ) -> _Completion:
+        """Call ``POST /chat/completions`` and normalize the SDK response."""
         client = OpenAI(
             base_url=resolved.provider.base_url,
             api_key=resolved.api_key,
@@ -630,35 +740,153 @@ class OpenAICompatibleClient:
             None if request.tools is None else [_tool_param(tool) for tool in request.tools]
         )
 
+        completion: ChatCompletion
         try:
-            if tools is not None:
-                return client.chat.completions.create(
-                    model=resolved.model,
-                    messages=messages,
-                    temperature=request.temperature,
-                    max_tokens=request.max_output_tokens,
-                    tools=tools,
-                    tool_choice=request.tool_choice or "auto",  # pyright: ignore[reportArgumentType]
-                )
-            if response_format is not None:
-                return client.chat.completions.create(
-                    model=resolved.model,
-                    messages=messages,
-                    temperature=request.temperature,
-                    max_tokens=request.max_output_tokens,
-                    response_format=response_format,
-                )
-
-            return client.chat.completions.create(
-                model=resolved.model,
-                messages=messages,
-                temperature=request.temperature,
-                max_tokens=request.max_output_tokens,
-            )
+            try:
+                if tools is not None:
+                    completion = client.chat.completions.create(
+                        model=resolved.model,
+                        messages=messages,
+                        temperature=request.temperature,
+                        max_tokens=request.max_output_tokens,
+                        tools=tools,
+                        tool_choice=request.tool_choice or "auto",  # pyright: ignore[reportArgumentType]
+                    )
+                elif response_format is not None:
+                    completion = client.chat.completions.create(
+                        model=resolved.model,
+                        messages=messages,
+                        temperature=request.temperature,
+                        max_tokens=request.max_output_tokens,
+                        response_format=response_format,
+                    )
+                else:
+                    completion = client.chat.completions.create(
+                        model=resolved.model,
+                        messages=messages,
+                        temperature=request.temperature,
+                        max_tokens=request.max_output_tokens,
+                    )
+            except openai.OpenAIError as exc:
+                # Convert at the transport boundary so the retry loop and the
+                # call record consume one neutral error type.
+                raise _openai_transport_error(role, resolved.provider.id, exc) from None
         finally:
             # Do not close a caller-owned transport; tests inject and reuse it.
             if self._http_client is None:
                 client.close()
+
+        if not completion.choices:
+            return _Completion(
+                text="",
+                tool_calls=[],
+                reasoning="",
+                usage=TokenUsage(),
+                finish_reason="unknown",
+                model=completion.model or "",
+                choice_count=0,
+            )
+
+        choice = completion.choices[0]
+        content = choice.message.content
+        reasoning, _ = truncate_reasoning(extract_reasoning(choice.message))
+        return _Completion(
+            text=content if isinstance(content, str) else "",
+            tool_calls=_tool_calls_from_message(choice.message),
+            reasoning=reasoning,
+            usage=_usage_from_completion(completion.usage),
+            finish_reason=choice.finish_reason or "unknown",
+            model=completion.model or "",
+        )
+
+    def _create_anthropic_completion(
+        self,
+        resolved: ResolvedProvider,
+        request: LLMRequest,
+        *,
+        role: Role,
+    ) -> _Completion:
+        """Call ``POST {base_url}/messages`` and normalize the response."""
+        client = self._http_client
+        owned = client is None
+        if client is None:
+            client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
+        body = build_messages_body(resolved.model, resolved.provider, request)
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": resolved.api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+        try:
+            try:
+                response = client.post(
+                    messages_url(resolved.provider.base_url),
+                    headers=headers,
+                    json=body,
+                )
+            except httpx.TimeoutException:
+                raise _TransportError(
+                    FAILURE_TIMEOUT,
+                    f"provider '{resolved.provider.id}' timed out for role '{role.value}'",
+                ) from None
+            except httpx.InvalidURL:
+                # ``InvalidURL`` does not inherit from ``HTTPError``. The URL
+                # and the key are deliberately omitted from the safe message.
+                raise _TransportError(
+                    FAILURE_HTTP,
+                    f"provider '{resolved.provider.id}' has an unusable base_url "
+                    f"for role '{role.value}'",
+                ) from None
+            except httpx.HTTPError:
+                raise _TransportError(
+                    FAILURE_HTTP,
+                    f"could not connect to provider '{resolved.provider.id}' for "
+                    f"role '{role.value}'",
+                ) from None
+        finally:
+            # Do not close a caller-owned transport; tests inject and reuse it.
+            if owned:
+                client.close()
+
+        status = response.status_code
+        if not 200 <= status < 300:
+            failure_class = classify_status(status)
+            raise _TransportError(
+                failure_class,
+                _anthropic_http_message(role, resolved.provider.id, failure_class, status),
+                http_status=status,
+                retryable=failure_class == FAILURE_RATE_LIMIT,
+                retry_after=_retry_after_from_headers(response.headers),
+            )
+
+        try:
+            payload: object = response.json()
+        except ValueError:
+            raise _TransportError(
+                FAILURE_INVALID_RESPONSE,
+                f"provider '{resolved.provider.id}' returned a response that is not "
+                f"JSON for role '{role.value}'",
+                http_status=status,
+            ) from None
+
+        try:
+            parsed = parse_messages_response(payload)
+        except (TypeError, ValueError):
+            raise _TransportError(
+                FAILURE_INVALID_RESPONSE,
+                f"provider '{resolved.provider.id}' returned an invalid Messages "
+                f"response for role '{role.value}'",
+                http_status=status,
+            ) from None
+
+        return _Completion(
+            text=parsed.text,
+            tool_calls=parsed.tool_calls,
+            reasoning="",
+            usage=parsed.usage,
+            finish_reason=parsed.finish_reason,
+            model=parsed.model,
+        )
 
     def _fail_invalid_response(
         self,
@@ -676,6 +904,11 @@ class OpenAICompatibleClient:
         finish_reason: str | None = None,
         retry_count: int = 0,
     ) -> NoReturn:
+        if (
+            finish_reason == "max_tokens"
+            and "the output was truncated at max_tokens" not in message
+        ):
+            message = f"{message}; the output was truncated at max_tokens; raise max_output_tokens"
         call = self._build_call(
             role=role,
             request=request,
@@ -834,8 +1067,16 @@ def _tool_calls_from_message(message: object) -> list[LLMToolCall]:
 
 
 def _uses_strict_schema(provider: ProviderConfig, request: LLMRequest) -> bool:
-    """Whether this request must use the provider's strict ``json_schema`` mode."""
-    return provider.supports_json_schema and request.response_schema is not None
+    """Whether this request must use the provider's strict ``json_schema`` mode.
+
+    The Messages API has no strict response format, so an Anthropic provider
+    never opts into it even if a hand-built config declares the flag.
+    """
+    return (
+        provider.api_format == "openai"
+        and provider.supports_json_schema
+        and request.response_schema is not None
+    )
 
 
 def _response_format(
@@ -957,7 +1198,17 @@ def _retry_after_seconds(exc: openai.OpenAIError) -> float | None:
     if headers is None:
         return None
     raw = headers.get("retry-after")
-    if not raw:
+    return _retry_after_from_header_value(raw)
+
+
+def _retry_after_from_headers(headers: httpx.Headers) -> float | None:
+    """Read ``Retry-After`` from a plain httpx response."""
+    return _retry_after_from_header_value(headers.get("retry-after"))
+
+
+def _retry_after_from_header_value(raw: object) -> float | None:
+    """Parse a ``Retry-After`` value expressed as seconds or as an HTTP date."""
+    if not isinstance(raw, str) or not raw:
         return None
     try:
         return max(0.0, float(raw))
@@ -970,6 +1221,47 @@ def _retry_after_seconds(exc: openai.OpenAIError) -> float | None:
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=UTC)
     return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+def _openai_transport_error(
+    role: Role,
+    provider_id: str,
+    exc: openai.OpenAIError,
+) -> _TransportError:
+    """Convert an SDK exception into the neutral transport failure.
+
+    Failure class, HTTP status, and message stay exactly those of
+    :func:`_classify_openai_error`. The original exception is dropped so no
+    provider body can leak into a call record or a raised gateway error.
+    """
+    failure_class, http_status, message = _classify_openai_error(role, provider_id, exc)
+    retryable = isinstance(exc, openai.RateLimitError)
+    return _TransportError(
+        failure_class,
+        message,
+        http_status=http_status,
+        retryable=retryable,
+        retry_after=_retry_after_seconds(exc) if retryable else None,
+        unsupported_response_format=_is_unsupported_response_format(exc),
+    )
+
+
+def _anthropic_http_message(
+    role: Role,
+    provider_id: str,
+    failure_class: str,
+    status: int,
+) -> str:
+    """Build an error message that names the provider, role, and status."""
+    suffix = f" (HTTP {status})"
+    if failure_class == FAILURE_AUTH:
+        return (
+            f"authentication failed for provider '{provider_id}' on role "
+            f"'{role.value}'{suffix}; check the provider key"
+        )
+    if failure_class == FAILURE_RATE_LIMIT:
+        return f"provider '{provider_id}' rate-limited role '{role.value}'{suffix}; retry later"
+    return f"provider '{provider_id}' returned an HTTP error for role '{role.value}'{suffix}"
 
 
 def _is_unsupported_response_format(exc: openai.OpenAIError) -> bool:

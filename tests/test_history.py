@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -53,6 +53,11 @@ def _write_run(
     failure_reason: str | None = None,
     validation_file: bool = False,
     run_log: bool = True,
+    name: str | None = None,
+    include_name: bool = True,
+    started_at: str = "2026-12-09T10:00:00+00:00",
+    ended_at: str | None = None,
+    paper_ended_at: str | None = None,
 ) -> None:
     """Build one published run with a matching run log by default."""
     _write_paper(
@@ -64,22 +69,28 @@ def _write_run(
     if not run_log:
         return
     complete = paper_status == "ok" and validation_status == "ok"
-    _write_json(
-        run / "run_log.json",
-        {
-            "run_id": run.name,
-            "status": "complete" if complete else "partial",
-            "started_at": "2026-12-09T10:00:00+00:00",
-            "papers": [
-                {
-                    "paper_id": "paper",
-                    "status": paper_status,
-                    "failure_reason": failure_reason,
-                    "validation_status": validation_status,
-                }
-            ],
-        },
-    )
+    document: dict[str, Any] = {
+        "run_id": run.name,
+        "status": "complete" if complete else "partial",
+        "started_at": started_at,
+        "papers": [
+            {
+                "paper_id": "paper",
+                "status": paper_status,
+                "failure_reason": failure_reason,
+                "validation_status": validation_status,
+                "started_at": started_at,
+            }
+        ],
+    }
+    if include_name:
+        document["name"] = name
+    if ended_at is not None:
+        document["ended_at"] = ended_at
+    if paper_ended_at is not None:
+        papers = cast(list[dict[str, Any]], document["papers"])
+        papers[0]["ended_at"] = paper_ended_at
+    _write_json(run / "run_log.json", document)
 
 
 def test_list_runs_reads_published_runs_newest_first(tmp_path: Path) -> None:
@@ -123,6 +134,8 @@ def test_old_run_without_run_log_is_discovered_from_its_dossier(tmp_path: Path) 
     assert entries[0].status == "published"
     assert entries[0].paper_count == 1
     assert entries[0].created_at.endswith("+00:00")
+    assert entries[0].name is None
+    assert entries[0].elapsed_ms is None
 
     result = history.load_run(str(run))
     assert result is not None
@@ -132,12 +145,15 @@ def test_old_run_without_run_log_is_discovered_from_its_dossier(tmp_path: Path) 
     assert result.errors == []
     assert result.checks_enabled
     assert result.artifacts == {}
+    assert result.name is None
+    assert result.elapsed_ms is None
     assert len(result.papers) == 1
     paper = result.papers[0]
     assert paper.paper_id == "paper"
     assert paper.status == "ok"
     assert paper.validation_status == "ok"
     assert paper.error is None
+    assert paper.elapsed_ms is None
     assert set(paper.dossier_paths) == {"json", "markdown"}
 
 
@@ -285,6 +301,93 @@ def test_run_log_artifacts_are_reported_when_present(tmp_path: Path) -> None:
     assert result.artifacts["run_log"].endswith("run_log.json")
 
 
+def test_run_log_name_and_timing_are_projected(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    run = root / "named-run"
+    _write_run(
+        run,
+        name="baseline",
+        ended_at="2026-12-09T10:00:02.500000+00:00",
+        paper_ended_at="2026-12-09T10:00:01.250000+00:00",
+    )
+
+    entry = DefaultRunHistory(root=root).list_runs()[0]
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert entry.name == "baseline"
+    assert entry.elapsed_ms == 2500
+    assert result is not None
+    assert result.name == "baseline"
+    assert result.elapsed_ms == 2500
+    assert result.papers[0].elapsed_ms == 1250
+
+
+def test_old_run_log_without_name_or_end_time_degrades_to_none(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    run = root / "old-log"
+    _write_run(run, include_name=False)
+
+    entry = DefaultRunHistory(root=root).list_runs()[0]
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert entry.name is None
+    assert entry.elapsed_ms is None
+    assert result is not None
+    assert result.name is None
+    assert result.elapsed_ms is None
+    assert result.papers[0].elapsed_ms is None
+
+
+def test_malformed_run_log_timestamps_degrade_to_no_elapsed(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    run = root / "bad-time"
+    _write_run(run, ended_at="not-a-timestamp", paper_ended_at="not-a-timestamp")
+
+    entry = DefaultRunHistory(root=root).list_runs()[0]
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert entry.elapsed_ms is None
+    assert result is not None
+    assert result.elapsed_ms is None
+    assert result.papers[0].elapsed_ms is None
+
+
+def test_mixed_naive_and_aware_run_log_timestamps_degrade_to_no_elapsed(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "out"
+    run = root / "mixed-time"
+    _write_run(
+        run,
+        started_at="2026-12-09T10:00:00",
+        ended_at="2026-12-09T10:00:02.500000+00:00",
+        paper_ended_at="2026-12-09T10:00:01.250000+00:00",
+    )
+
+    entries = DefaultRunHistory(root=root).list_runs()
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert len(entries) == 1
+    assert entries[0].elapsed_ms is None
+    assert result is not None
+    assert result.elapsed_ms is None
+    assert result.papers[0].elapsed_ms is None
+
+
+@pytest.mark.parametrize("bad_name", ["x" * 81, "bad\nname", "bad\tname"])
+def test_malformed_run_log_name_degrades_to_none(tmp_path: Path, bad_name: str) -> None:
+    root = tmp_path / "out"
+    run = root / "bad-name"
+    _write_run(run, name=bad_name)
+
+    entry = DefaultRunHistory(root=root).list_runs()[0]
+    result = DefaultRunHistory(root=root).load_run(str(run))
+
+    assert entry.name is None
+    assert result is not None
+    assert result.name is None
+
+
 def _write_executions(paper: Path) -> None:
     """Publish a minimal execution artifact for one paper directory."""
     _write_json(
@@ -382,10 +485,12 @@ def test_entry_model_has_the_documented_fields(tmp_path: Path) -> None:
     payload: dict[str, Any] = entry.model_dump()
     assert set(payload) == {
         "run_id",
+        "name",
         "out_dir",
         "status",
         "paper_count",
         "created_at",
+        "elapsed_ms",
         "has_run_log",
         "has_index",
         "has_collection_summary",

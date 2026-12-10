@@ -35,7 +35,7 @@ from aivony.ui import (
     load_runner,
 )
 
-from .output import emit_json, print_error, progress
+from .output import emit_json, format_elapsed_ms, print_error, progress
 
 if TYPE_CHECKING:
     from aivony.ui.state import ConfigStore, RunHistory
@@ -166,6 +166,13 @@ def review_command(
                 "Output run directory (must not exist). Defaults to "
                 "<out_root>/<folder>-<timestamp>-<hex>."
             ),
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name",
+            help="Optional human label for the run (at most 80 characters).",
         ),
     ] = None,
     manifest: Annotated[
@@ -335,6 +342,8 @@ def review_command(
         # are only added when the user actually passes one.
         if resume is not None:
             service_kwargs["resume"] = resume
+        if name is not None:
+            service_kwargs["name"] = name
         if on_too_long is not None:
             service_kwargs["too_long_policy"] = on_too_long
         if max_requests is not None:
@@ -367,7 +376,8 @@ def review_command(
     if as_json:
         emit_json(_run_payload(result))
     else:
-        typer.echo(f"run: {result.run_id}")
+        run_label = result.run_id if result.name is None else f"{result.name} ({result.run_id})"
+        typer.echo(f"run: {run_label}")
         typer.echo(f"output: {result.out_dir}")
         typer.echo(f"checks: {'enabled' if result.checks_enabled else 'disabled (--no-checks)'}")
         typer.echo(f"vision: {'enabled' if result.vision_enabled else 'disabled'}")
@@ -385,13 +395,19 @@ def review_command(
             typer.echo(f"stop reason: {result.stop_reason}")
         for paper in result.papers:
             detail = f" ({paper.error})" if paper.error else ""
+            paper_time = (
+                "time unavailable"
+                if paper.elapsed_ms is None
+                else format_elapsed_ms(paper.elapsed_ms)
+            )
             typer.echo(
                 f"paper {paper.paper_id}: {paper.status}, "
-                f"validation {paper.validation_status}{detail}"
+                f"validation {paper.validation_status}{detail}, {paper_time}"
             )
             validation_path = paper.dossier_paths.get("validation")
             if paper.validation_status == "validation_failed" and validation_path is not None:
                 typer.echo(f"  validation: {validation_path}")
+        typer.echo(f"run time: {format_elapsed_ms(result.elapsed_ms)}")
         for label, key in (
             ("index", "index"),
             ("collection summary", "collection_summary"),
@@ -581,6 +597,7 @@ def ui_command(
         manifest: str | Path | None,
         out: str | Path | None,
         debug: bool,
+        name: str | None = None,
         no_cache: bool = False,
         execution_consent: str = "disabled",
         vision_enabled: bool = False,
@@ -599,6 +616,7 @@ def ui_command(
             manifest=manifest,
             out=out,
             debug=debug,
+            name=name,
             no_cache=no_cache,
             execution_consent=execution_consent,
             vision_enabled=vision_enabled,
@@ -759,6 +777,8 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
     return {
         "ok": result.exit_code == 0,
         "run_id": result.run_id,
+        "name": result.name,
+        "elapsed_ms": result.elapsed_ms,
         "out_dir": result.out_dir,
         "checks_enabled": result.checks_enabled,
         "vision_enabled": result.vision_enabled,
@@ -778,6 +798,7 @@ def _run_payload(result: RunResult) -> dict[str, Any]:
                 "validation_status": paper.validation_status,
                 "dossier_paths": paper.dossier_paths,
                 "error": paper.error,
+                "elapsed_ms": paper.elapsed_ms,
             }
             for paper in result.papers
         ],

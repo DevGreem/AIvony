@@ -61,6 +61,13 @@ def test_run_log_schema_documents_calls_papers_and_totals() -> None:
     schema = RUN_LOG_SCHEMA_PATH.read_text(encoding="utf-8")
     for definition in ("RunLog", "RunLogCall", "RunLogPaper", "RunLogTotals"):
         assert definition in schema
-    for field in ("prompt_hash", "latency_ms", "cost_free_usd", "cost_paid_usd"):
+    for field in (
+        "name",
+        "elapsed_ms",
+        "prompt_hash",
+        "latency_ms",
+        "cost_free_usd",
+        "cost_paid_usd",
+    ):
         assert field in schema
     assert "api_key" not in schema

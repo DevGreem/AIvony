@@ -396,6 +396,7 @@ def test_settings_page_renders_the_structured_form(
             )
             assert _element(user, "ui-config-provider-tier-0").value == "free"
             assert _element(user, "ui-config-provider-max-context-0").value == 128000
+            assert _element(user, "ui-config-provider-api-format-0").value == "openai"
             assert _element(user, "ui-config-role-provider-reviewer").value == "openrouter"
             assert _element(user, "ui-config-role-model-reviewer").value == "openrouter/auto"
             assert _element(user, "ui-config-cap-claims_per_paper").value == 12
@@ -613,6 +614,67 @@ def test_empty_budget_fields_are_omitted_from_the_document(
     assert saved["budget"]["budget_usd"] is None
     assert "max_requests" not in document_to_toml(saved)
     assert "budget_usd" not in document_to_toml(saved)
+
+
+def test_provider_api_format_defaults_to_openai_and_can_be_switched(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    store = FakeConfigStore(path=str(tmp_path / "config.toml"))
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            assert _element(user, "ui-config-provider-api-format-0").value == "openai"
+            _set_value(user, "ui-config-provider-api-format-0", "anthropic")
+            await user.should_see("Tools and strict json_schema are not supported")
+            await user.should_see("vision requires supports_vision")
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    provider = _providers(store.saved_documents[0])[0]
+    assert provider["api_format"] == "anthropic"
+
+
+def test_provider_api_format_round_trips_through_the_form(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    document = _parsed(_CONFIG_TEXT)
+    provider_list = cast(list[dict[str, Any]], document["providers"])
+    provider_list[0]["api_format"] = "anthropic"
+    store = FakeConfigStore(
+        path=str(tmp_path / "config.toml"),
+        text=document_to_toml(document),
+        document=document,
+    )
+
+    async def scenario() -> None:
+        async with _user(
+            factory=_factory,
+            state=UiState(),
+            config_store=store,
+            build_pages=build_pages,
+        ) as user:
+            await user.open("/settings")
+            assert _element(user, "ui-config-provider-api-format-0").value == "anthropic"
+            await user.should_see("Tools and strict json_schema are not supported")
+            _click(user, "ui-config-save")
+            await user.should_see("saved; the next run uses this configuration")
+
+    asyncio.run(scenario())
+
+    provider = _providers(store.saved_documents[0])[0]
+    assert provider["api_format"] == "anthropic"
 
 
 def test_optional_provider_rate_limits_round_trip(
@@ -1395,8 +1457,7 @@ def test_provider_field_edits_trigger_live_validation(
             await asyncio.sleep(0.45)
             assert len(store.validated_documents) > before
             assert (
-                store.validated_documents[-1]["providers"][1]["api_key_env"]
-                == "AIVONY_HOLA_KEY_2"
+                store.validated_documents[-1]["providers"][1]["api_key_env"] == "AIVONY_HOLA_KEY_2"
             )
 
             before = len(store.validated_documents)

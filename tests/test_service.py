@@ -30,7 +30,7 @@ from aivony.service.review_service import (
     _publish,  # pyright: ignore[reportPrivateUsage]
     _RunResolver,  # pyright: ignore[reportPrivateUsage]
 )
-from aivony.store import Database, Repository, RunPaths
+from aivony.store import SCHEMA_VERSION, Database, Repository, RunPaths
 from aivony.types import (
     AppConfig,
     Caps,
@@ -50,6 +50,7 @@ from aivony.types import (
     RoleConfig,
     RunManifest,
     Span,
+    elapsed_ms,
 )
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "mini_paper"
@@ -1374,5 +1375,158 @@ def test_call_recorder_clears_paper_scope_for_run_level_calls(tmp_path: Path) ->
         )
         assert row is not None
         assert row["paper_id"] is None
+    finally:
+        db.close()
+
+
+def test_service_stores_and_projects_a_trimmed_run_name(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        name="  baseline  ",
+        out=out,
+        llm=fixture_llm,
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.name == "baseline"
+    assert result.elapsed_ms is not None
+    assert result.elapsed_ms >= 0
+    paper = result.papers[0]
+    assert paper.elapsed_ms is not None
+    assert paper.elapsed_ms >= 0
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["name"] == "baseline"
+    assert (out / "index.md").read_text(encoding="utf-8").startswith(
+        "# Paper index: baseline (run)\n"
+    )
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        repository = Repository(db)
+        manifest = repository.get_run("run")
+        assert manifest is not None
+        assert manifest.name == "baseline"
+        assert result.elapsed_ms == elapsed_ms(manifest.started_at, manifest.ended_at)
+        stored_paper = repository.get_paper("run", "mini_paper")
+        assert stored_paper is not None
+        assert paper.elapsed_ms == elapsed_ms(stored_paper.started_at, stored_paper.ended_at)
+    finally:
+        db.close()
+
+
+def test_service_blank_name_is_stored_as_no_name(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    out = tmp_path / "run"
+
+    result = ReviewService(
+        _config(tmp_path),
+        name="   ",
+        out=out,
+        llm=fixture_llm,
+    ).start(_FIXTURE)
+
+    assert result.exit_code == 0
+    assert result.name is None
+    assert result.elapsed_ms is not None
+    run_log: dict[str, Any] = json.loads((out / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["name"] is None
+    assert (out / "index.md").read_text(encoding="utf-8").startswith("# Paper index: run\n")
+    db = Database(tmp_path / "data" / "runs" / "run" / "run.sqlite")
+    try:
+        manifest = Repository(db).get_run("run")
+    finally:
+        db.close()
+    assert manifest is not None
+    assert manifest.name is None
+
+
+def test_two_runs_may_share_a_name_without_sharing_ids(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    first = ReviewService(
+        _config(tmp_path),
+        name="baseline",
+        out=tmp_path / "first",
+        llm=fixture_llm,
+    ).start(_FIXTURE)
+    second = ReviewService(
+        _config(tmp_path),
+        name="baseline",
+        out=tmp_path / "second",
+        llm=fixture_llm,
+    ).start(_FIXTURE)
+
+    assert first.name == second.name == "baseline"
+    assert first.run_id == "first"
+    assert second.run_id == "second"
+    assert first.run_id != second.run_id
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "x" * 81,
+        "line\nbreak",
+        "carriage\rreturn",
+        "tab\tname",
+        "nul\x00char",
+    ],
+)
+def test_invalid_run_name_is_rejected_before_the_run_starts(
+    tmp_path: Path,
+    bad_name: str,
+) -> None:
+    out = tmp_path / "run"
+
+    with pytest.raises(PreflightError) as raised:
+        ReviewService(_config(tmp_path), name=bad_name, out=out)
+
+    assert raised.value.exit_code == 2
+    assert "name" in raised.value.problem
+    assert raised.value.fix
+    assert not out.exists()
+
+
+def test_schema_v7_adds_a_nullable_name_to_a_v6_database(tmp_path: Path) -> None:
+    db = Database(tmp_path / "run.sqlite")
+    db.migrate()
+    try:
+        repository = Repository(db)
+        repository.insert_run(
+            RunManifest(
+                run_id="run",
+                name="baseline",
+                schema_version="1",
+                pipeline_version="test",
+                policy_version="1",
+                prompt_version="1",
+                git_commit="unknown",
+                config_hash="0" * 64,
+                started_at="2025-01-01T00:00:00+00:00",
+            )
+        )
+        assert repository.get_run("run") is not None
+        connection = db.connect()
+        _ = connection.execute("ALTER TABLE runs DROP COLUMN name")
+        _ = connection.execute("PRAGMA user_version = 6")
+
+        db.migrate()
+
+        assert SCHEMA_VERSION == 7
+        version = connection.execute("PRAGMA user_version").fetchone()
+        assert version is not None
+        assert int(version[0]) == SCHEMA_VERSION
+        columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(runs)")}
+        assert "name" in columns
+        manifest = repository.get_run("run")
+        assert manifest is not None
+        assert manifest.name is None
     finally:
         db.close()

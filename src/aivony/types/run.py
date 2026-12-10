@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
@@ -11,6 +12,48 @@ from .enums import EvidenceTier, IsolationTier, PaperStatus, Role
 
 _BASE_URL_ERROR: Final[str] = "base_url must use https; http is allowed only for loopback hosts"
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+MAX_RUN_NAME_CHARS: Final[int] = 80
+
+
+def normalize_run_name(value: str | None) -> str | None:
+    """Trim an optional run label and reject names that cannot be displayed.
+
+    An empty or whitespace-only value means "no name". The original text is
+    kept otherwise: no slug, transliteration, or case folding.
+
+    Raises:
+        ValueError: if the trimmed name exceeds ``MAX_RUN_NAME_CHARS`` or
+            contains a C0 control character.
+    """
+    if value is None:
+        return None
+    name = value.strip()
+    if not name:
+        return None
+    if len(name) > MAX_RUN_NAME_CHARS:
+        raise ValueError(f"run name must be at most {MAX_RUN_NAME_CHARS} characters")
+    if any(ord(char) < 32 for char in name):
+        raise ValueError("run name must not contain control characters")
+    return name
+
+
+def elapsed_ms(started_at: str | None, ended_at: str | None) -> int | None:
+    """Return ``max(0, ended_at - started_at)`` in milliseconds.
+
+    ``None`` is returned when either timestamp is missing, unparseable, or
+    cannot be subtracted (for example one naive and one timezone-aware
+    timestamp), so a renderer never fabricates a measured zero for a paper
+    that did not finish.
+    """
+    if started_at is None or ended_at is None:
+        return None
+    try:
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(ended_at)
+        delta = end - start
+    except (TypeError, ValueError):
+        return None
+    return max(0, int(delta.total_seconds() * 1000))
 
 
 class ProviderConfig(BaseModel):
@@ -21,6 +64,10 @@ class ProviderConfig(BaseModel):
     id: str
     base_url: str
     api_key_env: str
+    # Wire format discriminator. ``openai`` keeps the existing
+    # ``POST /chat/completions`` transport; ``anthropic`` selects the Messages
+    # API (``POST {base_url}/messages``) with ``x-api-key``.
+    api_format: Literal["openai", "anthropic"] = "openai"
     tier: Literal["free", "paid"] = "free"
     supports_vision: bool = False
     supports_json: bool = True
@@ -173,6 +220,7 @@ class RunManifest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run_id: str
+    name: str | None = None
     schema_version: str
     pipeline_version: str
     policy_version: str
@@ -191,6 +239,12 @@ class RunManifest(BaseModel):
     input_hashes: dict[str, str] = {}
     started_at: str
     ended_at: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _valid_run_name(cls, value: str | None) -> str | None:
+        """Trim the label and reject control characters or an overlong name."""
+        return normalize_run_name(value)
 
 
 class RunLogVersions(BaseModel):
@@ -320,6 +374,7 @@ class RunLog(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run_id: str
+    name: str | None = None
     status: str
     versions: RunLogVersions
     git_commit: str
@@ -332,6 +387,12 @@ class RunLog(BaseModel):
     papers: list[RunLogPaper] = []
     summary: RunLogSummary | None = None
     totals: RunLogTotals = RunLogTotals()
+
+    @field_validator("name")
+    @classmethod
+    def _valid_run_name(cls, value: str | None) -> str | None:
+        """Trim the label and reject control characters or an overlong name."""
+        return normalize_run_name(value)
 
 
 class LLMToolCall(BaseModel):
@@ -492,10 +553,18 @@ class RunHistoryEntry(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     run_id: str
+    name: str | None = None
     out_dir: str
     status: str
     paper_count: int
     created_at: str
+    elapsed_ms: int | None = None
     has_run_log: bool = False
     has_index: bool = False
     has_collection_summary: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _valid_run_name(cls, value: str | None) -> str | None:
+        """Trim the label and reject control characters or an overlong name."""
+        return normalize_run_name(value)

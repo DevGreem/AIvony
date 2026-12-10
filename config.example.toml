@@ -70,6 +70,26 @@ supports_tools = false
 max_context = 128000
 max_output_tokens = 8192
 
+# Example Anthropic-compatible provider (Messages API). `api_format` defaults
+# to "openai"; "anthropic" means POST {base_url}/messages with `x-api-key` and
+# `anthropic-version`. `base_url` must include the version segment.
+[[providers]]
+id = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "AIVONY_ANTHROPIC_KEY"
+api_format = "anthropic"
+tier = "paid"
+# The Messages API has no response_format, so structured calls stay
+# prompt-driven; strict json_schema is not supported on this format.
+supports_json = true
+supports_json_schema = false
+supports_vision = true
+# Tools are not supported on the anthropic format in this version.
+supports_tools = false
+# Adjust these caps to the limits the provider publishes for the chosen model.
+max_context = 200000
+max_output_tokens = 8192
+
 # Roles used by the core slice. `model` is optional and overrides the default
 # model for that provider.
 #
@@ -97,10 +117,12 @@ model = "openrouter/auto"
 # large enough for a figure image (at least 4096); otherwise preflight stops
 # before any image is sent. Without this role, `--vision` falls back honestly to
 # `vision_disabled` / `not_run`, and a `--mock` run with no recorded vision
-# response never invents a transcription.
-# [roles.vision]
-# provider_id = "openai"
-# model = "gpt-4o-mini"
+# response never invents a transcription. This example uses the
+# Anthropic-compatible provider; the OpenAI-compatible `openai` entry works too.
+# Replace the model with the ID the provider publishes today.
+[roles.vision]
+provider_id = "anthropic"
+model = "claude-sonnet-4-5"
 
 # Optional agentic inspector. It is only used with `aivony review --allow-exec`,
 # and only when its provider declares `supports_tools = true`. Without this role,
