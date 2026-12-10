@@ -181,3 +181,60 @@ A rendered quote SHALL be at most 25 words. The output root SHALL default to `~/
 
 - **WHEN** `--out` points inside the git root without `--allow-in-repo`
 - **THEN** the run refuses to write and explains the fix
+
+### Requirement: Rendered confidence shows the rubric band
+
+The Markdown dossier and the run index SHALL render every confidence level with its policy rubric band: `low (0–40%)`, `medium (40–70%)`, or `high (70–100%)`. The rendered explanation MUST state that the band is a policy rubric range, not a calibrated probability. The canonical `dossier.json` MUST keep the discrete `low`/`medium`/`high` value.
+
+#### Scenario: Per-claim evidence confidence
+
+- **WHEN** a verdict has `evidence_confidence` of `medium`
+- **THEN** the Markdown evidence check shows `medium (40–70%)`
+
+#### Scenario: Recommendation confidence in the index
+
+- **WHEN** an index row has recommendation confidence of `high`
+- **THEN** its Confidence cell shows `high (70–100%)`
+
+#### Scenario: JSON keeps the enum
+
+- **WHEN** a dossier with recommendation confidence `medium` is published as JSON
+- **THEN** the serialized value is `medium` with no percentage
+
+### Requirement: Execution status is visible in the dossier
+
+The dossier's data and code section SHALL record the execution status, the isolation tier, and the reason when execution was disabled or failed. A rendered dossier MUST NOT imply that code ran when it did not, and MUST NOT hide a failed execution behind a neutral check.
+
+#### Scenario: Execution disabled
+
+- **WHEN** execution is off
+- **THEN** the section records `execution_disabled` and the isolation tier `none`
+
+#### Scenario: Execution failed
+
+- **WHEN** an execution fails
+- **THEN** the section records the failure class and the isolation tier used
+
+#### Scenario: Execution succeeded
+
+- **WHEN** an execution succeeds and produces a cited check
+- **THEN** the section records the isolation tier and the check locator
+
+### Requirement: The data and code section is structured
+
+The dossier's data and code section SHALL be validated from structured `CheckResult` records, not from prose. Every result MUST carry a claim reference, a template ID, a status, a tier, a source kind, and a locator or an explicit not-run reason. The linter MUST reject a check result whose locator does not resolve or whose status is inconsistent with its evidence.
+
+#### Scenario: Check result resolves
+
+- **WHEN** a check result cites a stored cell or file line
+- **THEN** the section validates and renders the result with its locator
+
+#### Scenario: Invented check result
+
+- **WHEN** a result has no stored span or a status that claims a run without evidence
+- **THEN** validation fails and the dossier is not published as a scientific review
+
+#### Scenario: Not-run result
+
+- **WHEN** a check did not run
+- **THEN** the section records the status and reason and does not present it as evidence
