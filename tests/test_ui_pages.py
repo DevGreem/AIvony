@@ -238,6 +238,7 @@ def _result(
     exit_code: int = 0,
     errors: list[str] | None = None,
     cache_hits: int = 0,
+    stop_reason: str | None = None,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -247,6 +248,7 @@ def _result(
         exit_code=exit_code,
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
+        stop_reason=stop_reason,
     )
 
 
@@ -876,6 +878,41 @@ def test_partial_run_shows_the_failure_and_keeps_the_good_dossier(
             user.find(marker="ui-dossier-button").click()
             await user.should_see("Readable.", retries=40)
             await user.should_see("Good paper")
+
+    asyncio.run(scenario())
+
+
+def test_stopped_run_shows_the_stopped_badge_and_message(
+    tmp_path: Path,
+    ui_api: tuple[Any, Any],
+) -> None:
+    _ui, build_pages = ui_api
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+    result = _result(
+        out,
+        [_paper("paper", dossier_paths=dossier)],
+        exit_code=3,
+        errors=["run stopped: stopped_by_user: the user stopped the run"],
+        stop_reason="stopped_by_user",
+    )
+    state = UiState()
+    session = state.create(
+        folder=str(tmp_path / "collection"),
+        options=RunOptions(),
+        out_dir=str(out),
+    )
+    session.finish(build_run_view(result))
+    factory = FakeFactory(FakeService(out=out))
+
+    async def scenario() -> None:
+        async with _user(factory=factory, state=state, build_pages=build_pages) as user:
+            await user.open(f"/runs/{session.ui_id}")
+            await user.should_see("Stopped by the user.")
+            await user.should_see("stopped")
+            await user.should_see("run stopped: stopped_by_user")
+            user.find(marker="ui-dossier-button").click()
+            await user.should_see("Readable.", retries=40)
 
     asyncio.run(scenario())
 
@@ -1720,6 +1757,7 @@ def test_execute_run_forwards_the_progress_sink(
         run_id="run",
         out_dir=str(out),
         exit_code=0,
+        stop_reason=None,
         status="complete",
         errors=(),
         papers=(),

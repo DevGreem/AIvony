@@ -72,6 +72,7 @@ def _run(
     exit_code: int = 0,
     errors: list[str] | None = None,
     cache_hits: int = 0,
+    stop_reason: str | None = None,
 ) -> RunResult:
     """Build one run result."""
     return RunResult(
@@ -81,6 +82,7 @@ def _run(
         exit_code=exit_code,
         errors=[] if errors is None else errors,
         cache_hits=cache_hits,
+        stop_reason=stop_reason,
     )
 
 
@@ -299,6 +301,30 @@ def test_partial_run_keeps_the_successful_dossier_readable(tmp_path: Path) -> No
     assert bad is not None
     assert bad.error == "model_unavailable"
     assert bad.markdown.available
+
+
+def test_stopped_run_keeps_the_published_papers_and_reports_stopped(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "run"
+    dossier = _write_dossier(out, "paper")
+
+    view = build_run_view(
+        _run(
+            out,
+            [_paper("paper", dossier_paths=dossier)],
+            exit_code=3,
+            errors=["run stopped: stopped_by_user: the user stopped the run"],
+            stop_reason="stopped_by_user",
+        )
+    )
+
+    assert view.status == "stopped"
+    assert view.stop_reason == "stopped_by_user"
+    assert view.exit_code == 3
+    assert view.errors == ("run stopped: stopped_by_user: the user stopped the run",)
+    assert view.papers[0].status == "ok"
+    assert view.papers[0].markdown.available
 
 
 def test_all_failed_run_is_failed(tmp_path: Path) -> None:

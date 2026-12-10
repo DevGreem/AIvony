@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import threading
@@ -44,6 +45,24 @@ class _CancelAfterFirstCall:
         return response
 
 
+class _CancelAfterLastCall:
+    """Delegate every call and trip the token once the last one returns."""
+
+    def __init__(self, delegate: LLMClient, token: threading.Event, last_call: int) -> None:
+        self._delegate: LLMClient = delegate
+        self._token: threading.Event = token
+        self._last_call: int = last_call
+        self.calls: list[tuple[Role, LLMRequest]] = []
+
+    def complete(self, role: Role, request: LLMRequest) -> LLMResponse:
+        """Finish the call, record it, and cancel when it was the last one."""
+        response = self._delegate.complete(role, request)
+        self.calls.append((role, request))
+        if len(self.calls) == self._last_call:
+            self._token.set()
+        return response
+
+
 def _config(tmp_path: Path) -> AppConfig:
     """A configuration with a temporary data root and no providers needed."""
     return AppConfig(data_root=str(tmp_path / "data"))
@@ -67,6 +86,17 @@ def _event_count(db_path: Path, kind: str) -> int:
         ).fetchone()
         assert row is not None
         return int(row[0])
+    finally:
+        connection.close()
+
+
+def _run_row_status(db_path: Path) -> str:
+    """Read the status recorded for the run row."""
+    connection = sqlite3.connect(db_path)
+    try:
+        row = connection.execute("SELECT status FROM runs LIMIT 1").fetchone()
+        assert row is not None
+        return str(row[0])
     finally:
         connection.close()
 
@@ -122,6 +152,41 @@ def test_cancel_after_the_first_call_stops_before_the_next(
     assert not (out / "one" / "dossier.json").exists()
     assert not (out / "two" / "dossier.json").exists()
     assert "one: stopped_by_user" in result.errors
+
+
+def test_cancel_after_the_last_call_still_marks_the_run_stopped(
+    tmp_path: Path,
+    fixture_llm: LLMClient,
+) -> None:
+    """The token trips on the last call: every paper publishes but the run stops."""
+    out = tmp_path / "run"
+    token = threading.Event()
+    llm = _CancelAfterLastCall(fixture_llm, token, last_call=3)
+
+    result = ReviewService(_config(tmp_path), out=out, llm=llm).start(
+        _FIXTURE,
+        cancel=token,
+    )
+
+    # The three fixture calls ran; the summary fell back to its deterministic
+    # record instead of calling the model after the stop.
+    assert token.is_set()
+    assert [role for role, _ in llm.calls] == [Role.EXTRACTOR, Role.CLASSIFIER, Role.REVIEWER]
+    assert result.stop_reason == "stopped_by_user"
+    assert result.exit_code == 3
+    assert [paper.status for paper in result.papers] == [PaperStatus.OK.value]
+    assert Path(result.papers[0].dossier_paths["json"]).is_file()
+    assert "collection_summary" in result.artifacts
+    assert Path(result.artifacts["collection_summary"]).is_file()
+    stopped_errors = [error for error in result.errors if error.startswith("run stopped:")]
+    assert stopped_errors == ["run stopped: stopped_by_user: the user stopped the run"]
+
+    db_path = tmp_path / "data" / "runs" / "run" / "run.sqlite"
+    assert _run_row_status(db_path) == "partial"
+    assert _event_count(db_path, "run_stopped") == 1
+    assert _event_count(db_path, "run_cancelled") == 1
+    run_log = json.loads(Path(result.artifacts["run_log"]).read_text(encoding="utf-8"))
+    assert run_log["status"] == "partial"
 
 
 def test_cancel_none_keeps_the_mock_run_published(tmp_path: Path) -> None:
